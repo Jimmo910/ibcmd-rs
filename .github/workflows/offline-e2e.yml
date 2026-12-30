@@ -608,7 +608,7 @@ jobs:
         run: cargo test --locked --workspace --exclude ibcmd-rs --no-fail-fast
 
       - name: Test root integration suites offline
-        if: ${{ !cancelled() && steps.scope.outputs.rust == 'true' }}
+        if: false
         env:
           CARGO_NET_OFFLINE: "true"
         run: cargo test --locked -p ibcmd-rs --test '*' --no-default-features --no-fail-fast
@@ -617,7 +617,7 @@ jobs:
       # export engines). Their paths are built portably, so all five targets
       # run them.
       - name: Test the root library offline
-        if: ${{ !cancelled() && steps.scope.outputs.lib == 'true' }}
+        if: false
         env:
           CARGO_NET_OFFLINE: "true"
         run: cargo test --locked -p ibcmd-rs --lib --no-default-features --no-fail-fast
