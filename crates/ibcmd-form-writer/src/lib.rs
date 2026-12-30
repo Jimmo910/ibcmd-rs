@@ -33,7 +33,9 @@ pub mod form {
 
 pub mod adopted_form;
 mod source_handler_slots;
-pub use source_handler_slots::project_form_handler_slots;
+pub use source_handler_slots::{
+    project_form_handler_slots, project_form_handler_slots_with_adoption,
+};
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -1197,7 +1199,7 @@ pub fn pack_form_body_blob_from_form_xml_through(
     let mut plain =
         String::from_utf8(inflated).context("base Form body blob is not valid UTF-8")?;
     if !form_xml.is_empty() {
-        let properties = parse_writable_form(form_xml)?;
+        let properties = adopted_form::parse_template_form(form_xml)?;
         // The legacy path modifies the stored layout directly. An unmeasured
         // value must not become writable merely because the native writer
         // returned a refusal. Raw older layouts keep their measured path.
@@ -3398,8 +3400,7 @@ fn format_native_table_record(
 /// An 8.5.4 (Designer XML 2.22) ordinary form does: the last element wins
 /// whatever its call type says, with code 0 and one binding. Every other form
 /// keeps the two slots the platform stores, the extension's adopted form
-/// included. `adopted` is whether the source carried a `<BaseForm>`, which the
-/// adopted-form adapter has already stripped.
+/// included. Adoption can come from the descriptor or the base snapshot.
 pub(crate) fn commands_keep_one_slot(form_xml: &[u8], adopted: bool) -> bool {
     !adopted && crate::form::load_8_5_1::is_xml_2_22_form(form_xml)
 }
@@ -3460,8 +3461,7 @@ impl RootPatchDefaults {
     /// An 8.5.4 (Designer XML 2.22) ordinary form does: the last element
     /// wins whatever its call type says, with code 0 and one binding. Every
     /// other form keeps the two slots the platform stores, the extension's
-    /// adopted form included. `adopted` is whether the source carried a
-    /// `<BaseForm>`, which the adopted-form adapter has already stripped.
+    /// adopted form included.
     fn with_command_slots(mut self, form_xml: &[u8], adopted: bool) -> Self {
         self.one_slot_commands = commands_keep_one_slot(form_xml, adopted);
         self
@@ -7836,8 +7836,8 @@ fn format_native_form_body_with_bindings(
         } else {
             ibcmd_form_schema::FormHandlerSlots::from_command_actions(actions)
         };
-        commands.push_str(
-            &ibcmd_form_native::format_form_command(&ibcmd_form_native::NativeFormCommand {
+        let record =
+            ibcmd_form_native::format_form_command(&ibcmd_form_native::NativeFormCommand {
                 id: &command.id,
                 name: &command.name,
                 title: &title,
@@ -7855,8 +7855,9 @@ fn format_native_form_body_with_bindings(
                 picture_index: &command_shortcut,
                 fourteenth: &command_associated,
             })
-            .ok_or_else(|| anyhow!("a command names something the writer cannot place"))?,
-        );
+            .ok_or_else(|| anyhow!("a command names something the writer cannot place"))?;
+        source_handler_slots::verify_command_slots(&record, actions)?;
+        commands.push_str(&record);
     }
 
     // Frame members 6 and 7 are the two command interface panels, each
@@ -8307,7 +8308,7 @@ pub fn pack_form_body_blob_from_form_xml_base_free_through(
     source: Option<&dyn MetadataSource>,
 ) -> Result<PackedRawDeflatedBlob> {
     validate_form_xml_document(form_xml)?;
-    let properties = parse_writable_form(form_xml)?;
+    let properties = adopted_form::parse_template_form(form_xml)?;
     let blockers = form_base_free_model_blockers(&properties, source.is_some());
     if !blockers.is_empty() {
         return Err(anyhow!(
@@ -25358,7 +25359,9 @@ fn compile_native_form_body_with_defaults(
     items_root: Option<&Path>,
     defaults: RootPatchDefaults,
 ) -> Result<String> {
-    if let Some(body) = compile_adopted_form_if_needed(form_xml, module_text, source, items_root)? {
+    if let Some(body) =
+        compile_adopted_form_if_needed(form_xml, module_text, source, items_root, false)?
+    {
         return Ok(body);
     }
     compile_native_form_body_ordinary_with_defaults(
@@ -25375,26 +25378,29 @@ fn compile_adopted_form_if_needed(
     module_text: Option<&[u8]>,
     source: Option<&dyn MetadataSource>,
     items_root: Option<&Path>,
+    descriptor_adopted: bool,
 ) -> Result<Option<String>> {
     // The adapter verifies the adoption markers after the cheap token prefilter.
     if [b"BaseForm".as_slice(), b"callType".as_slice()]
         .into_iter()
         .any(|token| form_xml.windows(token.len()).any(|window| window == token))
     {
-        return crate::adopted_form::compile_adopted_form_body_base_free(
+        return crate::adopted_form::compile_adopted_form_body_with_inherited(
             form_xml,
             module_text,
             source,
             items_root,
+            None,
+            false,
+            descriptor_adopted,
         );
     }
     Ok(None)
 }
 
 // The adopted-form adapter compiles its local and inherited component bodies
-// without re-entering the adoption dispatcher. `adopted` says whether the
-// form carried a `<BaseForm>`: the adapter has already stripped it, and an
-// ordinary form with event interceptors must not be taken for an extension's.
+// without re-entering the adoption dispatcher. An ordinary form with
+// event interceptors still follows the ordinary command rule.
 fn compile_native_form_body_ordinary(
     form_xml: &[u8],
     module_text: Option<&[u8]>,
@@ -25476,7 +25482,8 @@ pub(crate) fn pack_native_adopted_part_blob(
     pack_native_form_body_blob_options(form_xml, module_text, source, items_root, None, true)
 }
 
-fn pack_native_form_body_blob_options(
+/// Patch a form with adoption known from its descriptor or snapshot.
+pub fn pack_native_form_body_blob_options(
     form_xml: &[u8],
     module_text: Option<&[u8]>,
     source: Option<&dyn MetadataSource>,
@@ -25484,7 +25491,9 @@ fn pack_native_form_body_blob_options(
     base: Option<&[u8]>,
     adopted: bool,
 ) -> Result<PackedRawDeflatedBlob> {
-    if let Some(body) = compile_adopted_form_if_needed(form_xml, module_text, source, items_root)? {
+    if let Some(body) =
+        compile_adopted_form_if_needed(form_xml, module_text, source, items_root, adopted)?
+    {
         return pack_native_compiled_form_body(&body);
     }
     let xml_2_21 = form::load_8_5_1::is_xml_2_21_form(form_xml);
@@ -25575,6 +25584,7 @@ pub fn pack_native_adopted_form_with_bindings_options(
         items_root,
         Some(&inherited),
         anonymous_skeleton_services,
+        true,
     )?
     .context("an adopted form with inherited declarations was not compiled")?;
     pack_native_compiled_form_body(&body)
