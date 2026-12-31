@@ -17,7 +17,7 @@ use super::{
     form_help_asset_paths, form_owner_reference_name, format_business_process_flowchart_xml,
     format_client_application_interface_xml, format_command_interface_xml,
     format_exchange_plan_content_xml_with_extension, format_home_page_work_area_xml,
-    format_role_rights_xml, fs, inflate_raw_deflate, is_configuration_module_group,
+    format_role_rights_xml_for_version, fs, inflate_raw_deflate, is_configuration_module_group,
     is_direct_code14_form_metadata_text, is_form_metadata_text, is_uuid_text,
     looks_like_graphical_scheme_blob_text, metadata_owner_value_reference_key,
     metadata_owner_value_reference_key_parts, metadata_text_row_from_blob, metadata_type_xml_name,
@@ -2674,6 +2674,7 @@ fn write_source_asset_inner(
                             facts,
                             context.object_refs,
                             adoption.as_ref(),
+                            context.source_version,
                         )
                             .map_err(|error| {
                                 anyhow::Error::new(SourceAssetRefusal::new(
@@ -3316,7 +3317,9 @@ fn write_source_asset_inner(
             }
             context.output.write_xml(
                 &path,
-                format_role_rights_xml(&rights),
+                format_role_rights_xml_for_version(&rights, context.source_version).with_context(
+                    || format!("failed to export {}", asset.primary_path.display()),
+                )?,
                 context.source_version,
             )?;
         }
