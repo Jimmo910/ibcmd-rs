@@ -122,7 +122,7 @@ use ibcmd_schema::{
     bundled_writer_rules, form_choice_parameter_cluster_order,
     form_text_document_context_menu_owner_fields, parse_form_choice_list,
     parse_form_choice_parameter_links_with_optional_mirror as parse_schema_form_choice_parameter_links_with_optional_mirror,
-    parse_form_choice_parameters,
+    parse_form_choice_parameters_with_platform_values,
     parse_form_text_document_context_menu as parse_schema_form_text_document_context_menu,
     parse_generated_metadata_owner, parse_metadata_data_path,
 };
@@ -1484,8 +1484,8 @@ pub(super) fn collect_opaque_choice_parameters_diagnostics(
                 cluster.parameters()
             {
                 diagnostics.push(FormSourceAssetDiagnostic {
-                    code: "source_asset.form.choice_parameters.opaque_omitted",
-                    classification: "opaque_property_omitted",
+                    code: "source_asset.form.choice_parameters.opaque_rejected",
+                    classification: "opaque_property_rejected",
                     parse_error_class: None,
                     property: "ChoiceParameters",
                     property_profile: "input_field_extended_options",
@@ -2480,21 +2480,6 @@ pub(super) enum CanonicalFormChoiceParameters {
     },
 }
 
-impl CanonicalFormChoiceParameters {
-    pub(super) fn should_emit(&self) -> bool {
-        matches!(self, Self::Typed { parameters, .. } if !parameters.is_empty())
-    }
-
-    /// MSSQL source-parity extraction keeps undecoded same-profile payloads non-emitting.
-    /// Direct validation and formatting remain fail-closed through `items()`.
-    pub(super) fn is_non_emitting(&self) -> bool {
-        match self {
-            Self::Absent | Self::Empty { .. } | Self::OpaqueSameProfile { .. } => true,
-            Self::Typed { parameters, .. } => parameters.is_empty(),
-        }
-    }
-}
-
 #[derive(Debug, Clone, Eq, PartialEq)]
 pub(super) struct OpaqueFormChoiceParameterClusterValue {
     pub(super) raw: String,
@@ -2668,15 +2653,7 @@ fn validate_form_choice_list_writer_rules(
                     });
                 }
             }
-            match cluster.parameters() {
-                CanonicalFormChoiceParameters::Empty { .. }
-                | CanonicalFormChoiceParameters::Typed { .. } => {
-                    verified_form_choice_parameters_policy().map(|_| ())?
-                }
-                // Opaque values remain intentionally non-emitting and diagnostic-only.
-                CanonicalFormChoiceParameters::Absent
-                | CanonicalFormChoiceParameters::OpaqueSameProfile { .. } => {}
-            }
+            validate_canonical_form_choice_parameters(cluster.parameters())?;
         }
         for child in &item.child_items {
             visit(child)?;
@@ -2870,7 +2847,6 @@ pub(super) fn validate_canonical_form_choice_list(
     }
 }
 
-#[allow(dead_code)]
 pub(super) fn validate_canonical_form_choice_parameters(
     value: &CanonicalFormChoiceParameters,
 ) -> Result<(), FormSchemaWriteError> {
@@ -4398,7 +4374,7 @@ pub(super) fn parse_form_event_identifier(field: &str) -> Option<String> {
         .map(|(value, _)| value)
         .unwrap_or_else(|| field.to_string());
     let identifier = identifier.trim();
-    form_event_name_from_identifier(identifier)
+    ibcmd_format_schema::form_events::form_general_event_name_from_identifier(identifier)
         .map(ToOwned::to_owned)
         .or_else(|| is_uuid_text(identifier).then(|| identifier.to_string()))
 }
@@ -19999,16 +19975,19 @@ pub(super) fn parse_form_input_field_choice_parameters(
     type_index_collisions: &BTreeSet<String>,
     object_refs: &BTreeMap<String, String>,
 ) -> Option<FormChoiceParameters> {
-    let parameters = parse_form_choice_parameters(field, |type_id, value_id| {
-        parse_form_choice_parameter_design_time_reference(
-            type_id,
-            value_id,
-            type_index,
-            type_index_collisions,
-            object_refs,
-        )
-    })?;
-    Some(parameters)
+    parse_form_choice_parameters_with_platform_values(
+        field,
+        |type_id, value_id| {
+            parse_form_choice_parameter_design_time_reference(
+                type_id,
+                value_id,
+                type_index,
+                type_index_collisions,
+                object_refs,
+            )
+        },
+        form_choice_list_design_time_platform_value,
+    )
 }
 
 /// The name a choice-parameter design-time reference carries, or -- when the
@@ -22694,15 +22673,7 @@ fn extend_joint_form_excluded_commands(
 }
 
 fn map_form_table_excluded_commands(schema: FormTableSchema, uuids: &[&str]) -> Vec<&'static str> {
-    let mut commands = map_known_form_excluded_commands(uuids, |uuid| {
-        form_table_excluded_command_name(schema, uuid)
-    });
-    for &(group_uuids, group_names) in
-        ibcmd_format_schema::form_commands::FORM_TABLE_SETTINGS_JOINT_EXCLUDED_GROUPS
-    {
-        extend_joint_form_excluded_commands(&mut commands, uuids, group_uuids, group_names);
-    }
-    commands
+    map_known_form_excluded_commands(uuids, |uuid| form_table_excluded_command_name(schema, uuid))
 }
 
 /// The commands a dynamic list has only while its row set is changeable.
@@ -24519,7 +24490,11 @@ fn parse_form_schema_backed_event_record(
     for event_index in 0..count {
         let event_id = fields[1 + event_index * 2].trim();
         let handler_field = fields[2 + event_index * 2].trim();
-        let name = schema.event_name(event_id);
+        // Keep an unrecognized UUID in both primary and later bindings.
+        // The metadata trailer must still match the original identifier.
+        let name = schema
+            .event_name(event_id)
+            .or_else(|| ibcmd_format_schema::form::is_canonical_uuid(event_id).then_some(event_id));
         let Some((handler, consumed)) = parse_1c_quoted_string_with_len(handler_field) else {
             return Vec::new();
         };
@@ -38226,13 +38201,10 @@ pub(super) fn format_form_choice_parameter_cluster_xml(
                 }
             },
             FormChoiceParameterClusterMember::Parameters => {
-                if !cluster.parameters().is_non_emitting() {
-                    debug_assert!(cluster.parameters().should_emit());
-                    xml.push_str(&format_form_choice_parameters_xml(
-                        cluster.parameters(),
-                        indent,
-                    )?);
-                }
+                xml.push_str(&format_form_choice_parameters_xml(
+                    cluster.parameters(),
+                    indent,
+                )?);
             }
             // `AvailableTypes` is last inside the cluster, matching the platform:
             // on the two native items that carry both, `<ChoiceParameters>`
