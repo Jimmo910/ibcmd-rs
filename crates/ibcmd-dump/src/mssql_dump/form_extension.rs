@@ -35,9 +35,7 @@ use super::*;
 // as before. The constructors below read the root (`module_blob`, the 2.21
 // writer).
 use ibcmd_form_body::{CALL_TYPES, adopted_base_record_slot};
-pub(super) use ibcmd_form_body::{
-    FormAdoption, FormBaseForm, adoption_without_base_form, form_event_call_types,
-};
+pub(super) use ibcmd_form_body::{FormAdoption, FormBaseForm, adoption_without_base_form};
 
 /// `FormBaseForm::from_document`, the root's: the base form's document is
 /// read with `ibcmd_xml::XmlEdits`.
@@ -65,6 +63,21 @@ pub(super) fn adopted_base_form(body: &ParsedFormBodyBlob) -> Option<ParsedFormB
     ibcmd_form_body::parse_form_body_plain(base).ok()
 }
 
+/// The 2.20 writer stops at the converted layout. Only the 8.5 pass
+/// restores appended members such as UsualGroup.Click.
+pub(super) fn form_export_layout<'a>(
+    version: InfobaseConfigSourceVersion,
+    original: &'a ParsedFormBodyBlob,
+    converted: &'a ParsedFormBodyBlob,
+) -> (&'a ParsedFormBodyBlob, bool) {
+    let pass_off = std::env::var("IBCMD_RS_XML_2_21_FORM_PASS").is_ok_and(|value| value == "off");
+    if pass_off || version == InfobaseConfigSourceVersion::V2_20 {
+        (converted, false)
+    } else {
+        (original, true)
+    }
+}
+
 /// The adoption facts of the form `body`; `None` for a form without a base
 /// form record. The base form is written by the same writer as the form, in
 /// the same dialect: `object_refs` is passed for dialect 2.21, whose base
@@ -85,7 +98,6 @@ pub(super) fn form_adoption(
             Ok(None)
         };
     };
-    let base_call_types = form_event_call_types(&base.layout);
     let v85 = source_version == InfobaseConfigSourceVersion::V2_21;
     let (base, facts) = if super::form::layout_8_5_1::is_form_body_8_5_1(&base) {
         let (converted, facts) = super::form::layout_8_5_1::down_convert_form_body_8_5_1(&base)
@@ -96,11 +108,7 @@ pub(super) fn form_adoption(
     };
     // The base form's own handlers are interceptors too (fixture
     // `adopted/form_events`: every event of the base form says `Before`).
-    let base_adoption = FormAdoption {
-        call_types: base_call_types,
-        command_call_type: None,
-        base_form: None,
-    };
+    let base_adoption = FormAdoption::for_base_form();
     let base_xml = match extract_form_body_xml_from_body_detailed_timed(
         &base,
         context,
@@ -137,7 +145,8 @@ pub(super) fn form_adoption(
         (true, None) => super::form::xml_2_21_writer::apply_xml_2_21_upgrade_defaults(base_xml)?,
     };
     Ok(Some(FormAdoption {
-        call_types: form_event_call_types(&body.layout),
+        stored_events: Vec::new(),
+        event_blocks: Default::default(),
         // `Before`.
         command_call_type: Some(CALL_TYPES[0]),
         base_form: Some(FormBaseForm::from_document(source_version, &base_xml)?),
@@ -148,12 +157,76 @@ pub(super) fn form_adoption(
 mod tests {
     use super::*;
 
-    fn event(name: &str, handler: &str) -> FormBodyEvent {
-        FormBodyEvent {
-            name: name.to_owned(),
-            handler: handler.to_owned(),
-            call_type: None,
-        }
+    #[test]
+    fn a_2_20_dump_checks_the_down_converted_events() -> Result<()> {
+        use super::super::extension::form::check_call_types;
+        use ibcmd_form_body::layout_8_5_1::down_convert_form_body_8_5_1;
+        use ibcmd_form_writer::form::load_8_5_1::{
+            down_convert_xml_2_21_form, up_convert_form_body_8_5_1,
+        };
+
+        let source = r#"<Form xmlns="http://v8.1c.ru/8.3/xcf/logform" version="2.21">
+    <AutoCommandBar name="FormCommandBar" id="-1"/>
+    <Events><Event name="OnOpen">Keep</Event></Events>
+    <ChildItems>
+        <UsualGroup name="Clickable" id="1">
+            <ExtendedTooltip name="ClickableExtendedTooltip" id="2"/>
+            <Events>
+                <Event name="Click">GroupClick</Event>
+            </Events>
+        </UsualGroup>
+    </ChildItems>
+    <Attributes/>
+</Form>"#;
+        let (source, facts) = down_convert_xml_2_21_form(source, None, None)?;
+        let raw = ibcmd_form_writer::compile_native_form_body_through(
+            source.as_bytes(),
+            None,
+            None,
+            None,
+        )?;
+        let original =
+            ibcmd_form_body::parse_form_body_plain(&up_convert_form_body_8_5_1(&raw, &facts)?)?;
+        let (converted, _) = down_convert_form_body_8_5_1(&original)?;
+        assert!(original.layout.contains("GroupClick"));
+        assert!(!converted.layout.contains("GroupClick"));
+        let names = BTreeMap::new();
+        let collisions = Default::default();
+        let dcs = Default::default();
+        let types = Default::default();
+        let fields = Default::default();
+        let masters = Default::default();
+        let context = FormParseContext::new(
+            &names,
+            &collisions,
+            &dcs,
+            &names,
+            &types,
+            &fields,
+            &masters,
+            None,
+            None,
+        );
+        let version = InfobaseConfigSourceVersion::V2_20;
+        let (body, export_8_5) = form_export_layout(version, &original, &converted);
+        assert!(!export_8_5);
+        let adoption = form_adoption(body, &context, version, &names, true)?.unwrap();
+        let Some(DetailedFormBodyExtraction::Emitted { xml, .. }) =
+            extract_form_body_xml_from_body_detailed_timed(
+                &converted,
+                &context,
+                Some(&adoption),
+                None,
+            )
+        else {
+            panic!("the down-converted adopted form must export");
+        };
+        assert!(xml.contains("Keep") && !xml.contains("GroupClick"), "{xml}");
+        check_call_types(&xml, &adoption)?;
+        adoption.event_blocks.borrow_mut().clear();
+        let error = check_call_types("<Form/>", &adoption).unwrap_err();
+        assert!(error.to_string().contains("Keep"), "{error}");
+        Ok(())
     }
 
     #[test]
@@ -181,7 +254,8 @@ mod tests {
             ),
         ] {
             let adoption = adoption_without_base_form(block.trim()).unwrap();
-            let mut events = vec![event("OnCreateAtServer", "ПриСозданииНаСервере")];
+            let mut events =
+                ibcmd_form_body::form_body::extract_form_body_events(&[block.trim()], None);
             let mut commands = Vec::new();
             adoption.mark(&mut events, None, &mut [], &mut commands);
             assert_eq!(events[0].call_type, Some(call_type), "{block}");
@@ -193,7 +267,7 @@ mod tests {
     #[test]
     fn a_malformed_interceptor_block_without_a_base_record_is_refused() {
         const EVENT: &str = "9f2e5ddb-3492-4f5d-8f0d-416b8d1d5c5b";
-        for tail in ["4,1", "0,2,\"Handler\",3", "0,0", "0,2", "0,1,extra"] {
+        for tail in ["4,1", "0,2,\"Handler\",4", "0,0", "0,2", "0,1,extra"] {
             let block = format!("{{1,{EVENT},\"Handler\",1,0,{EVENT},{tail}}}");
             assert!(adoption_without_base_form(&block).is_err(), "{block}");
         }
