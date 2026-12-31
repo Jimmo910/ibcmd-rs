@@ -593,7 +593,7 @@ jobs:
         if: steps.scope.outputs.crates == 'true'
         env:
           CARGO_NET_OFFLINE: "true"
-        run: cargo test --locked -p ibcmd-schema
+        run: cargo test --locked -p ibcmd-schema --no-fail-fast
 
       - name: Lint standalone workspace crates on Windows
         if: steps.scope.outputs.rust == 'true' && runner.os == 'Windows'
@@ -605,13 +605,13 @@ jobs:
         if: steps.scope.outputs.crates == 'true'
         env:
           CARGO_NET_OFFLINE: "true"
-        run: cargo test --locked --workspace --exclude ibcmd-rs
+        run: cargo test --locked --workspace --exclude ibcmd-rs --no-fail-fast
 
       - name: Test root integration suites offline
         if: steps.scope.outputs.rust == 'true'
         env:
           CARGO_NET_OFFLINE: "true"
-        run: cargo test --locked -p ibcmd-rs --test '*' --no-default-features
+        run: cargo test --locked -p ibcmd-rs --test '*' --no-default-features --no-fail-fast
 
       # Every unit test of the root library (the converters and the load and
       # export engines). Their paths are built portably, so all five targets
@@ -620,7 +620,7 @@ jobs:
         if: steps.scope.outputs.lib == 'true'
         env:
           CARGO_NET_OFFLINE: "true"
-        run: cargo test --locked -p ibcmd-rs --lib --no-default-features
+        run: cargo test --locked -p ibcmd-rs --lib --no-default-features --no-fail-fast
 
       # Every test removes what it creates in the temporary directory, also
       # when it fails (docs/testing.md, "Temporary directories"). Kept on
