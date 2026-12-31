@@ -2585,7 +2585,7 @@ pub fn export_storage_image_to_source(
         output_dir,
         overwrite,
         source_version,
-        None,
+        SourceOrigin::Standalone,
         true,
         None,
     )
@@ -2715,6 +2715,13 @@ pub fn export_verified_ordinary_cf_entries_to_source(
     Ok((report, paths))
 }
 
+#[derive(Clone, Copy)]
+enum SourceOrigin<'a> {
+    Infobase,
+    Standalone,
+    External(&'a ForeignReferences),
+}
+
 /// References into a configuration that is not part of the exported
 /// storage: an external data processor/report names configuration objects
 /// and types through its `copyinfo` (`crate::external`). Merged into the
@@ -2793,7 +2800,7 @@ fn export_packed_entries_to_source_with_receipt(
         output_dir,
         overwrite,
         source_version,
-        foreign,
+        foreign.map_or(SourceOrigin::Standalone, SourceOrigin::External),
         true,
         verified_cf,
     )
@@ -2811,7 +2818,7 @@ fn export_direct_storage_rows_to_source(
     output_dir: &Path,
     overwrite: bool,
     source_version: InfobaseConfigSourceVersion,
-    foreign: Option<&ForeignReferences>,
+    origin: SourceOrigin<'_>,
     write_dump_info: bool,
     verified_cf: Option<&VerifiedOrdinaryCf>,
 ) -> Result<StorageImageSourceExportReport> {
@@ -2851,7 +2858,7 @@ fn export_direct_storage_rows_to_source(
         true,
         false,
         write_dump_info && config_dump_info_plan.config_dump_info_eligible(),
-        foreign,
+        origin,
         verified_cf,
     )?;
     let successful = dumped
@@ -3181,6 +3188,7 @@ struct DumpRowContext<'a> {
     forms_declare_dcs_schema_namespace: bool,
     /// What written forms spell by the configuration's compatibility mode.
     form_compatibility: FormCompatibility,
+    template_font_scale: AbsoluteFontScale,
 }
 
 #[allow(dead_code)]
@@ -3255,7 +3263,7 @@ fn dump_table_rows_with_options(
         false,
         false,
         false,
-        None,
+        SourceOrigin::Infobase,
         None,
     )
 }
@@ -3282,7 +3290,7 @@ fn dump_table_rows_with_collect_all_source_asset_diagnostics(
         false,
         true,
         false,
-        None,
+        SourceOrigin::Infobase,
         None,
     )
 }
@@ -3303,9 +3311,13 @@ fn dump_table_rows_with_options_mode(
     continue_on_row_error: bool,
     collect_all_source_asset_diagnostics: bool,
     generate_config_dump_info: bool,
-    foreign: Option<&ForeignReferences>,
+    origin: SourceOrigin<'_>,
     verified_cf: Option<&VerifiedOrdinaryCf>,
 ) -> Result<DumpedTable> {
+    let foreign = match origin {
+        SourceOrigin::External(refs) => Some(refs),
+        SourceOrigin::Infobase | SourceOrigin::Standalone => None,
+    };
     let file_names_owned = rows
         .iter()
         .map(|row| row.file_name.clone())
@@ -3898,6 +3910,7 @@ fn dump_table_rows_with_options_mode(
     } else {
         output
     };
+    let mode = configuration_compatibility_mode_from_texts(metadata_texts, source_version);
     let context = DumpRowContext {
         output: &output,
         fail_on_model_fallback: model_export.is_some() && model_export::fail_on_fallback(),
@@ -3948,9 +3961,8 @@ fn dump_table_rows_with_options_mode(
         file_names: &file_names_owned,
         body_owners: &body_owners,
         configuration_module_groups: &configuration_module_groups,
-        forms_declare_dcs_schema_namespace: forms_declare_dcs_schema_namespace(
-            configuration_compatibility_mode_from_texts(metadata_texts, source_version).as_deref(),
-        ),
+        forms_declare_dcs_schema_namespace: forms_declare_dcs_schema_namespace(mode.as_deref()),
+        template_font_scale: template_font_scale(origin, metadata_texts, source_version),
         form_compatibility: form_compatibility_from_texts(metadata_texts, source_version),
     };
     let dumped_rows = parallel::install(|| {
@@ -5772,6 +5784,7 @@ fn dump_table_rows_streamed(
     } else {
         output
     };
+    let mode = configuration_compatibility_mode_from_texts(&index_metadata_texts, source_version);
     let context = DumpRowContext {
         output: &output,
         fail_on_model_fallback: model_writer_enabled && model_export::fail_on_fallback(),
@@ -5822,9 +5835,11 @@ fn dump_table_rows_streamed(
         file_names: &file_names,
         body_owners: &body_owners,
         configuration_module_groups: &configuration_module_groups,
-        forms_declare_dcs_schema_namespace: forms_declare_dcs_schema_namespace(
-            configuration_compatibility_mode_from_texts(&index_metadata_texts, source_version)
-                .as_deref(),
+        forms_declare_dcs_schema_namespace: forms_declare_dcs_schema_namespace(mode.as_deref()),
+        template_font_scale: template_font_scale(
+            SourceOrigin::Infobase,
+            &index_metadata_texts,
+            source_version,
         ),
         form_compatibility: form_compatibility_from_texts(&index_metadata_texts, source_version),
     };

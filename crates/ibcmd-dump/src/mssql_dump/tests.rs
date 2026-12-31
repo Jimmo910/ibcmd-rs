@@ -110,7 +110,7 @@ fn dump_rejects_foreign_input_field_before_writing_catalog() -> Result<()> {
             false,
             false,
             false,
-            None,
+            SourceOrigin::Infobase,
             None,
         );
         let path = out.join(&relative);
@@ -20616,6 +20616,14 @@ fn selected_dcs_body_requests_metadata_object_references() {
         "DCS body needs the configuration script variant"
     );
 
+    let sheet_metadata = metadata_text_row_from_text(template_uuid, template_text(0)).unwrap();
+    let sheet = selected_configuration_source_asset_index_needs_with_metadata(
+        &file_names,
+        &[sheet_metadata],
+    )
+    .expect("spreadsheet template selection");
+    assert!(sheet.needs_broad_metadata_without_command_refs());
+
     let text_metadata = metadata_text_row_from_text(template_uuid, template_text(4)).unwrap();
     let text = selected_configuration_source_asset_index_needs_with_metadata(
         &file_names,
@@ -24264,7 +24272,7 @@ fn adopted_form_validation_does_not_leave_a_module() {
         true,
         false,
         false,
-        None,
+        SourceOrigin::Infobase,
         None,
     )
     .unwrap();
