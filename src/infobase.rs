@@ -93,6 +93,9 @@ pub struct InfobaseConfigImportReport {
     /// from a possibly replaced ConfigSave for combined creation/application.
     #[serde(skip)]
     pub(crate) expected_stage: Option<ibcmd_config_apply::snapshot::StageIdentity>,
+    /// The CLI warns only when the command leaves the file stage unapplied.
+    #[serde(skip)]
+    pub(crate) file_storage: Option<ibcmd_filedb::ConfigStorage>,
     pub scripts: Vec<PathBuf>,
     /// What the guard compared with the tree before the stage was written
     /// (absent when it did not run: a stage compiled from the tree, or
@@ -130,6 +133,8 @@ pub(crate) enum PlatformNeed<'a> {
     Given,
     /// Create or stage a CF without inferring the platform from an existing database.
     Publish,
+    /// Own SQL apply must check the build before the release-wide storage guard.
+    Apply,
     /// Explicit or configured export platform, otherwise infer from the
     /// same held extension snapshot (no independent database probe).
     HeldExtensionExport,
@@ -233,6 +238,18 @@ impl ConnectionConfig {
                 self.legacy_adapter.xml_dialect()
             )
         })
+    }
+
+    /// A legacy JSON build can accompany an independent XML selector.
+    /// Keep existing profile selection for all other builds.
+    pub(crate) fn check_apply_build(&self, flag: Option<PlatformSpec>) -> Result<()> {
+        if let Some(platform) = flag.or_else(|| {
+            let build = self.legacy_adapter.version_axes().platform_build()?;
+            crate::platform::parse(&build.to_string()).ok()
+        }) {
+            crate::platform::require_apply_profile(platform)?;
+        }
+        Ok(())
     }
 
     /// A JSON profile may select an older XML dialect for a newer database.
@@ -514,12 +531,16 @@ fn export_config_report_policy(
         .flatten();
     let source_version = config.legacy_source_version()?;
     let output_dir = absolute_path(output_dir_arg)?;
-    if base.is_some() || sync {
-        if !native_versions {
-            crate::mssql_dump::incremental::prepare_output_dir(&output_dir)?;
+    // The dump prepares its destination after loading the File snapshot.
+    // Keep the typed nonempty-directory refusal without creating a directory here.
+    if config.file_infobase.is_none() || output_dir.exists() {
+        if base.is_some() || sync {
+            if !native_versions {
+                crate::mssql_dump::incremental::prepare_output_dir(&output_dir)?;
+            }
+        } else if !overwrite {
+            prepare_output_dir(&output_dir, false)?;
         }
-    } else if !overwrite {
-        prepare_output_dir(&output_dir, false)?;
     }
     let mut dump_args = dump_args(
         config,
@@ -861,6 +882,7 @@ pub fn load_config(args: &InfobaseConfigLoadArgs) -> Result<InfobaseConfigImport
         staged_rows_before: loaded.config_save_rows_before,
         staged_rows_after: loaded.config_save_rows_after,
         expected_stage: Some(loaded.expected_stage),
+        file_storage: None,
         scripts: Vec::new(),
         verification: None,
         overrides: None,
@@ -999,6 +1021,7 @@ pub fn import_config(args: &InfobaseConfigImportArgs) -> Result<InfobaseConfigIm
         staged_rows_before: report.before.row_count,
         staged_rows_after: report.after.row_count,
         expected_stage: report.expected_stage,
+        file_storage: None,
         scripts: report.scripts,
         verification: report.verification,
         overrides: report.overrides,
@@ -1288,20 +1311,25 @@ fn resolve_connection_with_guard(
     settle_platform(&mut config, &request, &mut defaults)?;
     if matches!(
         request.need,
-        PlatformNeed::Publish | PlatformNeed::Import { .. }
+        PlatformNeed::Publish | PlatformNeed::Apply | PlatformNeed::Import { .. }
     ) {
         let file_only = if config.xml_version_given {
+            if matches!(request.need, PlatformNeed::Apply) {
+                config.check_apply_build(request.platform)?;
+            }
             config.targets_file_854()?
         } else {
-            crate::settings::resolve_platform_with_source(
+            let platform = crate::settings::resolve_platform_with_source(
                 None,
                 defaults.get()?,
                 DatabaseTarget::new(Some(&config.db_server), &config.db_name),
                 PlatformHint::None,
             )?
-            .value
-            .xml_version()
-                == InfobaseConfigSourceVersion::V2_22
+            .value;
+            if matches!(request.need, PlatformNeed::Apply) {
+                crate::platform::require_apply_profile(platform)?;
+            }
+            platform.xml_version() == InfobaseConfigSourceVersion::V2_22
         };
         if file_only {
             bail!("8.5.4 publication requires a file database (--db-path)");
@@ -1431,7 +1459,7 @@ fn settle_platform(
 ) -> Result<()> {
     config.postgres_snapshot = None;
     match request.need {
-        PlatformNeed::Given | PlatformNeed::Publish => Ok(()),
+        PlatformNeed::Given | PlatformNeed::Publish | PlatformNeed::Apply => Ok(()),
         PlatformNeed::HeldExtensionExport => {
             settle_held_extension_platform(config, request, defaults)
         }
@@ -1461,9 +1489,9 @@ fn settle_platform(
                     // the effective inventory and descriptor references.
                     if !incremental {
                         let path = absolute_path(output_dir)?;
-                        if overwrite {
+                        if overwrite && known.file_infobase.is_none() {
                             crate::mssql_dump::incremental::prepare_output_dir(&path)?;
-                        } else {
+                        } else if !overwrite && (known.file_infobase.is_none() || path.exists()) {
                             prepare_output_dir(&path, false)?;
                         }
                     }
@@ -1869,9 +1897,12 @@ mod tests {
         assert_eq!(default.xml_dialect().to_string(), "2.20");
         assert_eq!(default.version_axes().platform_build(), None);
 
-        // The explicit mapping of the platform registry: 8.3.x -> 2.20,
-        // 8.5.x -> 2.21.
-        for (build, xml) in [("8.5.1.1150", "2.21"), ("8.3.27.2214", "2.20")] {
+        for (build, xml) in [
+            ("8.3.27.2214", "2.20"),
+            ("8.5.1.1150", "2.21"),
+            ("8.5.1.1621", "2.21"),
+            ("8.5.4.2145", "2.22"),
+        ] {
             let platform_only = Some(serde_json::json!({
                 "ibcmd-rs": { "platform-version": build }
             }));
@@ -2625,6 +2656,27 @@ mod tests {
         let target = config.postgres().unwrap().unwrap();
         assert_eq!(target.user, "postgres");
         assert_eq!(target.password.as_deref(), Some("synthetic-secret"));
+    }
+
+    #[test]
+    fn sql_apply_checks_database_bindings_but_accepts_a_release_override() {
+        let scratch = Scratch::new("apply-binding");
+        fs::write(
+            scratch.0.join("ibcmd-rs.toml"),
+            "[[database]]\nname = \"app\"\nplatform = \"8.5.1.1621\"\n",
+        )
+        .unwrap();
+        let load = settings_in(&scratch.0, &[]);
+        for dbms in ["MSSQLServer", "PostgreSQL"] {
+            let mut args = export_args("app");
+            args.dbms = Some(dbms.to_string());
+            let mut request = args.connection();
+            request.need = PlatformNeed::Apply;
+            let error = resolve_connection_with(request, &load).unwrap_err();
+            assert!(error.to_string().contains("8.5.1.1621"), "{error}");
+            request.platform = Some(crate::platform::parse("8.5.1").unwrap());
+            resolve_connection_with(request, &load).unwrap();
+        }
     }
 
     #[test]
