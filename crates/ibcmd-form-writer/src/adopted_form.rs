@@ -246,7 +246,7 @@ pub(super) fn compile_adopted_form_body_with_inherited(
     let compile = |xml: &str, module| {
         let mut defaults = crate::RootPatchDefaults::for_adopted_form()
             .with_command_slots(xml.as_bytes(), adopted);
-        if inherited_form.is_some() && !crate::form::load_8_5_1::is_xml_2_21_form(xml.as_bytes()) {
+        if inherited_form.is_some() && !crate::writes_8_5_layout(xml.as_bytes()) {
             defaults.anonymous_skeleton_services = anonymous_skeleton_services;
             crate::compile_native_form_body_8_3_inner(
                 xml.as_bytes(),
@@ -302,6 +302,13 @@ pub fn adopted_form_body(
     base_body: &[u8],
 ) -> Result<Vec<u8>> {
     let xml = String::from_utf8(form_xml.to_vec()).context("Form.xml is not UTF-8")?;
+    // A patch reuses the stored snapshot. Check the supplied properties
+    // before removing the snapshot from the XML sent to the writer.
+    if crate::form::load_8_5_1::is_xml_2_22_form(form_xml)
+        && let Some((_, base)) = split_form_base_xml(&xml)?
+    {
+        crate::form::load_8_5_1::validate_2_22_properties(&ibcmd_xml::XmlEdits::new(&base)?)?;
+    }
     let (own, call_types) = without_adoption(&xml)?;
     let compile = |xml: &str| -> Result<String> {
         let packed =
@@ -820,12 +827,62 @@ mod tests {
         assert!(xml.contains("<CommandName>Form.Command.Run</CommandName>"));
         assert!(!xml.contains("<Attribute name=\"Flag\""));
         assert!(!xml.contains("<Command name=\"Run\""));
+        let modern = |version: &str| {
+            crate::pack_native_adopted_form_with_bindings(
+                sparse.replace("2.20", version).as_bytes(),
+                None,
+                None,
+                None,
+                declarations.replace("2.20", version).as_bytes(),
+            )
+        };
+        // The 2.21 native writer cannot resolve these references locally.
+        assert!(modern("2.21").is_err());
+        let error = modern("2.22").unwrap_err();
+        assert!(error.to_string().contains("2.22 inherited"), "{error:#}");
+        Ok(())
+    }
+
+    #[test]
+    fn local_snapshots_compile_without_external_declarations() -> anyhow::Result<()> {
+        for version in ["2.21", "2.22"] {
+            let xml = format!(
+                r#"<Form xmlns="http://v8.1c.ru/8.3/xcf/logform" version="{version}">
+                <Group>AutoScreenTypeSensitive</Group><AutoCommandBar name="OwnBar" id="-1"/>
+                <BaseForm version="{version}"><AutoCommandBar name="BaseBar" id="-1"/></BaseForm>
+                </Form>"#
+            );
+            let packed =
+                crate::pack_native_form_body_blob_through(xml.as_bytes(), None, None, None)?;
+            let own = crate::parse_form_body_blob(&packed.blob)?;
+            let slot = ibcmd_form_body::adopted_base_record_slot(&own).unwrap();
+            let base = ibcmd_form_body::parse_form_body_plain(own.trailing[slot].trim())?;
+            for part in [&own, &base] {
+                assert!(ibcmd_form_body::layout_8_5_1::is_form_body_8_5_1(part));
+            }
+            if version == "2.21" {
+                let direct = crate::pack_native_adopted_form_with_bindings(
+                    xml.as_bytes(),
+                    None,
+                    None,
+                    None,
+                    b"<unread",
+                )?;
+                assert_eq!(direct.blob, packed.blob);
+            } else {
+                let edited = xml.replace("</BaseForm>", "<FutureSetting/></BaseForm>");
+                let error =
+                    super::adopted_form_body(edited.as_bytes(), None, None, None, &packed.blob)
+                        .unwrap_err();
+                assert!(format!("{error:#}").contains("FutureSetting"), "{error:#}");
+            }
+        }
         Ok(())
     }
 
     #[test]
     fn compiles_interceptors_without_a_separate_base_form() {
-        for dialect in ["2.20", "2.21"] {
+        for dialect in ["2.20", "2.21", "2.22"] {
             let source = format!(
                 r#"<Form xmlns="http://v8.1c.ru/8.3/xcf/logform" version="{dialect}">
     <AutoCommandBar name="FormCommandBar" id="-1"/>

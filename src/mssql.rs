@@ -7268,13 +7268,7 @@ fn prepare_form_body_row(
             "Config row not found: {body_id}; the form has no valid inherited form reference"
         );
     }
-    // The native writer compiles a Form.xml from the source alone and is the
-    // first choice for every form: every verified load-and-export cycle
-    // (virtual and real, БСП and ERP УХ, 8.3.27 and 8.5) ran it that way, then
-    // behind the opt-in `IBCMD_RS_NATIVE_FORM_WRITER=always`. A form it refuses
-    // falls back to the older paths below. `IBCMD_RS_NATIVE_FORM_WRITER=never`
-    // restores the older order, in which a form with item assets first tries
-    // to keep the target's own row unchanged.
+    // IBCMD_RS_NATIVE_FORM_WRITER=never restores the older order for 8.3.27.
     let native_items_root = form_path.with_file_name("Form").join("Items");
     let edt_stage = source.is_some_and(MetadataSourceContext::uses_edt_form_projection);
     let (inherited_form, adopted_extended) = if let Some(source) =
@@ -7316,9 +7310,32 @@ fn prepare_form_body_row(
             )
         }
     };
+    // Rebuild known layouts on 8.5. Only a recognized historical root can
+    // take the existing 2.21 patch path. Keep all other refusals terminal.
+    let modern = ibcmd_form_writer::form::load_8_5_1::writes_8_5_layout(&form_xml);
+    if modern {
+        match pack_from_source() {
+            Ok(packed) => {
+                return Ok(vec![PreparedMetadataBodyStage {
+                    body_id,
+                    path: form_path,
+                    blob: packed.blob,
+                    blob_sha256: packed.output_sha256,
+                }]);
+            }
+            Err(error)
+                if error.is::<ibcmd_form_writer::LegacyFormRoot>()
+                    && ibcmd_form_writer::form::load_8_5_1::is_xml_2_21_form(&form_xml) => {}
+            Err(error) => {
+                return Err(error).with_context(|| {
+                    format!("failed to compile 8.5 form {}", form_path.display())
+                });
+            }
+        }
+    }
     let mut admission_refusal = None;
     let mut native = || {
-        if form_xml.is_empty() || admission_refusal.is_some() {
+        if modern || form_xml.is_empty() || admission_refusal.is_some() {
             return None;
         }
         match pack_from_source() {
@@ -12325,6 +12342,10 @@ mod tests {
                 &super::mssql_compile_axes_from_metadata_xml(descriptor.as_bytes())?,
             )?;
             let body = crate::module_blob::parse_form_body_blob(&rows[0].blob)?;
+            assert_eq!(
+                ibcmd_form_body::layout_8_5_1::is_form_body_8_5_1(&body),
+                version == "2.22"
+            );
             let command = &body.trailing[2];
             assert_eq!(command.contains(r#""Start",3,0,0,"#), version == "2.20");
             assert_eq!(command.contains(r#""Finish",3,0,0,"#), version == "2.22");
@@ -12376,7 +12397,7 @@ mod tests {
                 let plain = String::from_utf8(crate::module_blob::inflate_raw(&rows[0].blob)?)?;
                 assert!(plain.contains(r#""Start",3,0,0,"#));
                 assert_eq!(
-                    plain.contains(r#",2,0,"Finish",1,0,2}"#),
+                    plain.contains(r#",2,0,"Finish",1,0,2,0,0}"#),
                     status == "Adopted",
                     "{plain}"
                 );
