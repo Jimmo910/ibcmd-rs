@@ -229,10 +229,12 @@ impl<'a, 'p> Store<'a, 'p> {
 
     fn flush(&mut self) -> Result<()> {
         if !self.batch.is_empty() {
-            let plan = general::append::plan(self.pager, self.table, &self.batch, self.collation)?;
+            let mut plan =
+                general::append::plan(self.pager, self.table, &self.batch, self.collation)?;
+            self.pages.extend(plan.apply(self.pager)?);
+            plan.verify(self.pager, self.table, &self.batch, self.collation)?;
             self.batch.clear();
             self.bytes = 0;
-            self.pages.extend(plan.apply(self.pager)?);
         }
         Ok(())
     }
