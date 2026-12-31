@@ -3559,6 +3559,7 @@ fn write_source_asset_inner(
                 context.moxel_generated_types,
                 context.chart_series_names,
                 context.template_font_scale,
+                context.source_version == InfobaseConfigSourceVersion::V2_22,
                 &asset.primary_path,
             )?;
             let xml = if context.source_version == InfobaseConfigSourceVersion::V2_20 {
@@ -3635,6 +3636,7 @@ fn extract_moxel_source_asset_xml(
     generated_types: &BTreeMap<String, String>,
     chart_series_names: MoxelChartSeriesAutomaticName,
     font_scale: AbsoluteFontScale,
+    xml_2_22: bool,
     source_path: &Path,
 ) -> Result<String> {
     super::moxel_entry::extract_for_source_layout(
@@ -3643,6 +3645,7 @@ fn extract_moxel_source_asset_xml(
         generated_types,
         chart_series_names,
         font_scale,
+        xml_2_22,
     )
     .with_context(|| {
         format!(
@@ -3705,6 +3708,7 @@ mod mxl_source_asset_tests {
                         &BTreeMap::new(),
                         MoxelChartSeriesAutomaticName::Stored,
                         template_font_scale(origin, &[root], version),
+                        version == InfobaseConfigSourceVersion::V2_22,
                         Path::new("Templates/Example/Ext/Template.xml"),
                     )
                     .unwrap();
@@ -3752,6 +3756,7 @@ mod mxl_source_asset_tests {
                 &BTreeMap::new(),
                 MoxelChartSeriesAutomaticName::Stored,
                 policy,
+                false,
                 Path::new("Templates/Example/Ext/Template.xml"),
             )
             .unwrap()
@@ -3776,6 +3781,7 @@ mod mxl_source_asset_tests {
             &BTreeMap::new(),
             MoxelChartSeriesAutomaticName::Stored,
             AbsoluteFontScale::Stored,
+            false,
             Path::new("Templates/Example/Ext/Template.xml"),
         )
         .unwrap_err();

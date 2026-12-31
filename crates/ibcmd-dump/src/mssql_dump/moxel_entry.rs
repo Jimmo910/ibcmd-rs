@@ -94,6 +94,7 @@ pub fn try_extract_moxel_spreadsheet_xml_with_generated_types_and_policy(
         generated_types,
         policy,
         AbsoluteFontScale::PreserveMask,
+        false,
     )
 }
 
@@ -142,6 +143,7 @@ pub(super) fn extract_for_source_layout(
     generated_types: &BTreeMap<String, String>,
     policy: MoxelChartSeriesAutomaticName,
     font_scale: AbsoluteFontScale,
+    xml_2_22: bool,
 ) -> Result<String, MxlDiagnostic> {
     let body = ibcmd_compiler::compiler::bodies::mxl::decode_compatible_mxl(bytes)
         .map_err(|error| binary_container_diagnostic(error.to_string()))?;
@@ -157,6 +159,7 @@ pub(super) fn extract_for_source_layout(
         None,
         policy.into(),
         font_scale,
+        xml_2_22,
     )
 }
 
