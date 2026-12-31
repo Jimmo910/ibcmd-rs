@@ -90,8 +90,6 @@ pub struct Preflight {
     pub files: Vec<String>,
     pub missing_references: Vec<MissingReference>,
     pub ready: bool,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub warning: Option<&'static str>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub warnings: Vec<String>,
 }
@@ -134,7 +132,6 @@ fn open_session(
 /// Contents are private: callers cannot substitute compiled rows or fingerprints.
 pub struct Plan {
     summary: Preflight,
-    storage: ibcmd_filedb::ConfigStorage,
     snapshot: String,
     source: HeldSourceRoot,
     rows: Option<Vec<ibcmd_filedb::ConfigRow>>,
@@ -166,9 +163,10 @@ impl Plan {
             let rows = self.rows.as_ref().ok_or_else(|| anyhow!("unresolved references; confirm dependencies and repeat preflight before importing"))?;
             self.source.require_unchanged()?;
             let session = open_session(&current, self.read_control.as_ref(), guard)?;
-            if session.require_main_config()? != self.storage
-                || session.snapshot()? != self.snapshot
-            {
+            session
+                .configuration_storage()?
+                .require_classic_operation("Частичная загрузка файлов")?;
+            if session.snapshot()? != self.snapshot {
                 bail!("file database changed since import preflight; nothing written");
             }
             session.require_config_write(rows)?;
@@ -316,8 +314,11 @@ fn prepare_locked(
     };
     let target = fs::canonicalize(ibcmd_filedb::data_file(target)).context("file import target")?;
     let mut session = open_session(&target, read_control.as_ref(), guard)?;
-    let storage = session.require_main_config()?;
-    let warning = crate::file_infobase::stage_warning(storage, Some(platform))?;
+    let storage = session.configuration_storage()?;
+    if storage == ibcmd_filedb::ConfigStorage::Objects {
+        crate::file_infobase::require_visible_stage(Some(platform))?;
+    }
+    storage.require_classic_operation("Частичная загрузка файлов")?;
     let snapshot = session.snapshot()?;
     let config = session.config_rows("CONFIG")?;
     let saved = session.config_rows("CONFIGSAVE")?;
@@ -521,7 +522,6 @@ fn prepare_locked(
         (control.check)()?;
     }
     Ok(Plan {
-        storage,
         read_control,
         summary: Preflight {
             target,
@@ -529,7 +529,6 @@ fn prepare_locked(
             missing_references,
             warnings,
             ready,
-            warning,
         },
         snapshot,
         source,

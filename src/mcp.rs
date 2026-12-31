@@ -746,7 +746,6 @@ impl Bound {
         // The actual descriptor is checked before metadata parsing and again
         // INSIDE the atomic publication callback. Model parameters never enter
         // target, policy, settings, source root, or opt-in selection.
-        let warning = plan.summary().warning;
         let result = plan.publish_guarded(
             self.file_path.as_ref().context("file target required")?,
             &mut |metadata| {
@@ -771,11 +770,7 @@ impl Bound {
             Err(error) => return Err(error),
         };
         self.invalidated.store(true, Ordering::SeqCst);
-        let mut response = import_response(rows_staged, &warnings);
-        if let Some(warning) = warning {
-            response["warning"] = json!(warning);
-        }
-        Ok(response)
+        Ok(import_response(rows_staged, &warnings))
     }
 
     #[cfg(any(unix, windows))]

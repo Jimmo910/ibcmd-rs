@@ -93,7 +93,7 @@ pub struct InfobaseConfigImportReport {
     /// from a possibly replaced ConfigSave for combined creation/application.
     #[serde(skip)]
     pub(crate) expected_stage: Option<ibcmd_config_apply::snapshot::StageIdentity>,
-    /// Present only when the platform cannot see the stage until first apply.
+    /// File storage may require a separate first apply or the native platform.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub warning: Option<&'static str>,
     pub scripts: Vec<PathBuf>,
@@ -852,10 +852,17 @@ fn load_sql(
 /// `ConfigSave` for `config apply`, in a file infobase or on PostgreSQL. On
 /// SQL Server `mssql-load-config --script-only` writes the stage's scripts.
 pub fn load_config(args: &InfobaseConfigLoadArgs) -> Result<InfobaseConfigImportReport> {
+    load_config_for(args, crate::file_infobase::StagePurpose::Command)
+}
+
+pub(crate) fn load_config_for(
+    args: &InfobaseConfigLoadArgs,
+    purpose: crate::file_infobase::StagePurpose,
+) -> Result<InfobaseConfigImportReport> {
     let config = resolve_connection(args.connection())?;
     let input = absolute_path(&args.input)?;
     if config.file_infobase.is_some() {
-        return crate::file_infobase::load_cf(&config, &input);
+        return crate::file_infobase::load_cf(&config, &input, purpose);
     }
     if config.postgres()?.is_some() {
         return crate::postgres_infobase::load_cf(&config, &input);
@@ -893,6 +900,13 @@ pub fn load_config(args: &InfobaseConfigLoadArgs) -> Result<InfobaseConfigImport
 }
 
 pub fn import_config(args: &InfobaseConfigImportArgs) -> Result<InfobaseConfigImportReport> {
+    import_config_for(args, crate::file_infobase::StagePurpose::Command)
+}
+
+pub(crate) fn import_config_for(
+    args: &InfobaseConfigImportArgs,
+    purpose: crate::file_infobase::StagePurpose,
+) -> Result<InfobaseConfigImportReport> {
     let original_source_dir = args.source_dir.clone();
     let is_edt = args.edt_source_profile.is_some();
     let (_edt_stage, staged_args) = if let Some(profile) = args.edt_source_profile.as_deref() {
@@ -923,7 +937,7 @@ pub fn import_config(args: &InfobaseConfigImportArgs) -> Result<InfobaseConfigIm
 
     let config = resolve_connection(args.connection())?;
     if config.file_infobase.is_some() {
-        return crate::file_infobase::import(&config, args).map(finish_report);
+        return crate::file_infobase::import(&config, args, purpose).map(finish_report);
     }
     if config.postgres()?.is_some() {
         return crate::postgres_infobase::import(&config, args).map(finish_report);

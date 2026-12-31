@@ -122,15 +122,17 @@ pub fn program_name() -> String {
         .unwrap_or_else(|| "ibcmd".to_string())
 }
 
-/// Archive extraction and an all-skipped partial selection can precede the
-/// ordinary storage read. Admit the report first so refusals use its normal
-/// protection and failure path. Leave open errors to the command itself.
-fn preflight_file_import(common: &Common) -> ibcmd_filedb::Result<()> {
+/// Check readable storage before extraction, even if a partial selection
+/// skips every file. Full imports recheck the store under the writer lock.
+fn preflight_file_import(common: &Common, partial: bool) -> ibcmd_filedb::Result<()> {
     if common.extension.is_none()
         && let Some(path) = common.db_path.as_deref()
         && let Ok(mut db) = ibcmd_filedb::FileDb::open(path)
     {
-        db.require_main_config()?;
+        let storage = db.configuration_storage()?;
+        if partial || matches!(storage, ibcmd_filedb::ConfigStorage::FutureObjects(_)) {
+            storage.require_classic_operation("Частичная загрузка файлов")?;
+        }
     }
     Ok(())
 }
@@ -1064,7 +1066,7 @@ fn run_import(mut request: ImportRequest) -> i32 {
         Err(error) => return operation.fail_with(&format!("{error:#}"), None),
     };
     if (request.source_format == ImportSourceFormat::Edt || source.is_file())
-        && let Err(error) = preflight_file_import(&request.common)
+        && let Err(error) = preflight_file_import(&request.common, false)
     {
         operation.start();
         return report.fail(operation, &error.to_string());
@@ -1122,7 +1124,7 @@ fn run_import_files(mut request: ImportFilesRequest) -> i32 {
         Err(error) => return IMPORT_FILES.fail_with(&format!("{error:#}"), None),
     };
     if (request.partial || request.archive.is_some())
-        && let Err(error) = preflight_file_import(&request.common)
+        && let Err(error) = preflight_file_import(&request.common, true)
     {
         IMPORT_FILES.start();
         return report.fail(IMPORT_FILES, &error.to_string());
@@ -1191,12 +1193,7 @@ fn run_import_files(mut request: ImportFilesRequest) -> i32 {
     }
     let args = import_files_args(&request);
     match crate::infobase::import_config(&args) {
-        Ok(value) => {
-            if let Some(warning) = value.warning {
-                eprintln!("[WARN] {warning}");
-            }
-            report.succeed(IMPORT_FILES, &value)
-        }
+        Ok(value) => report.succeed(IMPORT_FILES, &value),
         Err(error) => match error.downcast_ref::<FilesRefused>() {
             Some(refusal) => refused(refusal),
             None => report.fail(IMPORT_FILES, &format!("{error:#}")),

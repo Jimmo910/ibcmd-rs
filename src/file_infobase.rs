@@ -1,31 +1,20 @@
 //! `infobase config import --db-path` (#374): the import of an XML tree into
 //! a file infobase.
 //!
-//! The platform's own import into a file infobase stages the whole
-//! configuration in `CONFIGSAVE` -- every row, `root`, `version`, `versions`
-//! and a `deleted` row -- for `config apply` to take. This import builds the
-//! same stage from parts that already do it for `.cf` files:
-//!
-//! - the target's `CONFIG` holds no row of the tree's configuration (an empty
-//!   infobase, another configuration): every row is compiled from the tree
-//!   (`mssql::base_free_cf`);
-//! - it holds the configuration: the tree is loaded onto the target's own
-//!   rows as `cf load` loads it onto a `.cf` (`crate::load`), so every object
-//!   the tree left alone keeps the target's bytes.
-//!
-//! Selected import files builds only the listed existing module/owner delta
-//! through `selected`, using held source bytes and an ordinary snapshot.
-//!
-//! The full staged state is exported and compared with the tree before anything is
-//! written (unless `--no-verify`), and `ibcmd-filedb` writes `CONFIGSAVE` in a
-//! locked copy of the data file, keeping the original as a backup.
+//! Full imports plan from the visible main configuration. Classic stores
+//! receive a complete CONFIGSAVE stage. Object stores receive a generation
+//! and a version marker. Both use the same XML verification before writing.
+//! Selected imports and combined creation retain their classic stage contract.
 
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, anyhow, bail, ensure};
-use ibcmd_filedb::{ConfigRow, ConfigStorage, Timestamp};
+use ibcmd_filedb::{
+    ConfigHead, ConfigRow, ConfigStorage, ObjectConfigRow, ObjectConfigSource, Timestamp,
+    WriteSession,
+};
 
 use crate::cli::{InfobaseConfigImportArgs, InfobaseImportStageMode, InfobaseImportVerify};
 use crate::infobase::{ConnectionConfig, InfobaseConfigImportReport, absolute_path};
@@ -49,9 +38,8 @@ impl std::fmt::Display for InvisibleStage {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(
             "Платформа 8.5.4.2145 не увидит конфигурацию из CONFIGSAVE в новой файловой базе. \
-             Для создания базы и загрузки конфигурации используйте штатный ibcmd. \
-             Можно также загрузить конфигурацию в базу, где уже применена конфигурация \
-             в режиме Version8_3_27 или Version8_5_1 без признака объектного хранения.",
+             Для полной загрузки XML в режиме Version8_3_27 или Version8_5_1 создайте пустую базу \
+             и отдельно выполните infobase config import. Для применения нужен штатный ibcmd.",
         )
     }
 }
@@ -65,7 +53,7 @@ pub(crate) fn require_visible_stage(platform: Option<PlatformSpec>) -> Result<()
     Ok(())
 }
 
-pub(crate) fn stage_warning(
+fn classic_stage_warning(
     storage: ConfigStorage,
     platform: Option<PlatformSpec>,
 ) -> Result<Option<&'static str>> {
@@ -80,6 +68,108 @@ pub(crate) fn stage_warning(
     ))
 }
 
+/// Creation checks an exact CONFIGSAVE receipt before combined apply.
+/// It does not opt into generation publication.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum StagePurpose {
+    Command,
+    Creation,
+}
+
+const APPLY_WARNING: &str = "Конфигурация подготовлена в хранилище 8.5.4. Для применения изменений используйте штатный ibcmd 8.5.4 (infobase config apply).";
+
+struct Publication {
+    backend: &'static str,
+    counts: (usize, usize),
+    backup: PathBuf,
+    warning: Option<&'static str>,
+}
+
+impl Publication {
+    fn classic(report: ibcmd_filedb::ReplaceReport, warning: Option<&'static str>) -> Self {
+        Self {
+            backend: "file-infobase-configsave-stage",
+            counts: (report.rows_before, report.rows_after),
+            backup: report.backup,
+            warning,
+        }
+    }
+}
+
+/// The planner produces contiguous parts in ascending order. Move version
+/// first so the writer can check the marker without spooling the other rows.
+fn object_input(mut rows: Vec<ConfigRow>) -> ibcmd_filedb::Result<Vec<ObjectConfigRow>> {
+    let version = rows
+        .iter()
+        .position(|row| row.file_name == "version")
+        .ok_or_else(|| ibcmd_filedb::Error::Refused("missing version".into()))?;
+    rows.rotate_left(version);
+    let mut input = Vec::new();
+    let mut parts = rows.into_iter().peekable();
+    while let Some(first) = parts.next() {
+        let name = first.file_name;
+        let invalid = || ibcmd_filedb::Error::Refused(format!("invalid stage parts for {name}"));
+        if first.part_no != 0 || first.attributes != 0 {
+            return Err(invalid());
+        }
+        let mut binary = first.binary;
+        let mut next = 1_u32;
+        while let Some(part) = parts.next_if(|part| part.file_name == name) {
+            if part.part_no != next || part.data_size != first.data_size || part.attributes != 0 {
+                return Err(invalid());
+            }
+            binary
+                .try_reserve(part.binary.len())
+                .map_err(|_| invalid())?;
+            binary.extend(part.binary);
+            next = next.checked_add(1).ok_or_else(invalid)?;
+        }
+        if binary.len() as u64 != first.data_size {
+            return Err(invalid());
+        }
+        input.push(ObjectConfigRow {
+            name,
+            binary,
+            version: None,
+        });
+    }
+    Ok(input)
+}
+
+fn publish_objects(
+    session: WriteSession,
+    identity: &str,
+    source: ObjectConfigSource,
+    platform: Option<PlatformSpec>,
+    stage: &mut Stage,
+    check: impl FnMut(&fs::Metadata) -> ibcmd_filedb::Result<()>,
+) -> Result<Publication> {
+    let rows = object_input(std::mem::take(&mut stage.rows))?;
+    let prepared = session
+        .prepare_object_configuration_at_snapshot_guarded(
+            identity,
+            source,
+            rows.into_iter().map(Ok),
+            check,
+        )
+        .map_err(|error| match error {
+            ibcmd_filedb::Error::Refused(_)
+            | ibcmd_filedb::Error::Unsupported(_)
+            | ibcmd_filedb::Error::Corrupt(_) => anyhow::Error::new(error).context(
+                "Не удалось подготовить конфигурацию в хранилище 8.5.4. Используйте штатный ibcmd.",
+            ),
+            _ => anyhow::Error::new(error),
+        })?;
+    Ok(Publication {
+        backend: "file-infobase-object-stage",
+        counts: (prepared.rows_before, prepared.rows_after),
+        backup: prepared.backup,
+        warning: (prepared.requires_native_apply
+            || platform.is_some_and(|p| p.has_only_format_evidence()))
+        .then_some(APPLY_WARNING),
+    })
+}
+
 /// Check the input before compilation or creation. The actual version row
 /// is also checked under the writer lock before publishing CONFIGSAVE.
 pub(crate) fn require_classic_xml(root: &Path) -> Result<()> {
@@ -91,6 +181,7 @@ pub(crate) fn require_classic_xml(root: &Path) -> Result<()> {
 pub(crate) fn import(
     config: &ConnectionConfig,
     args: &InfobaseConfigImportArgs,
+    purpose: StagePurpose,
 ) -> Result<InfobaseConfigImportReport> {
     if args.native_files.is_some() {
         return selected::import(config, args);
@@ -104,32 +195,66 @@ pub(crate) fn import(
     // is written: an open infobase is refused at once, and nothing changes
     // CONFIG between the read the stage is built on and the write.
     let mut session = ibcmd_filedb::open_for_write(data_file).map_err(|err| anyhow!("{err}"))?;
-    let warning = stage_warning(session.require_main_config()?, config.file_platform)?;
-    if session.has_object_tables()? {
-        require_classic_xml(&source_root)?;
-    }
-    let stage = plan_stage(
-        session
-            .config_rows("CONFIG")
-            .map_err(|err| anyhow!("{err}"))?,
-        &source_root,
-        source_version,
-        args,
-    )?;
-    session.require_config_write(&stage.rows)?;
-    let written = session
-        .replace("CONFIGSAVE", &stage.rows)
-        .map_err(|err| anyhow!("{err}"))
-        .with_context(|| format!("не удалось записать CONFIGSAVE в {}", data_file.display()))?;
+    let objects = purpose == StagePurpose::Command
+        && session.configuration_storage()? == ConfigStorage::Objects;
+    let (stage, written) = if objects {
+        let identity = session.snapshot()?;
+        let main = session
+            .object_configuration(ConfigHead::Main)?
+            .context("File configuration storage changed")?;
+        let target = crate::mssql_dump::FileInfobaseConfig {
+            published: main.rows,
+            stored_names: main.names,
+        };
+        let mut stage = plan_target(target, &source_root, source_version, args, true)?;
+        let mut cancelled = None;
+        let result = publish_objects(
+            session,
+            &identity,
+            ObjectConfigSource::Import,
+            config.file_platform,
+            &mut stage,
+            |_| {
+                crate::cancel::check().map_err(|error| {
+                    let message = error.to_string();
+                    cancelled = Some(error);
+                    ibcmd_filedb::Error::Refused(message)
+                })
+            },
+        );
+        if let Some(error) = cancelled {
+            return Err(error.into());
+        }
+        (stage, result?)
+    } else {
+        let warning = classic_stage_warning(session.require_main_config()?, config.file_platform)?;
+        if session.has_object_tables()? {
+            require_classic_xml(&source_root)?;
+        }
+        let stage = plan_stage(
+            session.config_rows("CONFIG")?,
+            &source_root,
+            source_version,
+            args,
+        )?;
+        session.require_config_write(&stage.rows)?;
+        let written = session
+            .replace("CONFIGSAVE", &stage.rows)
+            .with_context(|| format!("не удалось записать CONFIGSAVE в {}", data_file.display()))?;
+        (stage, Publication::classic(written, warning))
+    };
     let mut report = stage.report(
         config,
         source_root,
         Some(source_version),
-        "file-infobase-configsave-stage",
-        (written.rows_before, written.rows_after),
+        written.backend,
+        written.counts,
         Some(written.backup),
     );
-    report.warning = warning;
+    report.warning = written.warning;
+    if objects {
+        report.expected_stage = None;
+    }
     Ok(report)
 }
 
@@ -202,18 +327,30 @@ pub(crate) fn plan_stage(
     args: &InfobaseConfigImportArgs,
 ) -> Result<Stage> {
     let target = crate::mssql_dump::file_infobase_config(config_rows)?;
-    let configuration = tree_configuration_facts(source_root)?.uuid;
+    plan_target(target, source_root, source_version, args, false)
+}
+
+fn plan_target(
+    target: crate::mssql_dump::FileInfobaseConfig,
+    source_root: &Path,
+    source_version: InfobaseConfigSourceVersion,
+    args: &InfobaseConfigImportArgs,
+    objects: bool,
+) -> Result<Stage> {
+    let facts = tree_configuration_facts(source_root)?;
+    let configuration = facts.uuid;
+    let target_name = if objects { "main:head" } else { "CONFIG" };
     let (base_free, reason) = match args.stage_mode {
         InfobaseImportStageMode::BaseFree => (true, "asked for (--base-free)".to_string()),
         InfobaseImportStageMode::Patch => (false, "asked for".to_string()),
         InfobaseImportStageMode::Auto => {
             if target.published.is_empty() {
-                (true, "the target's CONFIG is empty".to_string())
+                (true, format!("the target's {target_name} is empty"))
             } else if target.published.contains_key(&configuration) {
                 (
                     false,
                     format!(
-                        "the target's CONFIG ({} rows) holds configuration {configuration}",
+                        "the target's {target_name} ({} rows) holds configuration {configuration}",
                         target.published.len()
                     ),
                 )
@@ -221,7 +358,7 @@ pub(crate) fn plan_stage(
                 (
                     true,
                     format!(
-                        "the target's CONFIG ({} rows) holds no row of configuration {configuration}",
+                        "the target's {target_name} ({} rows) holds no row of configuration {configuration}",
                         target.published.len()
                     ),
                 )
@@ -230,7 +367,7 @@ pub(crate) fn plan_stage(
     };
     if !base_free && !target.published.contains_key(&configuration) {
         bail!(
-            "в CONFIG информационной базы нет конфигурации {configuration}: загрузите дерево без --patch"
+            "в {target_name} информационной базы нет конфигурации {configuration}: загрузите дерево без --patch"
         );
     }
     let crate::mssql_dump::FileInfobaseConfig {
@@ -239,7 +376,7 @@ pub(crate) fn plan_stage(
     } = target;
 
     let mut warnings = Vec::new();
-    let entries = if base_free {
+    let mut entries = if base_free {
         crate::mssql::base_free_cf::file_import_entries(
             source_root,
             source_version,
@@ -252,6 +389,33 @@ pub(crate) fn plan_stage(
     for service in ["root", "version", "versions"] {
         if !entries.contains_key(service) {
             bail!("стадия загрузки без строки {service}: конфигурация не собрана");
+        }
+    }
+
+    if objects {
+        use ibcmd_restructure::brace::{Brace, serialize_row};
+        use ibcmd_restructure::configuration_service::{inflate_complete_row, parse_version_plain};
+        let version = entries.get_mut("version").context("missing version")?;
+        let service = parse_version_plain(&inflate_complete_row(version)?)?;
+        ensure!(
+            service.compatibility == facts.compatibility
+                && service
+                    .features
+                    .iter()
+                    .map(String::as_str)
+                    .eq(facts.features),
+            "object stage version differs from Configuration.xml"
+        );
+        // Native 8.5.4 XML import stores featureless 80501 as format 216.
+        // The shared archive compiler normally emits 217 for this mode.
+        if service.compatibility == 80501 && service.features.is_empty() {
+            let record = Brace::list(vec![
+                Brace::num(216),
+                Brace::num(0),
+                Brace::list(vec![Brace::num(80501), Brace::num(0)]),
+            ]);
+            *version =
+                ibcmd_restructure::names::deflate(&serialize_row(&Brace::list(vec![record])))?;
         }
     }
 
@@ -320,8 +484,9 @@ pub(crate) fn plan_stage(
 pub(crate) fn load_cf(
     config: &ConnectionConfig,
     input: &Path,
+    purpose: StagePurpose,
 ) -> Result<InfobaseConfigImportReport> {
-    load_cf_with_check(config, input, &mut || {
+    load_cf_with_check(config, input, purpose, &mut || {
         crate::cancel::check().map_err(Into::into)
     })
 }
@@ -329,6 +494,7 @@ pub(crate) fn load_cf(
 fn load_cf_with_check(
     config: &ConnectionConfig,
     input: &Path,
+    purpose: StagePurpose,
     check: &mut dyn FnMut() -> Result<()>,
 ) -> Result<InfobaseConfigImportReport> {
     let data_file = config
@@ -336,10 +502,20 @@ fn load_cf_with_check(
         .as_deref()
         .ok_or_else(|| anyhow!("no file infobase"))?;
     let mut session = ibcmd_filedb::open_for_write(data_file).map_err(|err| anyhow!("{err}"))?;
+    if purpose == StagePurpose::Creation {
+        session.require_main_config()?;
+    }
     let source = ibcmd_config_apply::snapshot::file::read_for_cf_stage(&mut session)?;
-    let warning = stage_warning(source.storage, config.file_platform)?;
-    let stage = plan_cf_stage_from_snapshot(&source.configuration.active, input)?;
-    session.require_config_write(&stage.rows)?;
+    let objects = purpose == StagePurpose::Command && source.storage == ConfigStorage::Objects;
+    let warning = if objects {
+        None
+    } else {
+        classic_stage_warning(source.storage, config.file_platform)?
+    };
+    let mut stage = plan_cf_stage_from_snapshot(&source.configuration.active, input)?;
+    if !objects {
+        session.require_config_write(&stage.rows)?;
+    }
     if config.targets_file_854()? {
         use ibcmd_restructure::configuration_service::{inflate_complete_row, parse_version_plain};
         let version = stage
@@ -359,40 +535,57 @@ fn load_cf_with_check(
     // The writer checks once before work and once after the verified
     // private generation, before it publishes either image or backup.
     let mut rejected = None;
-    let result = session.mutate_at_snapshot_guarded(
-        source.source_identity(),
-        &[ibcmd_filedb::Mutation::Config {
-            table: "CONFIGSAVE",
-            rows: &stage.rows,
-        }],
-        |_| match check() {
-            Ok(()) => Ok(()),
-            Err(error) => {
-                let message = error.to_string();
-                rejected = Some(error);
-                Err(ibcmd_filedb::Error::Refused(message))
-            }
-        },
-    );
+    let guard = |_: &fs::Metadata| match check() {
+        Ok(()) => Ok(()),
+        Err(error) => {
+            let message = error.to_string();
+            rejected = Some(error);
+            Err(ibcmd_filedb::Error::Refused(message))
+        }
+    };
+    let result = if objects {
+        publish_objects(
+            session,
+            source.source_identity(),
+            ObjectConfigSource::CfLoad,
+            config.file_platform,
+            &mut stage,
+            guard,
+        )
+    } else {
+        session
+            .mutate_at_snapshot_guarded(
+                source.source_identity(),
+                &[ibcmd_filedb::Mutation::Config {
+                    table: "CONFIGSAVE",
+                    rows: &stage.rows,
+                }],
+                guard,
+            )
+            .with_context(|| format!("не удалось записать CONFIGSAVE в {}", data_file.display()))
+            .and_then(|mut written| {
+                ensure!(
+                    written.len() == 1,
+                    "CF File publication returned unexpected mutation reports"
+                );
+                Ok(Publication::classic(written.remove(0), warning))
+            })
+    };
     if let Some(error) = rejected {
         return Err(error.context("CF File publication refused"));
     }
-    let mut written = result
-        .map_err(|err| anyhow!("{err}"))
-        .with_context(|| format!("не удалось записать CONFIGSAVE в {}", data_file.display()))?;
-    ensure!(
-        written.len() == 1,
-        "CF File publication returned unexpected mutation reports"
-    );
-    let written = written.remove(0);
+    let written = result?;
     let mut report = stage.load_report(
         config,
         input,
-        "file-infobase-configsave-stage",
-        (written.rows_before, written.rows_after),
+        written.backend,
+        written.counts,
         Some(written.backup),
     );
-    report.warning = warning;
+    report.warning = written.warning;
+    if objects {
+        report.expected_stage = None;
+    }
     Ok(report)
 }
 
@@ -733,12 +926,12 @@ mod tests {
             trust_server_certificate: false,
         };
         let cf = fixture.join("tiny.cf");
-        load_cf(&config, &cf).unwrap();
+        load_cf(&config, &cf, StagePurpose::Command).unwrap();
         let before = fs::read(&path).unwrap();
         let backup = ibcmd_filedb::backup_file(&path);
         let old_backup = fs::read(&backup).unwrap();
         let mut checks = 0;
-        let error = load_cf_with_check(&config, &cf, &mut || {
+        let error = load_cf_with_check(&config, &cf, StagePurpose::Command, &mut || {
             checks += 1;
             // First: after plan; second: writer before work; third: verified
             // private generation immediately before publication.
@@ -753,6 +946,21 @@ mod tests {
         assert_eq!(fs::read(&path).unwrap(), before);
         assert_eq!(fs::read(&backup).unwrap(), old_backup);
         assert_eq!(fs::read_dir(&*scratch).unwrap().count(), 2);
+    }
+
+    #[test]
+    fn object_input_joins_parts_and_sends_version_first() {
+        let entries = BTreeMap::from([
+            ("body".to_string(), vec![7; PART_BYTES + 1]),
+            ("version".to_string(), vec![1]),
+        ]);
+        let mut rows = stage_rows(&entries, &[]).unwrap();
+        let joined = object_input(rows.clone()).unwrap();
+        assert_eq!(joined[0].name, "version");
+        let body = joined.iter().find(|row| row.name == "body").unwrap();
+        assert_eq!(body.binary, entries["body"]);
+        rows[1].part_no = 2;
+        assert!(object_input(rows).is_err());
     }
 
     #[test]

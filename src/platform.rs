@@ -22,7 +22,7 @@ pub use ibcmd_platform_spec::platform::{
 pub(crate) fn require_apply_profile(platform: PlatformSpec) -> anyhow::Result<()> {
     if platform.has_only_format_evidence() {
         let advice = if platform.release() == [8, 5, 4] {
-            "В новой файловой базе штатный config apply не увидит конфигурацию из CONFIGSAVE. Для создания базы и загрузки конфигурации используйте штатный ibcmd."
+            "Для применения конфигурации из объектного хранилища используйте штатный ibcmd. В новой файловой базе он не увидит конфигурацию из CONFIGSAVE."
         } else {
             "Для конфигурации, подготовленной штатными средствами, используйте штатный config apply."
         };
