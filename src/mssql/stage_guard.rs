@@ -92,6 +92,9 @@ pub struct StageVerification {
     pub checked_files: usize,
     /// Of them, identical to the byte.
     pub identical_files: usize,
+    /// One entry per form that lost named handlers during import.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
     /// Rows of the staged state (stored and staged).
     pub state_rows: usize,
     pub read_seconds: f64,
@@ -369,6 +372,7 @@ fn verify_comparison(
     }
     Ok(StageVerification {
         checked_files: outcome.compared,
+        warnings: outcome.warnings,
         identical_files: outcome.identical,
         state_rows: export.state_rows,
         read_seconds: export.read_ms as f64 / 1000.0,
@@ -577,6 +581,7 @@ struct Outcome {
     seen: HashSet<String>,
     compared: usize,
     identical: usize,
+    warnings: Vec<String>,
     differences: Vec<FileDifference>,
 }
 
@@ -601,6 +606,7 @@ struct TreeComparer {
 struct Compared {
     compared: usize,
     identical: usize,
+    warnings: Vec<String>,
     differences: Vec<FileDifference>,
 }
 
@@ -799,7 +805,10 @@ impl TreeComparer {
         }
         let mut differences = std::mem::take(&mut outcome.differences);
         differences.sort_by(|left, right| left.path.cmp(&right.path));
+        outcome.warnings.sort();
+        outcome.warnings.dedup();
         Ok(Compared {
+            warnings: std::mem::take(&mut outcome.warnings),
             compared: outcome.compared,
             identical: outcome.identical,
             differences,
@@ -834,10 +843,11 @@ impl FileSink for TreeComparer {
         if is_generation_file(&relative) || !in_scope(&self.scope, &relative) {
             return Ok(());
         }
-        let compare = |source: &[u8]| {
+        let mut warning = None;
+        let mut compare = |source: &[u8]| {
             match &self.comparison {
                 Comparison::Active(proof) => {
-                    if strict_source_content_equal(&relative, bytes, source) {
+                    if strict_import_content_equal(&relative, bytes, source, &mut warning) {
                         if relative.ends_with("/Ext/Form.xml") {
                             proof.record_form(&relative, sha256_hex(source));
                         }
@@ -847,7 +857,7 @@ impl FileSink for TreeComparer {
                     return Some(Difference::Changed { leaves: Vec::new() });
                 }
                 Comparison::Retained(proof) => {
-                    if strict_source_content_equal(&relative, bytes, source)
+                    if strict_import_content_equal(&relative, bytes, source, &mut warning)
                         || proof.allows(&relative, bytes, source)
                     {
                         return None;
@@ -859,7 +869,7 @@ impl FileSink for TreeComparer {
                 Comparison::Default => {}
             }
 
-            let leaves = compare_content(&relative, bytes, source)?;
+            let leaves = compare_import_content(&relative, bytes, source, &mut warning)?;
             if self.allow_reader_edition
                 && relative == "Configuration.xml"
                 && ibcmd_xml::metadata::matches_configuration_reader_edition(source, bytes)
@@ -891,6 +901,9 @@ impl FileSink for TreeComparer {
             .outcome
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(message) = warning {
+            outcome.warnings.push(message);
+        }
         outcome.seen.insert(relative.clone());
         outcome.compared += 1;
         match difference {
@@ -985,20 +998,96 @@ fn template_scale_matches(relative: &str, state: &[u8], tree: &[u8]) -> bool {
 /// `None` when the two contents are the same file; otherwise where they
 /// differ (a few lines of text for a message).
 fn compare_content(relative: &str, state: &[u8], tree: &[u8]) -> Option<Vec<String>> {
+    compare_import_content(relative, state, tree, &mut None)
+}
+
+pub(super) fn handler_warning(
+    relative: &str,
+    losses: &[ibcmd_xml::source_defaults::DroppedHandler],
+) -> Option<String> {
+    use ibcmd_xml::source_defaults::DroppedHandler;
+    if losses.is_empty() {
+        return None;
+    }
+    let dropped = losses
+        .iter()
+        .map(|loss| match loss {
+            DroppedHandler::Command { command, handler } => {
+                format!("команда {command:?}, обработчик {handler:?}")
+            }
+            DroppedHandler::Event { event, handler } => {
+                format!("событие {event:?}, обработчик {handler:?}")
+            }
+        })
+        .collect::<Vec<_>>();
+    Some(format!(
+        "{relative}: пропущены обработчики формы ({})",
+        dropped.join("; ")
+    ))
+}
+
+fn projected_form_matches(
+    relative: &str,
+    state: &[u8],
+    source: &[u8],
+    warning: &mut Option<String>,
+) -> bool {
+    let mut parts = relative.rsplit(['/', '\\']);
+    if !parts
+        .next()
+        .is_some_and(|file| file.eq_ignore_ascii_case("Form.xml"))
+        || !parts
+            .next()
+            .is_some_and(|dir| dir.eq_ignore_ascii_case("Ext"))
+        || parts.next().is_none()
+    {
+        return false;
+    }
+    // This guard compares main configurations. Extension imports use their descriptor-aware guard.
+    let Some(projection) = ibcmd_form_writer::project_form_handler_slots_with_losses(source, false)
+    else {
+        return false;
+    };
+    if !ibcmd_xml::equal_ignoring_source_formatting(state, &projection.xml) {
+        let normalized = normalize_import_xml(relative, &projection.xml, None);
+        if matches!(normalized, std::borrow::Cow::Borrowed(_))
+            || !ibcmd_xml::equal_ignoring_source_formatting(state, &normalized)
+        {
+            return false;
+        }
+    }
+    *warning = handler_warning(relative, &projection.dropped);
+    true
+}
+
+fn compare_import_content(
+    relative: &str,
+    state: &[u8],
+    tree: &[u8],
+    warning: &mut Option<String>,
+) -> Option<Vec<String>> {
     if state == tree {
         return None;
     }
     match content_kind(relative) {
         ContentKind::Xml => {
             compare_xml(state, tree)?;
-            if template_scale_matches(relative, state, tree) {
+            if template_scale_matches(relative, state, tree)
+                || projected_form_matches(relative, state, tree, warning)
+            {
                 return None;
             }
-            let normalized = normalize_native_import_tree_xml(relative, tree);
-            if state == normalized.as_ref() {
-                return None;
+            let mut losses = Vec::new();
+            let normalized = normalize_import_xml(relative, tree, Some(&mut losses));
+            let difference = if state == normalized.as_ref() {
+                None
+            } else {
+                compare_xml(state, &normalized)
+            };
+            if difference.is_none() {
+                *warning = handler_warning(relative, &losses);
             }
-            compare_xml(state, normalized.as_ref())
+            difference
         }
         ContentKind::Text => compare_text(state, tree),
         ContentKind::Binary => Some(vec![format!(
@@ -1013,6 +1102,24 @@ fn compare_content(relative: &str, state: &[u8], tree: &[u8]) -> Option<Vec<Stri
 /// scalar whitespace and some XML structure for diagnostics; it is not an
 /// equivalence contract for publishing a newly compiled artifact.
 pub(crate) fn strict_source_content_equal(relative: &str, state: &[u8], tree: &[u8]) -> bool {
+    strict_content_equal(relative, state, tree, None)
+}
+
+pub(crate) fn strict_import_content_equal(
+    relative: &str,
+    state: &[u8],
+    tree: &[u8],
+    warning: &mut Option<String>,
+) -> bool {
+    strict_content_equal(relative, state, tree, Some(warning))
+}
+
+fn strict_content_equal(
+    relative: &str,
+    state: &[u8],
+    tree: &[u8],
+    warning: Option<&mut Option<String>>,
+) -> bool {
     if state == tree {
         return true;
     }
@@ -1023,8 +1130,20 @@ pub(crate) fn strict_source_content_equal(relative: &str, state: &[u8], tree: &[
             {
                 return true;
             }
-            let normalized = normalize_native_import_tree_xml(relative, tree);
-            ibcmd_xml::equal_ignoring_source_formatting(state, normalized.as_ref())
+            let Some(out) = warning else {
+                let normalized = normalize_native_import_tree_xml(relative, tree);
+                return ibcmd_xml::equal_ignoring_source_formatting(state, &normalized);
+            };
+            if projected_form_matches(relative, state, tree, out) {
+                return true;
+            }
+            let mut losses = Vec::new();
+            let normalized = normalize_import_xml(relative, tree, Some(&mut losses));
+            let equal = ibcmd_xml::equal_ignoring_source_formatting(state, &normalized);
+            if equal {
+                *out = handler_warning(relative, &losses);
+            }
+            equal
         }
         ContentKind::Text => {
             let normalize = |bytes: &[u8]| {
@@ -1057,7 +1176,15 @@ fn normalize_native_import_tree_xml<'a>(
     relative: &str,
     tree: &'a [u8],
 ) -> std::borrow::Cow<'a, [u8]> {
-    use ibcmd_xml::import_forms::{ImportDocument, normalize_with_shortcuts};
+    normalize_import_xml(relative, tree, Some(&mut Vec::new()))
+}
+
+fn normalize_import_xml<'a>(
+    relative: &str,
+    tree: &'a [u8],
+    losses: Option<&mut Vec<ibcmd_xml::source_defaults::DroppedHandler>>,
+) -> std::borrow::Cow<'a, [u8]> {
+    use ibcmd_xml::import_forms::{ImportDocument, normalize_with_handler_losses};
     let mut out = ibcmd_xml::import_synonyms::without_empty_standard_tabular_synonyms(tree)
         .map(std::borrow::Cow::Owned)
         .unwrap_or(std::borrow::Cow::Borrowed(tree));
@@ -1070,7 +1197,8 @@ fn normalize_native_import_tree_xml<'a>(
         None
     };
     if let Some(kind) = kind
-        && let Some(normalized) = normalize_with_shortcuts(out.as_ref(), kind, host_form_shortcut)
+        && let Some(normalized) =
+            normalize_with_handler_losses(out.as_ref(), kind, host_form_shortcut, losses)
     {
         out = std::borrow::Cow::Owned(normalized);
     }
@@ -1805,6 +1933,115 @@ mod tests {
             .split('/')
             .fold(comparer.output_root.clone(), |path, part| path.join(part));
         comparer.accept(&path, bytes).unwrap();
+    }
+
+    #[test]
+    fn managed_form_slots_only_project_the_source_and_report_each_loss_once() {
+        const PATH: &str = "CommonForms/Test/Ext/Form.xml";
+        let form = |actions: &str, events: &str| {
+            xml(&format!(
+                r#"<Form xmlns="http://v8.1c.ru/8.3/xcf/logform" version="2.20">{events}<Commands><Command name="Run">{actions}</Command></Commands></Form>"#
+            ))
+        };
+        let check = |source: &[u8], state: &[u8]| {
+            let (_root, comparer) = comparer(&[(PATH, source)], &[]);
+            produce(&comparer, PATH, state);
+            let result = comparer.finish().unwrap();
+            let mut warning = None;
+            assert_eq!(
+                strict_import_content_equal(PATH, state, source, &mut warning),
+                result.differences.is_empty()
+            );
+            assert_eq!(warning.as_slice(), result.warnings.as_slice());
+            result
+        };
+        let source = form("<Action>Old</Action><Action>New</Action>", "");
+        let state = form("<Action>New</Action>", "");
+        let result = check(&source, &state);
+        assert!(result.differences.is_empty());
+        assert_eq!(result.warnings.len(), 1);
+        for part in [PATH, "Run", "Old"] {
+            assert!(result.warnings[0].contains(part));
+        }
+        assert!(!result.warnings[0].contains("New"));
+        let changed = form("<Action>New</Action>", "<AutoTitle>false</AutoTitle>");
+        for (input, output) in [(&source, &changed), (&state, &source)] {
+            let result = check(input, output);
+            assert_eq!(result.differences.len(), 1);
+            assert!(result.warnings.is_empty());
+        }
+
+        let both = form(
+            r#"<Action callType="Before">First</Action><Action callType="After">Last</Action>"#,
+            "",
+        );
+        let kept = form("<Action>First</Action><Action>Last</Action>", "");
+        for (input, output) in [(&both, &kept), (&state, &state)] {
+            let result = check(input, output);
+            assert!(result.differences.is_empty());
+            assert!(result.warnings.is_empty());
+        }
+        assert_eq!(
+            check(&both, &form("<Action>Last</Action>", ""))
+                .differences
+                .len(),
+            1
+        );
+
+        let events = r#"<Events><Event name="OnOpen">Earlier</Event><Event name="OnOpen">Open</Event></Events>"#;
+        let last = r#"<Events><Event name="OnOpen">Open</Event></Events>"#;
+        let button = "<ChildItems><Button><BackColor>auto</BackColor></Button></ChildItems>";
+        let plain = "<ChildItems><Button/></ChildItems>";
+        for (actions, kept, before, after, lost) in [
+            (
+                "<Action>Old</Action><Action>New</Action>",
+                "<Action>New</Action>",
+                "",
+                "",
+                "Old",
+            ),
+            ("", "", events, last, "Earlier"),
+        ] {
+            let input = form(actions, &format!("{before}{button}"));
+            let output = form(kept, &format!("{after}{plain}"));
+            let result = check(&input, &output);
+            assert!(result.differences.is_empty());
+            assert_eq!(result.warnings.len(), 1);
+            assert!(result.warnings[0].contains(lost));
+            let changed = form(kept, &format!("{after}{plain}<AutoTitle>false</AutoTitle>"));
+            let refused = check(&input, &changed);
+            assert_eq!(refused.differences.len(), 1);
+            assert!(refused.warnings.is_empty());
+        }
+        let separate = r#"<Events><Event name="OnOpen" callType="Before">Earlier</Event><Event name="OnOpen" callType="After">Open</Event></Events>"#;
+        let input = form("", &format!("{separate}{button}"));
+        let kept = check(&input, &form("", &format!("{events}{plain}")));
+        assert!(kept.differences.is_empty());
+        assert!(kept.warnings.is_empty());
+        let missing = check(&input, &form("", &format!("{last}{plain}")));
+        assert_eq!(missing.differences.len(), 1);
+        assert!(missing.warnings.is_empty());
+
+        let versionless = check(
+            &xml(&format!("<Form>{events}</Form>")),
+            &xml(&format!("<Form>{last}</Form>")),
+        );
+        assert!(versionless.differences.is_empty());
+        assert_eq!(versionless.warnings.len(), 1);
+        assert!(versionless.warnings[0].contains("Earlier"));
+        let event_only = check(&form("", events), &form("", last));
+        assert!(event_only.differences.is_empty());
+        assert_eq!(event_only.warnings.len(), 1);
+        assert!(event_only.warnings[0].contains("Earlier"));
+        let result = check(
+            &form("<Action>Old</Action><Action>New</Action>", events),
+            &form("<Action>New</Action>", last),
+        );
+        assert!(result.differences.is_empty());
+        assert_eq!(result.warnings.len(), 1);
+        for part in ["OnOpen", "Earlier", "Run", "Old"] {
+            assert!(result.warnings[0].contains(part));
+        }
     }
 
     #[test]
