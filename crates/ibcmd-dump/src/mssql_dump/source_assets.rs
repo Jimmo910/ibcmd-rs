@@ -3658,7 +3658,7 @@ mod mxl_source_asset_tests {
 
     #[test]
     fn absolute_template_font_scale_follows_origin_and_configuration_mode() {
-        use super::super::SourceOrigin::{Infobase, Standalone};
+        use super::super::SourceOrigin::{FullCf, FullInfobase, Infobase, Standalone};
         use super::super::template_font_scale;
         use super::super::tests::configuration_properties_row;
         use InfobaseConfigSourceVersion::{V2_20, V2_21, V2_22};
@@ -3682,6 +3682,8 @@ mod mxl_source_asset_tests {
                 let plain = format!("MOXCEL\0\u{8}\0\u{1}\0\u{c}\0\u{feff}{body}");
                 let blob = deflate_bytes(plain.as_bytes()).unwrap();
                 for (origin, version, stored, omit) in [
+                    (FullInfobase, V2_22, "80306", scale == 100),
+                    (FullCf, V2_22, "80306", mask == 63),
                     (Infobase, V2_20, "1", scale == 100),
                     (Infobase, V2_21, "1", scale == 100),
                     (Infobase, V2_22, "80306", scale == 100),

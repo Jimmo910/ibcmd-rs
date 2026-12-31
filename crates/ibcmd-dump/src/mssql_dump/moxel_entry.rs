@@ -106,10 +106,12 @@ pub(super) fn template_font_scale(
     use ibcmd_metadata_model::metadata_model::objects::parts::Compat;
 
     let old_mode_policy = match origin {
-        SourceOrigin::Infobase => AbsoluteFontScale::OmitDefault,
+        SourceOrigin::FullInfobase | SourceOrigin::Infobase => AbsoluteFontScale::OmitDefault,
         // A CF cannot tell us whether the source base had been applied.
         // Preserve the XML author's choice when the record encodes it.
-        SourceOrigin::Standalone => AbsoluteFontScale::PreserveMask,
+        SourceOrigin::FullCf | SourceOrigin::VerifiedCf(_) | SourceOrigin::Standalone => {
+            AbsoluteFontScale::PreserveMask
+        }
         // EPF/ERF packages have no configuration mode.
         SourceOrigin::External(_) => {
             return if source_version == super::InfobaseConfigSourceVersion::V2_22 {
