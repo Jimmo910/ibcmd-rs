@@ -35,9 +35,7 @@ use super::*;
 // as before. The constructors below read the root (`module_blob`, the 2.21
 // writer).
 use ibcmd_form_body::{CALL_TYPES, adopted_base_record_slot};
-pub(super) use ibcmd_form_body::{
-    FormAdoption, FormBaseForm, adoption_without_base_form, form_event_call_types,
-};
+pub(super) use ibcmd_form_body::{FormAdoption, FormBaseForm, adoption_without_base_form};
 
 /// `FormBaseForm::from_document`, the root's: the base form's document is
 /// read with `ibcmd_xml::XmlEdits`.
@@ -85,7 +83,6 @@ pub(super) fn form_adoption(
             Ok(None)
         };
     };
-    let base_call_types = form_event_call_types(&base.layout);
     let v85 = source_version == InfobaseConfigSourceVersion::V2_21;
     let (base, facts) = if super::form::layout_8_5_1::is_form_body_8_5_1(&base) {
         let (converted, facts) = super::form::layout_8_5_1::down_convert_form_body_8_5_1(&base)
@@ -97,7 +94,8 @@ pub(super) fn form_adoption(
     // The base form's own handlers are interceptors too (fixture
     // `adopted/form_events`: every event of the base form says `Before`).
     let base_adoption = FormAdoption {
-        call_types: base_call_types,
+        stored_events: Vec::new(),
+        event_blocks: Default::default(),
         command_call_type: None,
         base_form: None,
     };
@@ -137,7 +135,8 @@ pub(super) fn form_adoption(
         (true, None) => super::form::xml_2_21_writer::apply_xml_2_21_upgrade_defaults(base_xml)?,
     };
     Ok(Some(FormAdoption {
-        call_types: form_event_call_types(&body.layout),
+        stored_events: Vec::new(),
+        event_blocks: Default::default(),
         // `Before`.
         command_call_type: Some(CALL_TYPES[0]),
         base_form: Some(FormBaseForm::from_document(source_version, &base_xml)?),
@@ -147,14 +146,6 @@ pub(super) fn form_adoption(
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    fn event(name: &str, handler: &str) -> FormBodyEvent {
-        FormBodyEvent {
-            name: name.to_owned(),
-            handler: handler.to_owned(),
-            call_type: None,
-        }
-    }
 
     #[test]
     fn an_adopted_form_without_a_base_record_carries_the_stored_call_types() {
@@ -181,7 +172,8 @@ mod tests {
             ),
         ] {
             let adoption = adoption_without_base_form(block.trim()).unwrap();
-            let mut events = vec![event("OnCreateAtServer", "ПриСозданииНаСервере")];
+            let mut events =
+                ibcmd_form_body::form_body::extract_form_body_events(&[block.trim()], None);
             let mut commands = Vec::new();
             adoption.mark(&mut events, None, &mut [], &mut commands);
             assert_eq!(events[0].call_type, Some(call_type), "{block}");
@@ -193,7 +185,7 @@ mod tests {
     #[test]
     fn a_malformed_interceptor_block_without_a_base_record_is_refused() {
         const EVENT: &str = "9f2e5ddb-3492-4f5d-8f0d-416b8d1d5c5b";
-        for tail in ["4,1", "0,2,\"Handler\",3", "0,0", "0,2", "0,1,extra"] {
+        for tail in ["4,1", "0,2,\"Handler\",4", "0,0", "0,2", "0,1,extra"] {
             let block = format!("{{1,{EVENT},\"Handler\",1,0,{EVENT},{tail}}}");
             assert!(adoption_without_base_form(&block).is_err(), "{block}");
         }
