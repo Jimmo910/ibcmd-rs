@@ -71,6 +71,28 @@ pub struct NameIndex {
     /// Any object or type UUID known to the extended configuration, used to
     /// refuse cross-owner base enum values instead of printing raw pairs.
     base_known_ids: HashSet<String>,
+    /// Present only for a full main-configuration export.
+    absent_targets: Option<std::sync::Arc<AbsentTargets>>,
+}
+
+#[derive(Debug)]
+struct AbsentTargets {
+    /// Stored UUIDs, including unreadable rows.
+    inventory: HashSet<String>,
+    pass: NamePass,
+}
+
+/// Evidence collected while decoding the full configuration's declared rows.
+#[derive(Debug)]
+pub enum NamePass {
+    /// Each row supplied its own identity and generated types. The set
+    /// contains only owners whose value lists were also read in full.
+    Complete(HashSet<String>),
+    Incomplete {
+        first_kind: &'static str,
+        first_uuid: String,
+        count: usize,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -191,6 +213,61 @@ impl NameIndex {
         self.raw_unresolved_refs
     }
 
+    /// Take ownership of the full export's lowercase UUID inventory.
+    /// Missing owners can hide both child identities and generated types.
+    pub fn set_absent_targets(&mut self, inventory: HashSet<String>, pass: NamePass) {
+        self.absent_targets = Some(std::sync::Arc::new(AbsentTargets { inventory, pass }));
+    }
+
+    pub(crate) fn name_pass_diagnostic(&self) -> String {
+        if let Some(NamePass::Incomplete {
+            first_kind,
+            first_uuid,
+            count,
+        }) = self.absent_targets.as_ref().map(|targets| &targets.pass)
+        {
+            let rows = if *count == 1 { "row" } else { "rows" };
+            return format!(
+                " (incomplete name pass, failed to decode {count} declared {rows}, first {first_kind} {first_uuid})"
+            );
+        }
+        String::new()
+    }
+
+    /// Called only after the ordinary name lookup missed.
+    pub(crate) fn absent_object(&self, uuid: &str) -> Option<bool> {
+        let targets = self.absent_targets.as_ref()?;
+        Some(
+            matches!(targets.pass, NamePass::Complete(_))
+                && !targets.inventory.contains(uuid)
+                && !self.known_reference_id(uuid),
+        )
+    }
+
+    pub(crate) fn absent_type(&self, type_id: &str) -> bool {
+        !self.has_name(type_id) && self.absent_object(type_id) == Some(true)
+    }
+
+    pub(crate) fn absent_value(&self, owner: &str, value: &str) -> bool {
+        self.absent_targets.as_ref().is_some_and(|targets| {
+            matches!(&targets.pass, NamePass::Complete(owners) if owners.contains(owner))
+                && !targets.inventory.contains(value)
+                && !self.has_name(value)
+                && !self.known_reference_id(value)
+        })
+    }
+
+    fn known_reference_id(&self, id: &str) -> bool {
+        self.has_type(id)
+            || self.type_overrides.contains_key(id)
+            || self.string_types.contains(id)
+            || self.predefined.contains_key(id)
+            || self.base_known_ids.contains(id)
+            || self.base_design_time_owners.contains_key(id)
+            || self.base_enum_types.contains_key(id)
+            || self.base_enum_values.contains_key(id)
+    }
+
     #[doc(hidden)]
     pub fn insert_inherited_tabular_line_length(&mut self, uuid: &str) {
         self.inherited_tabular_line_lengths
@@ -213,9 +290,7 @@ impl NameIndex {
     }
 
     pub(crate) fn base_design_time_owner(&self, uuid: &str) -> Option<&str> {
-        self.base_design_time_owners
-            .get(&uuid.to_ascii_lowercase())
-            .map(String::as_str)
+        self.base_design_time_owners.get(uuid).map(String::as_str)
     }
 
     /// Registers an extended-configuration enum ref type id (`Enum.<Name>`).
@@ -437,6 +512,33 @@ pub struct ObjectNames {
     pub string_types: Vec<String>,
     /// Declared pattern for a DefinedType or Characteristic generated type.
     pub type_definition: Option<Brace>,
+}
+
+impl ObjectNames {
+    /// IR name extraction can return a partial set of generated types.
+    /// Other readers (configuration, forms and external source members)
+    /// either produce no types or require every type during decoding.
+    pub fn has_generated_types_for(&self, kind: &str) -> bool {
+        if !self
+            .types
+            .iter()
+            .all(|ty| ty.type_id != NIL_UUID && ibcmd_ir::typed_value::is_uuid(&ty.type_id))
+        {
+            return false;
+        }
+        let Some(codec) = super::ir_codec::for_kind(kind) else {
+            return true;
+        };
+        // Use the same schema as ModelNames::names.
+        let schema = ibcmd_format_schema::ResolvedSchema::resolve_cached(
+            codec.object_kind(),
+            ibcmd_format_schema::ProfileId::V8_3_27,
+        );
+        schema
+            .produced_types
+            .iter()
+            .all(|expected| self.types.iter().any(|ty| ty.category == expected.category))
+    }
 }
 
 /// Names a canonical model contributes to a [`NameIndex`].

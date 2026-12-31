@@ -953,6 +953,28 @@ pub trait RefResolver {
         self.allow_raw_unresolved_refs()
     }
 
+    /// After a name lookup misses, can a full export prove the lowercase
+    /// UUID absent? None keeps the caller's existing reference policy.
+    fn absent_object(&self, _uuid: &str) -> Option<bool> {
+        None
+    }
+
+    /// Whether the configuration provably has no type with this type id. The
+    /// default resolver proves nothing, so an unknown type stays an error.
+    fn absent_type(&self, _type_id: &str) -> bool {
+        false
+    }
+
+    /// The owner was fully enumerated and no index knows the value.
+    fn absent_value(&self, _owner: &str, _value: &str) -> bool {
+        false
+    }
+
+    /// Extra context only for refusals under an incomplete full-export index.
+    fn name_pass_diagnostic(&self) -> String {
+        String::new()
+    }
+
     /// Whether an adopted tabular section inherits `LineNumberLength` when stored as `0`.
     fn inherits_tabular_line_length(&self, _ts_uuid: &str) -> bool {
         false
