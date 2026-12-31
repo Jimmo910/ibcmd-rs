@@ -742,6 +742,26 @@ impl ibcmd_ir::RefResolver for ExportResolver<'_> {
         self.0.raw_unresolved_refs()
     }
 
+    fn absent_object(&self, uuid: &str) -> Option<bool> {
+        self.0.absent_object(uuid)
+    }
+
+    fn absent_type(&self, type_id: &str) -> bool {
+        self.0.absent_type(type_id)
+    }
+
+    fn absent_value(&self, owner: &str, value: &str) -> bool {
+        self.0.absent_value(owner, value)
+    }
+
+    fn value_diagnostic(&self, owner: &str) -> String {
+        self.0.value_diagnostic(owner)
+    }
+
+    fn name_pass_diagnostic(&self) -> String {
+        self.0.name_pass_diagnostic()
+    }
+
     fn inherits_tabular_line_length(&self, ts_uuid: &str) -> bool {
         self.0.inherits_tabular_line_length(ts_uuid)
     }
