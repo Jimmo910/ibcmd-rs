@@ -1297,7 +1297,7 @@ fn pack_form_template(
                 &properties.events,
                 properties.events_present,
                 "Form",
-                &form_main_attribute_class(&properties),
+                &form_main_attribute_class(properties),
             )
             .context("failed to patch Form layout events")?;
             patch_form_layout_child_items(
