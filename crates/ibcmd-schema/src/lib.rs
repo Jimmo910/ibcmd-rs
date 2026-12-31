@@ -360,6 +360,10 @@ pub enum FormChoiceParameterArrayItemValue {
     /// A `{"N",…}` number member, kept in the exact canonical spelling the slot
     /// carries so the writer never has to reformat it.
     Decimal(String),
+    /// A `{"B",0|1}` member: an array element the platform writes as
+    /// `<Value xsi:type="xs:boolean">`, one of the values a
+    /// `FormChoiceListDesTimeValue` may hold.
+    Boolean(bool),
 }
 
 /// Canonical EDT Form choice-parameter link. Physical source slots are
@@ -1923,6 +1927,8 @@ impl FormChoiceParameterArrayItem {
             FormChoiceParameterArrayItemValue::DesignTimeRef(value)
             | FormChoiceParameterArrayItemValue::String(value)
             | FormChoiceParameterArrayItemValue::Decimal(value) => value,
+            FormChoiceParameterArrayItemValue::Boolean(true) => "true",
+            FormChoiceParameterArrayItemValue::Boolean(false) => "false",
         }
     }
     pub fn value(&self) -> &FormChoiceParameterArrayItemValue {
@@ -2475,6 +2481,23 @@ fn canonical_positive_id(raw: &str) -> Option<String> {
     (value != 0 && raw == value.to_string()).then(|| raw.to_owned())
 }
 
+// The writer emits revision 0. Native fixed arrays and their boolean
+// elements can carry revision 1 with an explicit default picture.
+fn choice_parameter_payload(raw: &str) -> Option<Vec<&str>> {
+    let mut fields = braced_fields_bounded(raw, 7)?;
+    match fields.as_slice() {
+        ["0", "0" | "1", _, _, _, _] => {}
+        ["1", "1", _, _, _, _, picture]
+            if braced_fields_bounded(picture, 9)?.as_slice()
+                == ["4", "0", "{0}", "\"\"", "-1", "-1", "1", "0", "\"\""] =>
+        {
+            fields.truncate(6);
+        }
+        _ => return None,
+    }
+    Some(fields)
+}
+
 fn parse_form_choice_parameter_value<F>(
     raw: &str,
     resolve: &mut F,
@@ -2497,12 +2520,12 @@ where
     {
         return None;
     }
-    let payload = braced_fields_bounded(fields[2], 6)?;
-    if payload.len() != 6 || payload[0].trim() != "0" || !matches!(payload[1].trim(), "0" | "1") {
-        return None;
-    }
+    let payload = choice_parameter_payload(fields[2])?;
     let presentation = parse_choice_parameter_presentation(payload[5])?;
     let typed = braced_fields_bounded(payload[2], 3)?;
+    if payload.first() == Some(&"1") && !matches!(typed.as_slice(), [r##""#""##, _, _]) {
+        return None;
+    }
     let value = match typed.as_slice() {
         [kind, value]
             if kind.trim() == r#""B""# && payload[1].trim() == "1" && nil_ids(&payload) =>
@@ -2643,14 +2666,15 @@ where
             {
                 return None;
             }
-            let payload = braced_fields_bounded(fields[2], 6)?;
-            let [zero, mode, typed, type_id, value_id, presentation] = payload.as_slice() else {
+            let payload = choice_parameter_payload(fields[2])?;
+            let [revision, mode, typed, type_id, value_id, presentation] = payload.as_slice()
+            else {
                 return None;
             };
-            if zero.trim() != "0" {
+            let typed = braced_fields_bounded(typed, 2)?;
+            if *revision == "1" && !matches!(typed.as_slice(), [r#""B""#, _]) {
                 return None;
             }
-            let typed = braced_fields_bounded(typed, 2)?;
             let value = match (mode.trim(), typed.as_slice()) {
                 // Both ids nil is not an unresolved reference: it is the
                 // fixed array's own blank slot, with no type constraint at
@@ -2680,6 +2704,15 @@ where
                     if kind.trim() == r#""N""# && exact_nil_pair(type_id, value_id) =>
                 {
                     FormChoiceParameterArrayItemValue::Decimal(canonical_1c_number(value)?)
+                }
+                ("1", [kind, value])
+                    if kind.trim() == r#""B""# && exact_nil_pair(type_id, value_id) =>
+                {
+                    match value.trim() {
+                        "0" => FormChoiceParameterArrayItemValue::Boolean(false),
+                        "1" => FormChoiceParameterArrayItemValue::Boolean(true),
+                        _ => return None,
+                    }
                 }
                 _ => return None,
             };
@@ -2966,6 +2999,40 @@ mod form_choice_parameters_tests {
                 presentation()
             );
             assert!(parse_form_choice_parameters(&envelope(&fixed), resolver).is_none());
+        }
+    }
+
+    #[test]
+    fn form_choice_parameters_decode_a_fixed_array_that_states_its_format_record() {
+        const FORMAT: &str = r#"{4,0,{0},"",-1,-1,1,0,""}"#;
+        let element = format!(
+            "{{\"#\",{FORM_CHOICE_PARAMETER_ITEM_DISCRIMINATOR},{{1,1,{{\"B\",0}},{NIL},{NIL},{{1,0}},{FORMAT}}}}}"
+        );
+        let array = format!("{{\"#\",{FORM_CHOICE_PARAMETER_FIXED_ARRAY_TYPE},{{1,{element}}}}}");
+        let with_format = format!(
+            "{{\"#\",{FORM_CHOICE_PARAMETER_ITEM_DISCRIMINATOR},{{1,1,{array},{NIL},{NIL},{{1,0}},{FORMAT}}}}}"
+        );
+        let parsed = parse_form_choice_parameters(&envelope(&with_format), resolver).unwrap();
+        let FormChoiceParameterValue::FixedArray(values) = parsed.items()[0].value() else {
+            panic!("expected a fixed array");
+        };
+        assert_eq!(values.len(), 1);
+        assert!(values[0].presentation().is_empty());
+        assert_eq!(
+            values[0].value(),
+            &FormChoiceParameterArrayItemValue::Boolean(false)
+        );
+
+        for malformed in [
+            // A formatting record that is not the platform's default one.
+            with_format.replace("-1,-1,1,0", "-1,-1,0,0"),
+            // A boolean member outside the values the platform writes.
+            with_format.replace(r#"{"B",0}"#, r#"{"B",2}"#),
+        ] {
+            assert!(
+                parse_form_choice_parameters(&envelope(&malformed), resolver).is_none(),
+                "{malformed}"
+            );
         }
     }
 

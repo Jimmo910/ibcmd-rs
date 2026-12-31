@@ -2626,9 +2626,6 @@ pub const FORM_EXTENDED_TOOLTIP_XML_ORDER: &[FormExtendedTooltipXmlProperty] = &
     FormExtendedTooltipXmlProperty::TextColor,
     FormExtendedTooltipXmlProperty::Font,
     FormExtendedTooltipXmlProperty::Title,
-    // `TitleHeight` trails `Title` (2 of the 3 native tooltips that carry it)
-    // and `AutoMaxWidth` (1); nothing else shares a tooltip with it.
-    FormExtendedTooltipXmlProperty::TitleHeight,
     FormExtendedTooltipXmlProperty::Hyperlink,
     FormExtendedTooltipXmlProperty::GroupHorizontalAlign,
     // The alignment run of a tooltip is `GroupHorizontalAlign`,
@@ -2638,6 +2635,8 @@ pub const FORM_EXTENDED_TOOLTIP_XML_ORDER: &[FormExtendedTooltipXmlProperty] = &
     // three remaining pairs never share a tooltip, so their order is fixed by
     // the two that do rather than by the field family's opposite run.
     FormExtendedTooltipXmlProperty::GroupVerticalAlign,
+    // Native tooltips place the title height after group alignment.
+    FormExtendedTooltipXmlProperty::TitleHeight,
     FormExtendedTooltipXmlProperty::HorizontalAlign,
     FormExtendedTooltipXmlProperty::VerticalAlign,
     // The sole native tooltip carrying `BorderColor` writes it after `Title`;
