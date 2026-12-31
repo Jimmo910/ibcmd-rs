@@ -2735,21 +2735,22 @@ mod tests {
             "</Settings>",
             "<d4p1:intervalEditStep>Hour</d4p1:intervalEditStep>\r\n</Settings>",
         );
-        let write = |version: &str| {
+        let write = |version: &str, projected| {
             let form = format!(
                 r#"<Form version="{version}"><Attributes><Attribute name="Schedule">{settings}</Attribute></Attributes></Form>"#
             );
-            crate::native_embedded_chart(&form, "Schedule", true, None)
+            crate::native_embedded_chart(&form, "Schedule", true, projected, None)
         };
         for version in ["2.20", "2.21"] {
             assert!(
-                write(version)
+                write(version, false)
                     .unwrap_err()
                     .to_string()
                     .contains("intervalEditStep")
             );
         }
-        let value = write("2.22").unwrap();
+        let value = write("2.22", false).unwrap();
+        assert_eq!(write("2.20", true).unwrap(), value);
         assert!(value.ends_with(",0,0,3}}}"));
         assert_eq!(
             ibcmd_form_body::form_body::render_form_gantt_chart_settings_value(&value).unwrap(),
