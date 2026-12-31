@@ -9,6 +9,8 @@
 
 use crate::common;
 
+pub(super) mod properties;
+
 use std::{
     collections::{BTreeMap, BTreeSet},
     ffi::OsStr,
@@ -772,8 +774,316 @@ fn replace_group(rows: &Path, value: &str) {
 }
 
 #[path = "common/owner_members.rs"]
-#[expect(dead_code, reason = "only one catalog attribute is needed here")]
+#[expect(
+    dead_code,
+    reason = "only the catalog attribute helpers are needed here"
+)]
 mod owner_members;
+
+// A catalog with a reference to one of its own predefined items. Its
+// descriptor stays byte-identical when the list changes.
+fn reference_catalog(dir: &Path) -> anyhow::Result<(String, Vec<u8>, Vec<u8>)> {
+    use ibcmd_metadata_model::metadata_model::{
+        DescriptorContext, compile_descriptor, xml::MetadataXml,
+    };
+
+    let seed = fixture(
+        "native-evidence/8.3.27.2214/dcs-form-list-settings-server-state/seed/Catalogs/CorpusList.xml",
+    );
+    let xml = fs::read_to_string(seed)?
+        .replace("<Form>ListForm</Form>", "")
+        .replace("Catalog.CorpusList.Form.ListForm", "");
+    let path = dir.join("Catalogs/CorpusList.xml");
+    fs::create_dir_all(path.parent().unwrap())?;
+    fs::write(&path, &xml)?;
+    let context = DescriptorContext::new(dir, "2.20")?;
+    let id = MetadataXml::parse(xml.as_bytes())?
+        .object()?
+        .attr("uuid")
+        .unwrap()
+        .to_owned();
+    let ty = context
+        .index
+        .generated_type_id("CatalogRef.CorpusList")
+        .unwrap();
+    let mut attr =
+        owner_members::attribute_xml("50000000-0000-4000-8000-000000000001", "Related", true)
+            .replace(
+                r#"<FillValue xsi:type="xs:string"/>"#,
+                &format!(r#"<FillValue xsi:type="xr:DesignTimeRef">{ty}.{ITEM}</FillValue>"#),
+            );
+    let start = attr.find("<Type>").unwrap();
+    let end = attr.find("</Type>").unwrap() + "</Type>".len();
+    attr.replace_range(
+        start..end,
+        "<Type><v8:Type>cfg:CatalogRef.CorpusList</v8:Type></Type>",
+    );
+    let original = owner_members::append_children(&xml, &attr);
+    let extra = owner_members::attribute_xml("50000000-0000-4000-8000-000000000002", "Extra", true);
+    let extended = owner_members::append_children(&original, &extra);
+    let compile = |xml: &str| compile_descriptor("Catalog", &path, xml.as_bytes(), &context);
+    Ok((id, compile(&original)?, compile(&extended)?))
+}
+
+const ITEM: &str = "60000000-0000-4000-8000-000000000001";
+
+fn reference_list(dir: &Path, id: &str) -> anyhow::Result<Vec<u8>> {
+    reference_list_with_code(dir, id, None)
+}
+
+fn reference_list_with_code(dir: &Path, id: &str, code: Option<&str>) -> anyhow::Result<Vec<u8>> {
+    use ibcmd_metadata_model::metadata_model::{
+        DescriptorContext, bodies_predefined, brace::serialize_row, xml::MetadataXml,
+    };
+    let path = dir.join("Catalogs/CorpusList.xml");
+    let list = bodies_predefined::predefined_path(&path);
+    fs::create_dir_all(list.parent().unwrap())?;
+    let code = code
+        .map(|value| format!("<Code>{value}</Code>"))
+        .unwrap_or_default();
+    fs::write(
+        list,
+        format!(
+            r#"<PredefinedData><Item id="{id}"><Name>First</Name>{code}</Item></PredefinedData>"#
+        ),
+    )?;
+    let owner = MetadataXml::parse(&fs::read(&path)?)?;
+    let body = bodies_predefined::predefined_row(
+        "Catalog",
+        owner.object()?,
+        &path,
+        &DescriptorContext::standalone("2.20"),
+    )?
+    .unwrap();
+    Ok(serialize_row(&body))
+}
+
+// The streamed and indexed CF tests use identical states. In each
+// transition only the edited rows get a new version.
+pub(super) fn reference_archives(dir: &Path) -> anyhow::Result<()> {
+    use ibcmd_metadata_model::metadata_model::{
+        DescriptorContext, compile_descriptor, index::ObjectEntry, root,
+    };
+    use ibcmd_module_blob::{deflate_raw, pack_module_blob_bytes_base_free};
+    use ibcmd_v8::writer::{Format15Document, Format15Element, write_format15_to_vec};
+
+    const CONFIG: &str = "10000000-0000-4000-8000-000000000001";
+    const MODULE: &str = "20000000-0000-4000-8000-000000000001";
+    const OWNER: &str = "30000000-0000-4000-8000-000000000001";
+    const GONE: &str = "40000000-0000-4000-8000-000000000001";
+    let seed = dir.join("seed");
+    let (catalog, original, extended) = reference_catalog(&seed)?;
+    let list = format!("{catalog}.1c");
+    let mut context = DescriptorContext::standalone("2.20");
+    for (kind, name, id) in [
+        ("CommonModule", "Portable", MODULE),
+        ("Subsystem", "Section", OWNER),
+        ("Catalog", "CorpusList", catalog.as_str()),
+    ] {
+        let full_name = format!("{kind}.{name}");
+        context
+            .index
+            .objects_by_uuid
+            .insert(id.into(), full_name.clone());
+        context.index.objects.insert(
+            full_name.clone(),
+            ObjectEntry {
+                kind: kind.into(),
+                name: name.into(),
+                uuid: id.into(),
+                full_name,
+                path: PathBuf::from(format!("{kind}s/{name}.xml")),
+            },
+        );
+    }
+    let subsystem = |comment: &str| {
+        let xml = format!(
+            r#"<MetaDataObject xmlns="http://v8.1c.ru/8.3/MDClasses" xmlns:xr="http://v8.1c.ru/8.3/xcf/readable" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" version="2.20">
+            <Subsystem uuid="{OWNER}"><Properties><Name>Section</Name><Synonym/><Comment>{comment}</Comment>
+            <IncludeHelpInContents>false</IncludeHelpInContents><IncludeInCommandInterface>true</IncludeInCommandInterface>
+            <UseOneCommand>false</UseOneCommand><Explanation/><Picture/><Content>
+            <xr:Item xsi:type="xr:MDObjectRef">CommonModule.Portable</xr:Item>
+            <xr:Item xsi:type="xr:MDObjectRef">{GONE}</xr:Item></Content></Properties>
+            <ChildObjects/></Subsystem></MetaDataObject>"#
+        );
+        compile_descriptor(
+            "Subsystem",
+            Path::new("Subsystems/Section.xml"),
+            xml.as_bytes(),
+            &context,
+        )
+    };
+    let initial = subsystem("initial")?;
+    let edited = subsystem("edited")?;
+    let module = compile_descriptor(
+        "CommonModule",
+        Path::new("CommonModules/Portable.xml"),
+        include_bytes!(
+            "fixtures/bootstrap/8.3.27.1989/xcf-2.20/minimal/CommonModules/Portable.xml"
+        ),
+        &context,
+    )?;
+    let configuration = crate::cf_ordinary_empty_families::configuration_record(
+        CONFIG,
+        "Example",
+        "<CommonModule>Portable</CommonModule><Subsystem>Section</Subsystem><Catalog>CorpusList</Catalog>",
+        context.index,
+    );
+    let facts = root::ConfigurationFacts {
+        uuid: CONFIG.into(),
+        compatibility: 80327,
+        shape: root::ConfigurationShape::V68,
+        features: Vec::new(),
+    };
+    let body = format!("{MODULE}.0");
+    let mut rows = BTreeMap::from([
+        ("root".to_owned(), deflate_raw(&root::root_row(&facts))?),
+        (
+            "version".to_owned(),
+            deflate_raw(&root::version_row(&facts)?)?,
+        ),
+        (CONFIG.to_owned(), deflate_raw(&configuration)?),
+        (OWNER.to_owned(), deflate_raw(&initial)?),
+        (MODULE.to_owned(), deflate_raw(&module)?),
+        (catalog.clone(), deflate_raw(&original)?),
+        (list.clone(), deflate_raw(&reference_list(&seed, ITEM)?)?),
+        (
+            body.clone(),
+            pack_module_blob_bytes_base_free(b"// before\r\n", None)?.blob,
+        ),
+    ]);
+    fs::create_dir_all(dir)?;
+    let fresh = || uuid::Uuid::new_v4().to_string();
+    let mut versions = BTreeMap::new();
+    for step in [
+        "initial",
+        "descriptor",
+        "body",
+        "deletion",
+        "attribute",
+        "list",
+    ] {
+        match step {
+            "descriptor" => {
+                rows.insert(OWNER.into(), deflate_raw(&edited)?);
+            }
+            "body" => {
+                let changed = pack_module_blob_bytes_base_free(b"// after\r\n", None)?;
+                rows.insert(body.clone(), changed.blob);
+            }
+            "deletion" => {
+                let root = root::export::patch_root_collections(
+                    &configuration,
+                    &BTreeMap::from([("CommonModule".into(), Vec::new())]),
+                )?;
+                rows.insert(CONFIG.into(), deflate_raw(&root)?);
+                rows.remove(MODULE);
+                rows.remove(&body);
+            }
+            "attribute" => {
+                rows.insert(catalog.clone(), deflate_raw(&extended)?);
+            }
+            "list" => {
+                let replacement = reference_list(&seed, "60000000-0000-4000-8000-000000000002")?;
+                rows.insert(list.clone(), deflate_raw(&replacement)?);
+            }
+            _ => {}
+        }
+        let mut entries = rows.clone();
+        let names = entries.keys().cloned().collect::<Vec<_>>();
+        // versions_row puts the generation first, then the sorted names
+        // (including root and version), then the versions row itself.
+        let row_ids = entries
+            .values()
+            .map(|bytes| versions.entry(bytes.clone()).or_insert_with(fresh).clone());
+        let mut ids = std::iter::once(fresh())
+            .chain(row_ids)
+            .chain(std::iter::once(fresh()));
+        let inventory = root::versions_row(&names, || ids.next().unwrap());
+        entries.insert("versions".into(), deflate_raw(&inventory)?);
+        let elements = entries
+            .into_iter()
+            .map(|(name, bytes)| Format15Element::named(&name, Some(bytes)))
+            .collect();
+        let cf = dir.join(format!("{step}.cf"));
+        fs::write(
+            &cf,
+            write_format15_to_vec(&Format15Document::new(7, elements))?,
+        )?;
+    }
+    Ok(())
+}
+
+#[test]
+fn sync_matches_full_after_edits_deletions_and_restorations() -> anyhow::Result<()> {
+    let dir = common::temp_dir("sync-deleted-references");
+    reference_archives(&dir)?;
+    let synced = dir.join("synced");
+    let initial = dir.join("initial");
+    rows_of(&dir.join("initial.cf"), &initial);
+    dump(&initial, &synced, &[]);
+    let path = synced.join("Subsystems/Section.xml");
+    let live = ">CommonModule.Portable</xr:Item>";
+    assert!(fs::read_to_string(&path)?.contains(live));
+    for (step, converted) in [
+        ("descriptor", 1),
+        ("body", 1),
+        ("deletion", 2), // configuration roster and the unchanged subsystem
+        ("attribute", 1),
+        ("list", 2), // list and unchanged catalog
+        ("restore_item", 2),
+        ("remove_attribute", 1),
+        ("restore_module", 4), // roster, module, module body and subsystem
+    ] {
+        let archive = match step {
+            "restore_item" => "attribute",
+            "remove_attribute" => "deletion",
+            "restore_module" => "body",
+            _ => step,
+        };
+        let source = dir.join(step);
+        rows_of(&dir.join(format!("{archive}.cf")), &source);
+        let base = synced.join("ConfigDumpInfo.xml");
+        let report = dump(
+            &source,
+            &synced,
+            &["--base".as_ref(), base.as_os_str(), "--sync".as_ref()],
+        );
+        let expected = dir.join(format!("{step}-full"));
+        dump(&source, &expected, &[]);
+        assert_eq!(tree(&synced), tree(&expected), "{step}");
+        let xml = fs::read_to_string(&path)?;
+        assert!(xml.contains("<Comment>edited</Comment>"), "{xml}");
+        assert!(xml.contains(">40000000-0000-4000-8000-000000000001</xr:Item>"));
+        assert_eq!(
+            report["incremental"]["mode"], "incremental",
+            "{step}: {report}"
+        );
+        assert_eq!(
+            report["incremental"]["changed_entries"], converted,
+            "{step}: {report}"
+        );
+        let catalog = fs::read_to_string(synced.join("Catalogs/CorpusList.xml"))?;
+        if step == "list" {
+            assert!(
+                catalog.contains(&format!(".{ITEM}</FillValue>")),
+                "{catalog}"
+            );
+        } else {
+            assert!(
+                catalog.contains(">Catalog.CorpusList.First</FillValue>"),
+                "{catalog}"
+            );
+        }
+        if !matches!(archive, "descriptor" | "body") {
+            assert!(!xml.contains(live));
+            assert!(xml.contains(">20000000-0000-4000-8000-000000000001</xr:Item>"));
+        } else {
+            assert!(xml.contains(live));
+        }
+    }
+    Ok(())
+}
 
 #[test]
 fn sync_rejects_a_removed_content_target_of_an_unchanged_functional_option() -> anyhow::Result<()> {

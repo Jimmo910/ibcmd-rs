@@ -663,6 +663,7 @@ enum PreparedDescriptor {
     Deferred(Box<DeferredDescriptor>),
     Indexed(Box<IndexedDescriptor>),
     Configuration(Box<PreparedConfiguration>),
+    Malformed(String),
     Unresolved(String),
     Tree(std::sync::Arc<Brace>, IndexedHeaders),
     Xml(String),
@@ -1070,7 +1071,7 @@ impl ModelExport {
                     let refusal = match error.downcast_ref::<UnsupportedDescriptorValue>() {
                         Some(value) => Some(PreparedDescriptor::Invalid(value.clone())),
                         None if PreparedDescriptor::checked(kind) => {
-                            Some(PreparedDescriptor::Unresolved(line.clone()))
+                            Some(PreparedDescriptor::Malformed(line.clone()))
                         }
                         None => None,
                     };
@@ -1214,7 +1215,7 @@ impl ModelExport {
                                 uuid.clone(),
                                 PreparedRow {
                                     stored: row.binary_bytes()?.into_owned().into(),
-                                    descriptor: PreparedDescriptor::Unresolved(line.clone()),
+                                    descriptor: PreparedDescriptor::Malformed(line.clone()),
                                 },
                             );
                         }
@@ -1461,6 +1462,16 @@ impl ModelExport {
     /// Refuse a failed projection before writing any selected descriptor.
     /// A dependency or an unchanged descriptor is not part of this batch.
     pub(super) fn validate_reference_publication(&self, selected: &BTreeSet<String>) -> Result<()> {
+        self.validate_references_with(selected, std::convert::identity)
+    }
+
+    /// A wider inventory can help only after a successful decode. Keep
+    /// malformed rows, invalid values and command diagnostics unchanged.
+    pub(super) fn validate_references_with(
+        &self,
+        selected: &BTreeSet<String>,
+        on_unresolved: impl FnOnce(anyhow::Error) -> anyhow::Error,
+    ) -> Result<()> {
         let failures = selected
             .iter()
             .filter_map(|id| self.prepared_rows.get(id))
@@ -1478,7 +1489,10 @@ impl ModelExport {
             }
             if let Some(row) = self.prepared_rows.get(id) {
                 match &row.descriptor {
-                    PreparedDescriptor::Unresolved(message) => bail!("{id}: {message}"),
+                    PreparedDescriptor::Malformed(message) => bail!("{id}: {message}"),
+                    PreparedDescriptor::Unresolved(message) => {
+                        return Err(on_unresolved(anyhow!("{id}: {message}")));
+                    }
                     PreparedDescriptor::Invalid(value) => {
                         return Err(anyhow!(value.clone())).context(id.clone());
                     }
@@ -1521,7 +1535,8 @@ impl ModelExport {
             .filter(|prepared| prepared.stored.as_ref() == stored)
         {
             let result = match &prepared.descriptor {
-                PreparedDescriptor::Unresolved(message) => Err(anyhow!("{message}")),
+                PreparedDescriptor::Malformed(message)
+                | PreparedDescriptor::Unresolved(message) => Err(anyhow!("{message}")),
                 PreparedDescriptor::References(errors) => {
                     Err(InvalidReferences(errors.clone()).into())
                 }
@@ -2939,7 +2954,9 @@ mod tests {
         let model = ModelExport::build(plan, &rows, &audit.rows, &[], None, None, None)?;
         model.validate_reference_publication(&BTreeSet::new())?;
         let error = model
-            .validate_reference_publication(&BTreeSet::from([id.to_owned()]))
+            .validate_references_with(&BTreeSet::from([id.to_owned()]), |_| {
+                panic!("an invalid child count cannot be repaired by a larger inventory")
+            })
             .unwrap_err();
         let message = format!("{error:#}");
         assert!(
@@ -3616,6 +3633,7 @@ mod tests {
                     None,
                     false,
                     DescriptorScope::Export,
+                    None,
                 )
                 .err()
                 .unwrap(),
