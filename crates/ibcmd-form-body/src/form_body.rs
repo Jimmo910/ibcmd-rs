@@ -40481,18 +40481,10 @@ fn form_gantt_wrapper(field: &str) -> Option<Vec<&str>> {
         return None;
     }
     let mut wrapper = split_1c_braced_fields(holder.get(2)?.trim(), 0)?;
-    // The wrapper's own revision. `19` carries two trailing members `18` does
-    // not: ERP УХ `Reports/ИсполнениеСтадийМеропритияДиаграммаГанта/Forms/
-    // ФормаОтчета` is the corpus's one revision-`18` record, and it publishes
-    // `<d4p1:textPlacement>Auto</d4p1:textPlacement>` -- what the eighteen
-    // revision-`19` records publish when their member 31 stores `0`. Members
-    // 0..=30 line up slot for slot in both revisions.
-    // Revision `17` stops four members short of `18`: ERP 2.5 carries it on
-    // all eight of its Gantt attributes (e.g. `Reports/
-    // ДиаграммаПроизводстваЗаказа/Forms/ФормаОтчета`), members 0..=26 line
-    // up with `18` slot for slot, and the platform publishes for the missing
-    // 27..=30 exactly what the `18`/`19` records publish for their fixed
-    // `{0,0,0}`, `0`, `0`, `1` -- `showPointsText` and `showData` `Auto`.
+    // Revisions 18 and 19 share members 0..=30. The revision 18 sample
+    // exports Auto for textPlacement, as do all 18 revision 19 samples
+    // with member 31 set to zero. All eight revision 17 samples end at
+    // member 26 and export the defaults for showPointsText and showData.
     ibcmd_schema::gantt::expand_revision_17(&mut wrapper, "1");
     Some(wrapper)
 }
