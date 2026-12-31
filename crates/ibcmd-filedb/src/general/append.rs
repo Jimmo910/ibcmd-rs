@@ -117,7 +117,7 @@ impl Plan {
                     indexed.push(Cell::Null);
                 } else {
                     let actual = decode(field, bytes, |_, _| {
-                        Err(corrupt("unexpected blob in scalar readback"))
+                        Err(corrupt("unexpected blob in appended scalar"))
                     })?;
                     if actual != canonical_cell(cell, field)? {
                         return Err(corrupt("appended record differs from request"));
