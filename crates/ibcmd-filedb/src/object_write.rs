@@ -1,0 +1,486 @@
+//! Physical preparation in the 8.5.4 object tables. Select the active store
+//! on the same locked descriptor used for staging and publication.
+
+mod objects;
+#[cfg(test)]
+mod tests;
+mod tree;
+
+use std::collections::BTreeMap;
+use std::fmt::Write;
+use std::fs;
+
+use ibcmd_restructure::configuration_service::ConfigurationVersionFormat;
+use uuid::Uuid;
+
+use self::objects::{Inventory, Kind, Store};
+use crate::config_storage::{self, BLOBS, BLOCKS, GENERATIONS, OBJECT_FEATURE, OBJECT_MODE, REFS};
+use crate::error::corrupt;
+use crate::object::Object;
+use crate::{
+    Cell, ConfigStorage, Error, FieldKind, Mutation, Result, Row, Table, WriteSession, config,
+    general,
+};
+
+// Largest exactly measured inline object in the 8.5.4 size series (#1649).
+// PACKED includes the zlib wrapper. UNPACKED excludes the Git header.
+// These are evidence bounds, not a known threshold for block storage.
+const LARGEST_MEASURED_PACKED: usize = 29_734_093;
+const LARGEST_MEASURED_UNPACKED: usize = 40_000_850;
+type Oid = [u8; 20];
+
+/// One complete logical CONFIGSAVE row, with all parts joined. The optional
+/// UUID is a CF file version, never an object address.
+#[derive(Debug)]
+pub struct ObjectConfigRow {
+    pub name: String,
+    pub binary: Vec<u8>,
+    pub version: Option<Uuid>,
+}
+
+/// Only CF loads retain a config/versions tree. An import can also carry
+/// classic version metadata, so UUID presence alone cannot select the format.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ObjectConfigSource {
+    Import,
+    CfLoad,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct PreparedGeneration {
+    /// The config subtree, as reported by generation-id.
+    pub generation: String,
+    /// The root tree stored in GENID.
+    pub genid: [u8; 20],
+    pub commit: [u8; 20],
+    pub objects_appended: usize,
+    pub generation_appended: bool,
+}
+
+fn refused(message: impl Into<String>) -> Error {
+    Error::Refused(message.into())
+}
+
+fn packed_limit(size: usize) -> Result<()> {
+    measured_limit("PACKED", size, LARGEST_MEASURED_PACKED)
+}
+
+fn unpacked_limit(size: usize) -> Result<()> {
+    measured_limit("UNPACKED", size, LARGEST_MEASURED_UNPACKED)
+}
+
+fn measured_limit(field: &str, size: usize, largest: usize) -> Result<()> {
+    if size > largest {
+        return Err(refused(format!(
+            "{field} {size} exceeds the largest measured 8.5.4 inline {field} ({largest} bytes)"
+        )));
+    }
+    Ok(())
+}
+
+fn hex(id: &Oid) -> String {
+    let mut value = String::with_capacity(40);
+    for byte in id {
+        write!(value, "{byte:02x}").expect("writing to a String");
+    }
+    value
+}
+
+fn oid(bytes: &[u8]) -> Result<Oid> {
+    bytes.try_into().map_err(|_| corrupt("invalid OID"))
+}
+
+fn layout(
+    table: &Table,
+    fields: &[(&str, FieldKind, u32)],
+    indexes: &[(bool, &[&str])],
+) -> Result<()> {
+    general::validate_table(table)?;
+    if table.fields.len() != fields.len()
+        || table
+            .fields
+            .iter()
+            .zip(fields)
+            .any(|(f, &(name, kind, len))| {
+                f.name != name
+                    || f.kind != kind
+                    || f.length != len
+                    || f.precision != 0
+                    || f.case_insensitive != (name == "REF")
+                    || f.nullable != (table.name == BLOBS && name == "DATA")
+            })
+        || table.indexes.len() != indexes.len()
+        || table
+            .indexes
+            .iter()
+            .zip(indexes)
+            .any(|(ix, &(unique, names))| {
+                ix.unique != unique
+                    || !ix
+                        .fields
+                        .iter()
+                        .map(|f| f.name.as_str())
+                        .eq(names.iter().copied())
+            })
+        || table.records_page == 0
+        || table.index_page == 0
+        || (table.blob_page != 0) != matches!(table.name.as_str(), BLOBS | BLOCKS)
+    {
+        return Err(refused(format!("unsupported {} layout", table.name)));
+    }
+    Ok(())
+}
+
+#[derive(Clone, Copy)]
+struct Generation {
+    root: Oid,
+    parent: Oid,
+    prepared: bool,
+    commit: Oid,
+}
+
+impl Generation {
+    fn read(row: &[Cell]) -> Result<Self> {
+        let [
+            Cell::Binary(root),
+            Cell::Binary(parent),
+            Cell::Number(kind),
+            Cell::Binary(commit),
+        ] = row
+        else {
+            return Err(corrupt("invalid generation row"));
+        };
+        Ok(Self {
+            root: oid(root)?,
+            parent: oid(parent)?,
+            prepared: match kind.as_str() {
+                "1" => true,
+                "3" => false,
+                _ => return Err(corrupt("unsupported generation KIND")),
+            },
+            commit: oid(commit)?,
+        })
+    }
+
+    fn check(&self, store: &mut Store<'_, '_>, history: &[Generation]) -> Result<()> {
+        let body = store.body(&self.commit, Kind::Commit)?;
+        let mut prefix = format!("tree {}\n", hex(&self.root));
+        if self.prepared {
+            if self.parent == self.root || !history.iter().any(|g| g.root == self.parent) {
+                return Err(corrupt("invalid prepared generation PARENTID"));
+            }
+            writeln!(prefix, "parent {}", hex(&self.parent)).expect("writing to a String");
+        }
+        if !body.starts_with(prefix.as_bytes()) {
+            return Err(corrupt("generation differs from commit"));
+        }
+        store.body(&self.root, Kind::Tree)?;
+        Ok(())
+    }
+}
+
+struct History {
+    refs: Vec<Row>,
+    main: Generation,
+    database: Generation,
+    generations: Vec<Generation>,
+}
+
+impl History {
+    fn read(session: &mut WriteSession) -> Result<Self> {
+        let generations = session
+            .rows(GENERATIONS)?
+            .iter()
+            .map(|row| Generation::read(row))
+            .collect::<Result<Vec<_>>>()?;
+        let refs = session.rows(REFS)?;
+        let mut main = None;
+        let mut database = None;
+        for row in &refs {
+            let [Cell::String(name), Cell::Binary(id)] = row.as_slice() else {
+                return Err(corrupt("invalid generation reference"));
+            };
+            let id = oid(id)?;
+            let generation = generations
+                .iter()
+                .find(|g| g.commit == id)
+                .copied()
+                .ok_or_else(|| corrupt("generation reference has no commit row"))?;
+            match name.as_str() {
+                "main:head" if main.is_none() => main = Some(generation),
+                "db:head" if database.is_none() && !generation.prepared => {
+                    database = Some(generation)
+                }
+                _ => {
+                    return Err(corrupt(
+                        "unknown, duplicate or invalid generation reference",
+                    ));
+                }
+            }
+        }
+        let main = main.ok_or_else(|| corrupt("missing main:head"))?;
+        let database = database.ok_or_else(|| corrupt("missing db:head"))?;
+        Ok(Self {
+            refs,
+            main,
+            database,
+            generations,
+        })
+    }
+
+    fn prepare(&mut self, store: &mut Store<'_, '_>, root: Oid) -> Result<(Oid, Vec<Row>)> {
+        let mut rows = Vec::new();
+        let commit = if let Some(old) = self
+            .generations
+            .iter()
+            .find(|g| g.prepared && g.root == root)
+        {
+            old.check(store, &self.generations)?;
+            old.commit
+        } else {
+            let parent = self.main.root;
+            let body = format!(
+                "tree {}\nparent {}\nauthor  <> 0 +0000\ncommitter  <> 0 +0000\nencoding utf-8\n\n",
+                hex(&root),
+                hex(&parent)
+            );
+            let id = store.put(Kind::Commit, body.as_bytes())?;
+            rows.push(vec![
+                Cell::Binary(root.to_vec()),
+                Cell::Binary(parent.to_vec()),
+                Cell::Number("1".into()),
+                Cell::Binary(id.to_vec()),
+            ]);
+            id
+        };
+        for row in &mut self.refs {
+            if let [Cell::String(name), value] = row.as_mut_slice()
+                && name.as_str() == "main:head"
+            {
+                *value = Cell::Binary(commit.to_vec());
+            }
+        }
+        Ok((commit, rows))
+    }
+}
+
+impl WriteSession {
+    fn object_write_layout(&mut self) -> Result<()> {
+        use FieldKind::{Binary, FixedString, Image, Numeric};
+        self.validate_table_layouts(&[BLOBS, BLOCKS, GENERATIONS, REFS, "CONFIGSAVE"])?;
+        let table = |name: &str| {
+            self.tables
+                .get(name)
+                .ok_or_else(|| refused(format!("missing {name}")))
+        };
+        for name in ["CONFIG", "CONFIGSAVE"] {
+            if config::detect_layout(table(name)?)? != config::ConfigLayout::Partitioned {
+                return Err(refused("expected partitioned configuration tables"));
+            }
+        }
+        let save = table("CONFIGSAVE")?;
+        general::validate_table(save)?;
+        let [index] = save.indexes.as_slice() else {
+            return Err(refused("expected one CONFIGSAVE index"));
+        };
+        if index.unique
+            || !matches!(
+                index.fields.as_slice(), [name, part]
+                    if name.name == "FILENAME" && name.length == config::FILE_NAME_UNITS as u32
+                        && part.name == "PARTNO" && part.length == 0
+            )
+        {
+            return Err(refused("unsupported CONFIGSAVE index"));
+        }
+        layout(
+            table(BLOBS)?,
+            &[
+                ("OID", Binary, 20),
+                ("TYPE", Numeric, 1),
+                ("UNPACKED", Numeric, 20),
+                ("PACKED", Numeric, 20),
+                ("DATA", Image, 0),
+            ],
+            &[(true, &["OID"]), (false, &["TYPE"])],
+        )?;
+        layout(
+            table(BLOCKS)?,
+            &[
+                ("OID", Binary, 20),
+                ("DATAOFFSET", Numeric, 20),
+                ("DATASIZE", Numeric, 10),
+                ("DATA", Image, 0),
+            ],
+            &[(false, &["OID"])],
+        )?;
+        layout(
+            table(GENERATIONS)?,
+            &[
+                ("GENID", Binary, 20),
+                ("PARENTID", Binary, 20),
+                ("KIND", Numeric, 1),
+                ("OID", Binary, 20),
+            ],
+            &[(true, &["GENID", "KIND"]), (true, &["OID"])],
+        )?;
+        layout(
+            table(REFS)?,
+            &[("REF", FixedString, 256), ("OID", Binary, 20)],
+            &[(true, &["REF"]), (false, &["OID"])],
+        )?;
+        if self.record_count(BLOCKS)? != 0 {
+            return Err(refused("unsupported METADATABLOCKSTORAGE rows"));
+        }
+        for name in [BLOCKS, GENERATIONS, REFS] {
+            self.verify_table_indexes(name)?;
+        }
+        Ok(())
+    }
+
+    fn has_version_marker(&self, pager: &mut crate::pager::Pager<'_>, mode: u32) -> Result<bool> {
+        let Some(version) =
+            config_storage::table_version(pager, &self.tables["CONFIGSAVE"], &self.locale)?
+        else {
+            return Ok(false);
+        };
+        if version.compatibility != mode
+            || version.format != ConfigurationVersionFormat::V217
+            || !matches!(version.features.as_slice(), [feature] if feature == OBJECT_FEATURE)
+        {
+            return Err(refused(format!(
+                "existing CONFIGSAVE.version (mode {}) differs from the measured marker for mode {mode}",
+                version.compatibility
+            )));
+        }
+        Ok(true)
+    }
+
+    /// Prepare a complete main configuration in object storage. This does
+    /// not change CONFIG, activate a store or create a missing database ref.
+    pub fn prepare_object_configuration(
+        self,
+        source: ObjectConfigSource,
+        rows: impl IntoIterator<Item = Result<ObjectConfigRow>>,
+    ) -> Result<PreparedGeneration> {
+        self.prepare_object_configuration_guarded(source, rows, |_| Ok(()))
+    }
+
+    /// Check the locked descriptor before reading and before publication.
+    pub fn prepare_object_configuration_guarded(
+        mut self,
+        source: ObjectConfigSource,
+        rows: impl IntoIterator<Item = Result<ObjectConfigRow>>,
+        mut check: impl FnMut(&fs::Metadata) -> Result<()>,
+    ) -> Result<PreparedGeneration> {
+        check(&self.file.metadata()?)?;
+        self.check_binding()?;
+        let (selected, applied) =
+            config_storage::storage(&mut self.pager(&self.file)?, &self.tables, &self.locale)?;
+        match selected {
+            ConfigStorage::Objects => {}
+            ConfigStorage::Classic => {
+                return Err(refused("classic CONFIG tables are active"));
+            }
+            ConfigStorage::FutureObjects(mode) => {
+                return Err(refused(format!("unsupported CONFIG.version mode {mode}")));
+            }
+        }
+        self.object_write_layout()?;
+        let mut history = History::read(&mut self)?;
+        let inventory = Inventory::open(
+            &mut self.pager(&self.file)?,
+            &self.tables[BLOBS],
+            self.collation,
+        )?;
+        self.publish_copy(None, check, |session, copy, backup| {
+            let mut pager = session.pager(&*copy)?;
+            let mut store = Store::new(
+                &mut pager,
+                &session.tables[BLOBS],
+                session.collation,
+                inventory,
+            );
+            history.main.check(&mut store, &history.generations)?;
+            if history.database.commit != history.main.commit {
+                history.database.check(&mut store, &history.generations)?;
+            }
+            let config = tree::build(&mut store, source, applied, rows)?;
+            let (commit, generations) = history.prepare(&mut store, config.root)?;
+            let (objects_appended, pages) = store.finish()?;
+            let mut appends = BTreeMap::new();
+            let mut mutations = Vec::new();
+            if !generations.is_empty() {
+                let plan = general::append::plan(
+                    &mut pager,
+                    &session.tables[GENERATIONS],
+                    &generations,
+                    session.collation,
+                )?;
+                appends.insert(GENERATIONS, plan);
+                mutations.push(Mutation::Append {
+                    table: GENERATIONS,
+                    rows: &generations,
+                });
+            }
+            mutations.push(Mutation::Rows {
+                table: REFS,
+                rows: &history.refs,
+            });
+            // A conversion can leave an entire old preparation except for
+            // version. Append just that row without loading the old blobs.
+            // Reset retains a matching marker, including both timestamps.
+            let marker;
+            let cells;
+            if !session.has_version_marker(&mut pager, config.marker_mode)? {
+                let save = &session.tables["CONFIGSAVE"];
+                marker = tree::version_marker(config.marker_mode)?;
+                if Object::open(&mut pager, save.records_page)?.len == 0 {
+                    // Initialize record zero with CONFIG field defaults.
+                    mutations.push(Mutation::Config {
+                        table: "CONFIGSAVE",
+                        rows: std::slice::from_ref(&marker),
+                    });
+                } else {
+                    // The partitioned layout and its index were checked above.
+                    cells = [vec![
+                        Cell::String(marker.file_name),
+                        Cell::DateTime(marker.creation),
+                        Cell::DateTime(marker.modified),
+                        Cell::Number(marker.attributes.to_string()),
+                        Cell::Number(marker.data_size.to_string()),
+                        Cell::Binary(marker.binary),
+                        Cell::Number(marker.part_no.to_string()),
+                    ]];
+                    let plan = general::append::plan(&mut pager, save, &cells, session.collation)?;
+                    appends.insert("CONFIGSAVE", plan);
+                    mutations.push(Mutation::Append {
+                        table: "CONFIGSAVE",
+                        rows: &cells,
+                    });
+                }
+            }
+            drop(pager);
+            session.write_mutation_copy(
+                &mutations,
+                appends,
+                copy,
+                backup,
+                None,
+                Some((BLOBS, pages)),
+            )?;
+            let mut pager = session.pager(&*copy)?;
+            general::verify(&mut pager, &session.tables[GENERATIONS], session.collation)?;
+            crate::verify_index(&mut pager, &session.tables, "CONFIGSAVE", session.collation)?;
+            if !session.has_version_marker(&mut pager, config.marker_mode)? {
+                return Err(corrupt("missing CONFIGSAVE.version after append"));
+            }
+            Ok(PreparedGeneration {
+                generation: hex(&config.config),
+                genid: config.root,
+                commit,
+                objects_appended,
+                generation_appended: !generations.is_empty(),
+            })
+        })
+    }
+}
