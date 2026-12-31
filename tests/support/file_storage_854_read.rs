@@ -1,5 +1,6 @@
 //! Synthetic object generations assembled from the same rows as a classic base.
 use std::collections::BTreeMap;
+use std::io::Read;
 
 use ibcmd_filedb::{ConfigHead, ObjectConfiguration};
 use ibcmd_restructure::configuration_service::{

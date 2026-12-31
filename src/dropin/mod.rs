@@ -48,7 +48,7 @@ mod external_package;
 mod file_apply;
 mod file_export;
 mod first_profile;
-pub(crate) use first_profile::configured_file_platform;
+pub(crate) use first_profile::{configured_file_platform, named_file_platform};
 mod generation_id;
 pub mod help;
 mod import_out;
@@ -141,8 +141,7 @@ pub fn run_infobase(args: &[OsString]) -> i32 {
     if let Some(code) = oracle::run(args) {
         return finish(code);
     }
-    let parsed = parse::parse_infobase(args);
-    let code = match parsed {
+    let code = match parse::parse_infobase(args) {
         Ok(Invocation::Help) => {
             print!("{}", help::overview(&program_name()));
             0
@@ -739,8 +738,8 @@ fn run_create(mut request: CreateRequest) -> i32 {
     match crate::infobase_create::create_infobase(&args) {
         Ok(value) if request.apply => create_apply::finish(&request, value),
         Ok(value) => {
-            if let Some(storage) = value.import.as_ref().and_then(|stage| stage.file_storage) {
-                crate::file_infobase::warn_after_stage(storage);
+            if let Some(warning) = value.import.as_ref().and_then(|stage| stage.warning) {
+                eprintln!("[WARN] {warning}");
             }
             CREATE.succeed(report.as_deref(), &value)
         }
@@ -1085,8 +1084,8 @@ fn run_import(mut request: ImportRequest) -> i32 {
     operation.start();
     match crate::infobase::import_config(&args) {
         Ok(value) => {
-            if let Some(storage) = value.file_storage {
-                crate::file_infobase::warn_after_stage(storage);
+            if let Some(warning) = value.warning {
+                eprintln!("[WARN] {warning}");
             }
             report.succeed(operation, &value)
         }
@@ -1171,7 +1170,12 @@ fn run_import_files(mut request: ImportFilesRequest) -> i32 {
     }
     let args = import_files_args(&request);
     match crate::infobase::import_config(&args) {
-        Ok(value) => report.succeed(IMPORT_FILES, &value),
+        Ok(value) => {
+            if let Some(warning) = value.warning {
+                eprintln!("[WARN] {warning}");
+            }
+            report.succeed(IMPORT_FILES, &value)
+        }
         Err(error) => match error.downcast_ref::<FilesRefused>() {
             Some(refusal) => refused(refusal),
             None => report.fail(IMPORT_FILES, &format!("{error:#}")),
@@ -1232,8 +1236,8 @@ fn run_load(mut request: LoadRequest) -> i32 {
     }
     match crate::infobase::load_config(&args) {
         Ok(value) => {
-            if let Some(storage) = value.file_storage {
-                crate::file_infobase::warn_after_stage(storage);
+            if let Some(warning) = value.warning {
+                eprintln!("[WARN] {warning}");
             }
             report.succeed(LOAD, &value)
         }
