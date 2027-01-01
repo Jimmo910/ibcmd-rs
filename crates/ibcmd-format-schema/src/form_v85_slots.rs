@@ -36,14 +36,11 @@ fn measured_scalars(tag: &str) -> &'static [(&'static str, FactSource)] {
 }
 
 const FIELD_APPEARANCE: (&str, FactSource) = ("AppearanceInCard", FactSource::Item("48", 6));
-pub fn card_dimension(name: &str, value: &str) -> Option<bool> {
-    matches!(name, "MaxCardHeight" | "PictureHeight").then_some(matches!(value, "0" | "1" | "2"))
-}
 
 pub const FIELD_REVISION: &str = "48";
 pub const INPUT_TAG: &str = "InputField";
 pub const INPUT_BAG: &str = "38";
-pub const OMITTED_DIMENSION: &str = "0";
+pub const OMITTED_DIMENSION: u32 = 0;
 pub const SERVER_BEHAVIOR: &str = "OnMainServerUnavalableBehavior";
 
 pub fn scalars(tag: &str) -> impl Iterator<Item = (&'static str, FactSource)> {
@@ -60,6 +57,8 @@ pub const BLACK_COLOR: &str = "{3,0,{0}}";
 pub const AUTO_EDIT: &str = "AutoEditMode";
 pub const AUTO: &str = "Auto";
 pub const ENTER_ON_INPUT: &str = "EnterOnInput";
+pub const BUTTON_IMPORTANCE: FactSource = FactSource::Item("34", 5);
+pub const TABLE_COMPLEX_SETTINGS_MEMBER: usize = 58;
 pub const BUTTON_SERVER: FactSource = FactSource::ItemMember("34", 51);
 
 /// XML defaults which the paired-corpus loader expresses through absence.
