@@ -3058,7 +3058,8 @@ const UNRESOLVED_PARENT_BODY: &str = "unresolved_parent_configuration_body";
 /// roster. External data sources index their children separately.
 #[derive(Default)]
 struct OrphanDescriptors {
-    unclaimed: BTreeSet<String>,
+    // Retain labels for diagnostics only, including sync without conversion.
+    unclaimed: BTreeMap<String, String>,
     uncertainty: Option<String>,
 }
 
@@ -3073,15 +3074,22 @@ impl OrphanDescriptors {
         };
         let unclaimed = metadata
             .iter()
-            .filter(|row| {
-                row.header.is_some()
-                    && plan.kind_of(&row.file_name).is_none()
-                    && eds
+            .filter_map(|row| {
+                let header = row.header.as_ref()?;
+                if plan.kind_of(&row.file_name).is_some()
+                    || eds
                         .and_then(|index| index.reference_name(&row.file_name))
-                        .is_none()
+                        .is_some()
+                {
+                    return None;
+                }
+                let label = match &row.kind {
+                    Some(kind) => format!("{kind}.{}", header.name),
+                    None => header.name.clone(),
+                };
+                Some((row.file_name.clone(), label))
             })
-            .map(|row| row.file_name.clone())
-            .collect::<BTreeSet<_>>();
+            .collect::<BTreeMap<_, _>>();
         if unclaimed.is_empty() {
             return Self::default();
         }
@@ -3093,7 +3101,7 @@ impl OrphanDescriptors {
 
     fn unclaimed_row(&self, id: &str) -> bool {
         self.unclaimed
-            .contains(id.split_once('.').map_or(id, |(owner, _)| owner))
+            .contains_key(id.split_once('.').map_or(id, |(owner, _)| owner))
     }
 
     fn contains_row(&self, id: &str) -> bool {
@@ -3290,6 +3298,7 @@ impl DumpRowContext<'_> {
             .filter(|name| *name != kind)
             .or_else(|| self.object_refs.get(owner).map(String::as_str))
             .or_else(|| body.map(|owner| owner.canonical_name.as_str()))
+            .or_else(|| self.orphans.unclaimed.get(owner).map(String::as_str))
             .or_else(|| {
                 row.and_then(|row| row.header.as_ref())
                     .map(|h| h.name.as_str())
@@ -4160,7 +4169,7 @@ fn dump_table_rows_with_options_mode(
                     },
                     || {
                         if extract_metadata_xml {
-                            build_command_interface_reference_index_from_texts(metadata_texts)
+                            build_command_interface_reference_index_from_sources(&sources)
                         } else {
                             BTreeMap::new()
                         }
@@ -4173,16 +4182,14 @@ fn dump_table_rows_with_options_mode(
                         rayon::join(
                             || {
                                 Arc::new(if extract_metadata_xml {
-                                    build_metadata_command_reference_index_from_texts(
-                                        metadata_texts,
-                                    )
+                                    build_metadata_command_reference_index_from_sources(&sources)
                                 } else {
                                     BTreeMap::new()
                                 })
                             },
                             || {
                                 if extract_metadata_xml || needs_source_layout_refs {
-                                    build_metadata_type_indexes_from_texts(metadata_texts)
+                                    build_source_type_indexes(&sources, |_| {})
                                 } else {
                                     MetadataTypeIndexes::default()
                                 }
@@ -4667,6 +4674,8 @@ fn dump_table_rows_with_options_mode(
                 .cloned()
                 .collect();
             let legacy = model_export::LegacyNames {
+                include_config_save: false,
+                orphans: &orphans,
                 object_refs: &object_refs,
                 type_index: &type_index,
                 form_refs: &form_refs,
@@ -5136,7 +5145,7 @@ impl ConfigDumpInfoInventory<'_> {
                 continue;
             }
             if self.orphans.contains_row(id) {
-                let name = names.get(owner).map_or("unknown", String::as_str);
+                let name = &self.orphans.unclaimed[owner];
                 warnings.push(format!(
                     "{ORPHAN_DESCRIPTOR}: skipped by sync [id={id} name={name}]"
                 ));
@@ -5821,8 +5830,9 @@ fn dump_table_rows_streamed(
     }
     // Keep the header batches, writer and audit scoped to the requested table.
     // Only the lookup indexes can borrow descriptors from the other table.
+    let include_config_save = current_descriptors.is_some();
     let complete_ownership =
-        inventory_scope == RootMetadataInventoryScope::Full || current_descriptors.is_some();
+        inventory_scope == RootMetadataInventoryScope::Full || include_config_save;
     if let Some(current) =
         current_descriptors.take_if(|_| inventory_plan.role() == MssqlConfigurationTableRole::Saved)
         && !headers.is_empty()
@@ -5929,7 +5939,7 @@ fn dump_table_rows_streamed(
     let command_refs = if extract_metadata_xml
         && (source_reference_needs.command_refs || build_selected_local_refs)
     {
-        build_command_interface_reference_index_from_texts(&index_metadata_texts)
+        build_command_interface_reference_index_from_sources(&sources)
     } else {
         BTreeMap::new()
     };
@@ -5941,7 +5951,7 @@ fn dump_table_rows_streamed(
         if extract_metadata_xml
             && (source_reference_needs.metadata_refs || build_selected_local_refs)
         {
-            build_metadata_command_reference_index_from_texts(&index_metadata_texts)
+            build_metadata_command_reference_index_from_sources(&sources)
         } else {
             BTreeMap::new()
         },
@@ -5953,7 +5963,7 @@ fn dump_table_rows_streamed(
     let mut metadata_type_indexes = if (extract_metadata_xml || needs_source_layout_refs)
         && (source_reference_needs.type_index || build_selected_local_refs)
     {
-        build_metadata_type_indexes_from_texts(&index_metadata_texts)
+        build_source_type_indexes(&sources, |_| {})
     } else {
         MetadataTypeIndexes::default()
     };
@@ -6649,6 +6659,8 @@ fn dump_table_rows_streamed(
         // The legacy indexes fill in only while some kind's rows cannot
         // name themselves yet.
         let legacy = model_export::LegacyNames {
+            include_config_save,
+            orphans: &orphans,
             object_refs: &object_refs,
             type_index: &type_index,
             form_refs: &form_refs,
@@ -7164,7 +7176,11 @@ fn dump_table_rows_streamed(
             cpu_add(&mut timings, "process_rows", process_cpu);
             for dumped in dumped_rows? {
                 let mut dumped = dumped?;
-                if generate_config_dump_info {
+                // Both tables report skipped descriptors even when the combined
+                // export has no checkpoint. Keep failure gates checkpoint-only.
+                if generate_config_dump_info
+                    || (include_config_save && orphans.unclaimed_row(&dumped.manifest.file_name))
+                {
                     context.account_source_row(
                         &mut dumped,
                         SourceOrigin::FullInfobase,
@@ -11275,7 +11291,7 @@ fn module_body_paths_from_texts_with_forms(
         let route = ibcmd_compiler_families::compiler::families::assets::SourceAssetRegistry
             .route("Recalculation", ibcmd_compiler_families::compiler::families::assets::SourceAssetRole::RecordSetModule)
             .expect("recalculation module route is registered");
-        for (uuid, reference) in build_calculation_recalculation_reference_index(metadata_texts) {
+        for (uuid, reference) in build_calculation_recalculation_reference_index(sources) {
             let body_id = format!("{uuid}{}", route.suffix());
             if file_names.contains(body_id.as_str()) {
                 paths.insert(
@@ -12001,10 +12017,18 @@ fn build_extension_type_indexes(rows: &[MetadataTextRow]) -> MetadataTypeIndexes
 
 fn build_metadata_type_indexes_with_warnings(
     rows: &[MetadataTextRow],
+    warn: impl FnMut(String),
+) -> MetadataTypeIndexes {
+    build_source_type_indexes(&eds_export::SourceRows::new(rows, None), warn)
+}
+
+fn build_source_type_indexes(
+    sources: &eds_export::SourceRows<'_>,
     mut warn: impl FnMut(String),
 ) -> MetadataTypeIndexes {
+    let rows = sources.texts;
     let mut indexes = MetadataTypeIndexes::default();
-    let recalculation_refs = build_calculation_recalculation_reference_index(rows);
+    let recalculation_refs = build_calculation_recalculation_reference_index(sources);
     for (type_id, qname) in DCS_BUILTIN_REFERENCE_TYPE_SETS {
         indexes.dcs.insert(
             (*type_id).to_string(),
@@ -12016,6 +12040,9 @@ fn build_metadata_type_indexes_with_warnings(
     // Each row's generated types read in parallel, merged in row order (which
     // type id a collision keeps depends on it).
     let per_row = |row: &MetadataTextRow| {
+        if !sources.may_own(row) {
+            return (None, None);
+        }
         let mut warning = None;
         let entries = recalculation_refs
             .get(&row.file_name)

@@ -51,8 +51,18 @@ pub(super) fn build_metadata_command_reference_index(
 pub(super) fn build_metadata_command_reference_index_from_texts(
     rows: &[MetadataTextRow],
 ) -> BTreeMap<String, MetadataCommandReference> {
+    build_metadata_command_reference_index_from_sources(&SourceRows::new(rows, None))
+}
+
+pub(super) fn build_metadata_command_reference_index_from_sources(
+    sources: &SourceRows<'_>,
+) -> BTreeMap<String, MetadataCommandReference> {
+    let rows = sources.texts;
     // Read in parallel, inserted in row order.
     let per_row = |row: &MetadataTextRow| {
+        if !sources.may_own(row) {
+            return None;
+        }
         let (Some(kind), Some(header)) = (row.kind.as_deref(), row.header.as_ref()) else {
             return None;
         };
@@ -1204,7 +1214,7 @@ pub(super) fn build_metadata_object_reference_indexes_with_children(
     let rows = sources.texts;
     let mut index = MetadataObjectReferenceIndexes::default();
     let subsystem_refs = build_subsystem_refs_for_rows(sources);
-    let recalculation_refs = build_calculation_recalculation_reference_index(rows);
+    let recalculation_refs = build_calculation_recalculation_reference_index(sources);
     // EDS children are named by their whole chain, not by `kind.name`.
     // An incomplete graph cannot drive the XML writer. Still retain the
     // owners recoverable from a partial inventory in that case.
@@ -1213,6 +1223,11 @@ pub(super) fn build_metadata_object_reference_indexes_with_children(
     // in row order: the index (and which uuids it saw twice) comes out
     // exactly as the sequential walk made it.
     let per_row = |(row, children): (&MetadataTextRow, &Option<RowChildReferences>)| {
+        // Skip the whole contribution, including inline children, before
+        // merging UUIDs that a live owner may also declare.
+        if !sources.may_own(row) {
+            return ReferenceOps::default();
+        }
         let owner = match eds {
             Some(eds) => eds.descriptor_name(&row.file_name),
             None => partial
@@ -1356,13 +1371,13 @@ impl CalculationRecalculationReference {
 }
 
 pub(super) fn build_calculation_recalculation_reference_index(
-    rows: &[MetadataTextRow],
+    sources: &SourceRows<'_>,
 ) -> BTreeMap<String, CalculationRecalculationReference> {
-    let headers_by_uuid = metadata_headers_by_uuid(rows);
+    let headers_by_uuid = metadata_headers_by_uuid(sources);
     let mut refs = BTreeMap::new();
     let mut owner_uuids = BTreeMap::<String, String>::new();
     let mut ambiguous = BTreeSet::new();
-    for row in rows {
+    for row in sources.texts.iter().filter(|row| sources.may_own(row)) {
         let (Some("CalculationRegister"), Some(owner)) = (row.kind.as_deref(), row.header.as_ref())
         else {
             continue;
@@ -1481,8 +1496,11 @@ fn insert_recalculation_dimension_refs(
     }
 }
 
-fn metadata_headers_by_uuid(rows: &[MetadataTextRow]) -> BTreeMap<String, MetadataHeader> {
-    rows.iter()
+fn metadata_headers_by_uuid(sources: &SourceRows<'_>) -> BTreeMap<String, MetadataHeader> {
+    sources
+        .texts
+        .iter()
+        .filter(|row| sources.may_own(row))
         .filter_map(|row| {
             row.header
                 .as_ref()
@@ -4450,20 +4468,24 @@ pub(super) fn build_command_interface_reference_index(
 pub(super) fn build_command_interface_reference_index_from_texts(
     rows: &[MetadataTextRow],
 ) -> BTreeMap<String, String> {
-    let row_entries = parallel::install(|| {
-        rows.par_iter()
-            .enumerate()
-            .map(|(index, row)| (index, command_interface_reference_entries_from_text(row)))
-            .collect::<Vec<_>>()
-    })
-    .unwrap_or_else(|_| {
-        rows.iter()
-            .enumerate()
-            .map(|(index, row)| (index, command_interface_reference_entries_from_text(row)))
-            .collect::<Vec<_>>()
-    });
+    build_command_interface_reference_index_from_sources(&SourceRows::new(rows, None))
+}
+
+pub(super) fn build_command_interface_reference_index_from_sources(
+    sources: &SourceRows<'_>,
+) -> BTreeMap<String, String> {
+    let rows = sources.texts;
+    let per_row = |row: &MetadataTextRow| {
+        if sources.may_own(row) {
+            command_interface_reference_entries_from_text(row)
+        } else {
+            Vec::new()
+        }
+    };
+    let row_entries = parallel::install(|| rows.par_iter().map(per_row).collect::<Vec<_>>())
+        .unwrap_or_else(|_| rows.iter().map(per_row).collect());
     let mut index = BTreeMap::new();
-    for (_, entries) in row_entries {
+    for entries in row_entries {
         for (uuid, reference) in entries {
             index.insert(uuid, reference);
         }

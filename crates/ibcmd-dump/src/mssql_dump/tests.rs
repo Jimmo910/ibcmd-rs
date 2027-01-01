@@ -15978,23 +15978,29 @@ fn writes_role_rights_to_source_layout() {
     let configuration_uuid = "dddddddd-dddd-4ddd-dddd-dddddddddddd";
     let web_service_uuid = "99999999-9999-4999-9999-999999999999";
     let operation_uuid = "88888888-8888-4888-8888-888888888888";
-    // The root declares the role that owns the rights. The other descriptors
-    // below supply only the reference names used inside the rights body.
     use ibcmd_metadata_model::metadata_model::{
         DescriptorContext, compile_descriptor, index::ObjectEntry,
     };
     let mut context = DescriptorContext::standalone("2.20");
     let role_path = Path::new("Roles/Editor.xml");
-    context.index.objects.insert(
-        "Role.Editor".into(),
-        ObjectEntry {
-            kind: "Role".into(),
-            name: "Editor".into(),
-            uuid: role_uuid.into(),
-            full_name: "Role.Editor".into(),
-            path: role_path.into(),
-        },
-    );
+    for (kind, name, uuid) in [
+        ("Role", "Editor", role_uuid),
+        ("Catalog", "Products", catalog_uuid),
+        ("InformationRegister", "Prices", register_uuid),
+        ("WebService", "RemoteApi", web_service_uuid),
+    ] {
+        let full_name = format!("{kind}.{name}");
+        context.index.objects.insert(
+            full_name.clone(),
+            ObjectEntry {
+                kind: kind.into(),
+                name: name.into(),
+                uuid: uuid.into(),
+                full_name,
+                path: PathBuf::from(format!("{kind}s/{name}.xml")),
+            },
+        );
+    }
     let role_xml = format!(
         r#"<MetaDataObject xmlns="http://v8.1c.ru/8.3/MDClasses" version="2.20">
         <Role uuid="{role_uuid}"><Properties><Name>Editor</Name><Synonym/><Comment/>
@@ -16007,7 +16013,9 @@ fn writes_role_rights_to_source_layout() {
         r#"<MetaDataObject xmlns="http://v8.1c.ru/8.3/MDClasses" version="2.20">
         <Configuration uuid="{configuration_uuid}"><Properties><Name>DemoApp</Name>
         <CompatibilityMode>Version8_3_27</CompatibilityMode></Properties>
-        <ChildObjects><Role>Editor</Role></ChildObjects></Configuration></MetaDataObject>"#
+        <ChildObjects><Role>Editor</Role><WebService>RemoteApi</WebService>
+        <Catalog>Products</Catalog><InformationRegister>Prices</InformationRegister>
+        </ChildObjects></Configuration></MetaDataObject>"#
     );
     let configuration = compile_descriptor(
         "Configuration",
@@ -16017,24 +16025,81 @@ fn writes_role_rights_to_source_layout() {
     )
     .unwrap();
     let configuration_metadata = deflate_for_test(&configuration);
-    let catalog_metadata = deflate_for_test(
-            format!(
-                "{{1,\r\n{{57,\r\n{{0,\r\n{{3,\r\n{{1,0,{catalog_uuid}}},\"Products\",{{1,\"en\",\"Products\"}},\"\"}}\r\n}}\r\n}}\r\n}}"
-            )
-            .as_bytes(),
+    use ibcmd_format_schema::{ObjectKind, ProfileId, ResolvedSchema, ValueKind};
+    let compile = |kind: &str, name: &str, body: String| {
+        let xml = format!(
+            r#"<MetaDataObject xmlns="http://v8.1c.ru/8.3/MDClasses" version="2.20"
+            xmlns:xr="http://v8.1c.ru/8.3/xcf/readable" xmlns:v8="http://v8.1c.ru/8.1/data/core"
+            xmlns:xs="http://www.w3.org/2001/XMLSchema">{body}</MetaDataObject>"#
         );
-    let register_metadata = deflate_for_test(
+        let entry = &context.index.objects[&format!("{kind}.{name}")];
+        deflate_for_test(&compile_descriptor(kind, &entry.path, xml.as_bytes(), &context).unwrap())
+    };
+    let db_object = |kind: ObjectKind, name: &str, uuid: &str, children: &str| {
+        let schema = ResolvedSchema::resolve_cached(kind, ProfileId::V8_3_27);
+        let mut generated = String::new();
+        let prefix = uuid.rsplit_once('-').unwrap().0;
+        for (index, ty) in schema.produced_types.iter().enumerate() {
+            let id = index * 2;
+            generated.push_str(&format!(
+                r#"<xr:GeneratedType name="{}.{name}" category="{}">
+                <xr:TypeId>{prefix}-{id:012}</xr:TypeId>
+                <xr:ValueId>{prefix}-{:012}</xr:ValueId></xr:GeneratedType>"#,
+                ty.designer_type_prefix,
+                ty.category,
+                id + 1
+            ));
+        }
+        let mut defaults = String::new();
+        for field in schema.xml_fields_iter() {
+            if let Some(value) = field.xml.default_xml
+                && matches!(
+                    field.value_kind,
+                    ValueKind::Bool | ValueKind::Int | ValueKind::UInt | ValueKind::Enum(_)
+                )
+            {
+                let tag = field.xml.tag;
+                defaults.push_str(&format!("<{tag}>{value}</{tag}>"));
+            }
+        }
+        let tag = kind.xml_name();
+        compile(
+            tag,
+            name,
             format!(
-                "{{1,\r\n{{33,dddddddd-dddd-4ddd-dddd-dddddddddddd,\r\n{{3,\r\n{{1,0,{register_uuid}}},\"Prices\",{{1,\"en\",\"Prices\"}},\"\"}},\r\n{{3,\r\n{{1,0,{field_uuid}}},\"ВерсияОбъекта\",{{1,\"ru\",\"Версия объекта\"}},\"\"}}\r\n}}\r\n}}"
-            )
-            .as_bytes(),
-        );
-    let web_service_metadata = deflate_for_test(
-            format!(
-                "{{1,\r\n{{4,\"http://example.com/svc\",\r\n{{3,\r\n{{1,0,{web_service_uuid}}},\"RemoteApi\",{{1,\"en\",\"Remote api\"}},\"\"}},{{0,0}},\"RemoteApi.1cws\",{{0}},0,20}},1,\r\n{{11111111-1111-4111-8111-111111111111,1,\r\n{{\r\n{{1,\r\n{{3,\r\n{{1,0,{operation_uuid}}},\"Ping\",{{1,\"en\",\"Ping\"}},\"\"}},{{0,\"http://www.w3.org/2001/XMLSchema\",\"boolean\"}},0,0,\"Ping\",1}},1,\r\n{{22222222-2222-4222-8222-222222222222,0}}\r\n}}\r\n}}\r\n}}\r\n}}"
-            )
-            .as_bytes(),
-        );
+                r#"<{tag} uuid="{uuid}"><InternalInfo>{generated}</InternalInfo>
+                <Properties><Name>{name}</Name><Synonym/><Comment/>{defaults}</Properties>
+                <ChildObjects>{children}</ChildObjects></{tag}>"#
+            ),
+        )
+    };
+    let catalog_metadata = db_object(ObjectKind::Catalog, "Products", catalog_uuid, "");
+    let register_metadata = db_object(
+        ObjectKind::InformationRegister,
+        "Prices",
+        register_uuid,
+        &format!(
+            r#"<Attribute uuid="{field_uuid}"><Properties><Name>ВерсияОбъекта</Name>
+            <Synonym/><Comment/><Type><v8:Type>xs:boolean</v8:Type></Type>
+            <Indexing>DontIndex</Indexing><FullTextSearch>Use</FullTextSearch>
+            <DataHistory>Use</DataHistory></Properties></Attribute>"#
+        ),
+    );
+    let web_service_metadata = compile(
+        "WebService",
+        "RemoteApi",
+        format!(
+            r#"<WebService uuid="{web_service_uuid}"><Properties><Name>RemoteApi</Name>
+            <Synonym/><Comment/><Namespace>http://example.com/svc</Namespace><XDTOPackages/>
+            <DescriptorFileName>RemoteApi.1cws</DescriptorFileName><ReuseSessions>DontUse</ReuseSessions>
+            <SessionMaxAge>20</SessionMaxAge></Properties><ChildObjects>
+            <Operation uuid="{operation_uuid}"><Properties><Name>Ping</Name><Synonym/><Comment/>
+            <XDTOReturningValueType>xs:boolean</XDTOReturningValueType><Nillable>false</Nillable>
+            <Transactioned>false</Transactioned><ProcedureName>Ping</ProcedureName>
+            <DataLockControlMode>Managed</DataLockControlMode></Properties></Operation>
+            </ChildObjects></WebService>"#
+        ),
+    );
     let rights_text = r##"{10,{4,
 {{1,@catalog_uuid@,0,0},{0,1c87578f-9e09-4ec0-a991-5629c87b1588,1,33200740-82b0-4de7-8556-d3fb25ca4328,0,aa6448f2-be0f-42ea-ba26-1af7f52b5b65,0}},
 {{1,@configuration_uuid@,0,0},{0,3c00c6ee-844e-4620-85e4-671e72f114d9,0,d8682bbb-7800-4aa0-8590-d3cb11fe2a29,0}},
@@ -16093,6 +16158,9 @@ fn writes_role_rights_to_source_layout() {
     assert!(root.join("Configuration.xml").is_file());
     let configuration = fs::read_to_string(root.join("Configuration.xml")).unwrap();
     assert!(configuration.contains("<Role>Editor</Role>"));
+    assert!(root.join("Catalogs/Products.xml").is_file());
+    assert!(root.join("InformationRegisters/Prices.xml").is_file());
+    assert!(root.join("WebServices/RemoteApi.xml").is_file());
     assert!(root.join(role_path).is_file());
     assert_eq!(dumped.source_asset_rows, 1);
     let xml = fs::read_to_string(root.join("Roles/Editor/Ext/Rights.xml")).unwrap();
