@@ -2,7 +2,7 @@
 use super::*;
 use ibcmd_schema::form_slots;
 
-fn xml_item(tag: &str, property: &str, value: &str) -> Result<FormXmlChildItem> {
+pub(super) fn xml_item(tag: &str, property: &str, value: &str) -> Result<FormXmlChildItem> {
     let xml = format!(
         r#"<Form xmlns="http://v8.1c.ru/8.3/xcf/logform" version="2.20"><ChildItems><{tag} name="Control" id="1"><{property}>{value}</{property}><ContextMenu name="Menu" id="2"/><ExtendedTooltip name="Tip" id="3"/></{tag}></ChildItems></Form>"#
     );
@@ -81,7 +81,7 @@ fn input_assist_codes_follow_the_oracle_including_explicit_defaults() -> Result<
     Ok(())
 }
 
-fn write_record(item: &FormXmlChildItem) -> Result<String> {
+pub(super) fn write_record(item: &FormXmlChildItem) -> Result<String> {
     let paths = NativeDataPaths {
         attributes: &[],
         items: &[],
@@ -436,7 +436,8 @@ fn service_properties_on_both_sides_of_children_remain_on_the_bar() -> Result<()
     </Form>"#,
     )?;
     let bar = form.auto_command_bar.as_ref().unwrap();
-    let error = measured_slots::overlay(&mut "{59,0}".to_string(), &form, None, None).unwrap_err();
+    let error =
+        measured_slots::overlay(&mut "{59,0}".to_string(), &form, None, None, true).unwrap_err();
     assert!(
         error.to_string().contains("cannot patch AutoCommandBar."),
         "{error}"
@@ -537,8 +538,8 @@ fn refused_overlays_report_the_unapplied_property() -> Result<()> {
             child_items: vec![item],
             ..Default::default()
         };
-        let error =
-            measured_slots::overlay(&mut "{59,0}".to_string(), &form, None, None).unwrap_err();
+        let error = measured_slots::overlay(&mut "{59,0}".to_string(), &form, None, None, true)
+            .unwrap_err();
         assert!(error.to_string().contains(name), "{error}");
     }
     Ok(())
@@ -584,7 +585,7 @@ fn overlay_in_group(table: &str, properties: &str, shifted: bool) -> Result<Stri
         </ChildItems></UsualGroup></ChildItems></Form>"#
     );
     let props = adopted_form::parse_template_form(xml.as_bytes())?;
-    let packed = pack_form_template(plain, Some(&props), None, None, None)?;
+    let packed = pack_form_template(plain, Some(&props), None, None, None, Some(xml.as_bytes()))?;
     let text = String::from_utf8(inflate_raw(&packed.blob)?)?;
     assert_eq!(at(&text, &[1, 1])?, "1");
     Ok(at(&text, &[1, 3, 23 + usize::from(shifted)])?.to_owned())
@@ -615,6 +616,7 @@ fn nested_table_templates_use_only_their_own_slots() -> Result<()> {
     fields[5] = r#""Rows""#;
     fields[49..].copy_from_slice(&["1", "20", r#"{"B",1}"#]);
     let record = format!("{{{}}}", fields.join(","));
+    assert!(overlay_group_table(&record, "<AutoRefreshPeriod>97</AutoRefreshPeriod>").is_err());
     let patched = overlay_group_table(
         &record,
         "<AllowGettingCurrentRowURL>false</AllowGettingCurrentRowURL>",
@@ -659,7 +661,12 @@ fn nested_list_tables_keep_their_own_suffix_and_prefix() -> Result<()> {
     Ok(())
 }
 
-fn overlay_field(record: &str, tag: &str, property: &str, nested: bool) -> Result<String> {
+pub(super) fn overlay_field(
+    record: &str,
+    tag: &str,
+    property: &str,
+    nested: bool,
+) -> Result<String> {
     let uuid = "11111111-1111-4111-8111-111111111111";
     let field = format!(r#"<{tag} name="Control" id="1">{property}</{tag}>"#);
     let (stored, requested) = if nested {
@@ -675,7 +682,7 @@ fn overlay_field(record: &str, tag: &str, property: &str, nested: bool) -> Resul
         r#"<Form xmlns="http://v8.1c.ru/8.3/xcf/logform" xmlns:v8="http://v8.1c.ru/8.1/data/core" version="2.20"><ChildItems>{requested}</ChildItems></Form>"#
     );
     let props = adopted_form::parse_template_form(xml.as_bytes())?;
-    let packed = pack_form_template(plain, Some(&props), None, None, None)?;
+    let packed = pack_form_template(plain, Some(&props), None, None, None, Some(xml.as_bytes()))?;
     let text = String::from_utf8(inflate_raw(&packed.blob)?)?;
     let child = at(&text, &[1, 3])?;
     Ok(if nested { at(child, &[12])? } else { child }.to_owned())
@@ -758,5 +765,31 @@ fn overlay_changes_both_selection_codes_of_a_nested_spreadsheet() -> Result<()> 
     let edited = overlay_field(&initial, tag, xml, true)?;
     assert_eq!(at(&edited, &[39, 11])?, "1");
     assert_eq!(at(&edited, &[39, 30])?, "4");
+    Ok(())
+}
+
+#[test]
+fn compact_group_fifth_child_is_not_an_options_tuple() -> Result<()> {
+    let uuid = "11111111-1111-4111-8111-111111111111";
+    let children = (2..=6)
+        .map(|id| format!(r#",{uuid},{{48,{{{id},{uuid}}},0,0,0,2,"F{id}",1,0,{{1,0}}}}"#))
+        .collect::<String>();
+    let group = format!(r#"{{22,{{1,{uuid}}},0,0,0,5,"Control",{{1,0}},0,1,5{children}}}"#);
+    let xml = |ids: Range<u32>| {
+        let items = ids
+            .map(|id| format!(r#"<InputField name="F{id}" id="{id}"/>"#))
+            .collect::<String>();
+        format!("<ChildItems>{items}</ChildItems>")
+    };
+    let patch = |items: &str| overlay_field(&group, "UsualGroup", items, false);
+    assert_eq!(patch(&xml(2..7))?, group);
+    let renamed = patch(&xml(2..7).replace("F6", "Last"))?;
+    assert_eq!(renamed, group.replace("F6", "Last"));
+    let more = patch(&xml(2..8))?;
+    assert_eq!(at(&more, &[10])?, "6");
+    assert_eq!(at(&more, &[22, 6])?, r#""F7""#);
+    let less = patch(&xml(2..6))?;
+    assert_eq!(at(&less, &[10])?, "4");
+    assert!(!less.contains("F6"));
     Ok(())
 }
