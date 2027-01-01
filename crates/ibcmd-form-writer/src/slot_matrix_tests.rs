@@ -42,6 +42,208 @@ fn table_services() -> String {
     )
 }
 
+fn dynamic_list_form(root: &str, children: &str) -> String {
+    let head = FORM.replace(
+        "version=",
+        r#"xmlns:cfg="http://v8.1c.ru/8.1/data/enterprise/current-config" version="#,
+    );
+    format!(
+        r#"{head}{root}{BAR}{children}<Attributes><Attribute name="Rows" id="1">
+        <Type><v8:Type>cfg:DynamicList</v8:Type></Type><MainAttribute>true</MainAttribute>
+        <Settings xsi:type="DynamicList"><ManualQuery>false</ManualQuery>
+        <DynamicDataRead>true</DynamicDataRead></Settings></Attribute></Attributes></Form>"#
+    )
+}
+
+#[test]
+fn new_list_root_materializes_the_empty_group_reference() -> Result<()> {
+    for trigger in [
+        r#"<Events><Event name="OnOpen">OpenForm</Event></Events>"#,
+        "<CommandSet><ExcludedCommand>CustomizeForm</ExcludedCommand></CommandSet>",
+    ] {
+        let xml = dynamic_list_form(trigger, "");
+        let packed = pack_native_form_body_blob_through(xml.as_bytes(), None, None, None)?;
+        assert!(RootPatchDefaults::read_base(&packed.blob, false)?.empty_group_list);
+        let old = compile_native_form_body_ordinary_with_defaults(
+            xml.as_bytes(),
+            None,
+            None,
+            None,
+            RootPatchDefaults::default(),
+        )?;
+        let old_blob = deflate_raw(old.as_bytes())?;
+        let patched = pack_native_form_body_blob_for_patch(
+            xml.as_bytes(),
+            None,
+            None,
+            None,
+            Some(&old_blob),
+        )?;
+        assert!(!RootPatchDefaults::read_base(&patched.blob, false)?.empty_group_list);
+        assert_eq!(
+            export(&parse_form_body_blob(&patched.blob)?)?,
+            export(&parse_form_body_blob(&packed.blob)?)?
+        );
+    }
+    let quiet = dynamic_list_form("", "");
+    let packed = pack_native_form_body_blob_through(quiet.as_bytes(), None, None, None)?;
+    assert!(!RootPatchDefaults::read_base(&packed.blob, false)?.empty_group_list);
+    Ok(())
+}
+
+#[test]
+fn list_table_stores_defaults_around_its_settings_group() -> Result<()> {
+    for (trigger, group, expected) in [
+        (
+            r#"<Events><Event name="OnActivateRow">Activate</Event></Events>"#,
+            "",
+            r#",15,{"U"},16,{"N",0},19,{"S",""},20,"#,
+        ),
+        (
+            "<CommandSet><ExcludedCommand>Copy</ExcludedCommand></CommandSet>",
+            "<UserSettingsGroup>Probe</UserSettingsGroup>",
+            r#",15,{"U"},16,{"N",1},19,{"S",""},20,"#,
+        ),
+    ] {
+        let children = format!(
+            r#"<ChildItems><Table name="Probe" id="1">{PATH}
+            <TopLevelParent xsi:nil="true"/>{group}{trigger}{}</Table></ChildItems>"#,
+            table_services()
+        );
+        let xml = dynamic_list_form("", &children);
+        let body = compile_native_form_body_through(xml.as_bytes(), None, None, None)?;
+        let parsed = parse_form_body_plain(&body)?;
+        let table = only_child(&parsed.layout)?;
+        assert!(table.contains(expected));
+        let blob = deflate_raw(body.as_bytes())?;
+        assert!(RootPatchDefaults::read_base(&blob, false)?.empty_group_list);
+        let old = compile_native_form_body_ordinary_with_defaults(
+            xml.as_bytes(),
+            None,
+            None,
+            None,
+            RootPatchDefaults::default(),
+        )?;
+        assert_eq!(export(&parsed)?, export(&parse_form_body_plain(&old)?)?);
+    }
+    Ok(())
+}
+
+#[test]
+fn new_settings_tables_omit_the_empty_picture_string() -> Result<()> {
+    for property in [
+        "<ViewMode>All</ViewMode>",
+        "<SettingsNamedItemDetailedRepresentation>false</SettingsNamedItemDetailedRepresentation>",
+    ] {
+        let xml = format!(
+            r#"{FORM}{BAR}<ChildItems><Table name="Probe" id="1">{PATH}{property}{}
+            </Table></ChildItems>{ATTRS}</Form>"#,
+            table_services()
+        );
+        let body = compile_native_form_body_through(xml.as_bytes(), None, None, None)?;
+        let old = compile_native_form_body_ordinary_with_defaults(
+            xml.as_bytes(),
+            None,
+            None,
+            None,
+            RootPatchDefaults::default(),
+        )?;
+        let current = parse_form_body_plain(&body)?;
+        let previous = parse_form_body_plain(&old)?;
+        let picture = r#",19,{"S",""},"#;
+        assert!(only_child(&previous.layout)?.contains(picture));
+        assert!(!only_child(&current.layout)?.contains(picture));
+        assert_eq!(export(&current)?, export(&previous)?);
+    }
+    Ok(())
+}
+
+fn standard_button(command: &str) -> String {
+    format!(
+        r#"<Button name="Run" id="91"><Type>UsualButton</Type>
+        <CommandName>{command}</CommandName><ExtendedTooltip name="RunTip" id="92"/></Button>"#
+    )
+}
+
+#[test]
+fn table_defaults_follow_the_standard_command_target() -> Result<()> {
+    let button = standard_button("Form.Item.Probe.StandardCommand.Add");
+    let filter = r#"<RowFilter xsi:nil="true"/>"#;
+    for (property, target, picture) in [
+        ("", "", false),
+        (filter, "", false),
+        (filter, button.as_str(), true),
+        ("<ViewMode>All</ViewMode>", button.as_str(), true),
+    ] {
+        let xml = format!(
+            r#"{FORM}{BAR}<ChildItems><Table name="Probe" id="1">{PATH}{property}{}
+            </Table>{target}</ChildItems>{ATTRS}</Form>"#,
+            table_services()
+        );
+        let body = compile_native_form_body_through(xml.as_bytes(), None, None, None)?;
+        assert_eq!(body.contains(r#",19,{"S",""},"#), picture);
+        let old = compile_native_form_body_ordinary_with_defaults(
+            xml.as_bytes(),
+            None,
+            None,
+            None,
+            RootPatchDefaults::default(),
+        )?;
+        assert_eq!(
+            export(&parse_form_body_plain(&body)?)?,
+            export(&parse_form_body_plain(&old)?)?
+        );
+    }
+
+    let children = format!(
+        r#"<ChildItems>{}<Table name="Probe" id="1">{PATH}
+        <TopLevelParent xsi:nil="true"/>{}</Table></ChildItems>"#,
+        standard_button("Form.Item.Probe.StandardCommand.Create"),
+        table_services()
+    );
+    let xml = dynamic_list_form("", &children);
+    let body = compile_native_form_body_through(xml.as_bytes(), None, None, None)?;
+    assert!(body.contains(r#",15,{"U"},16,{"N",0},19,{"S",""},20,"#));
+    Ok(())
+}
+
+#[test]
+fn only_main_list_tables_share_form_standard_commands() -> Result<()> {
+    for (root, button, defaults) in [
+        (
+            "",
+            standard_button("Form.StandardCommand.CustomizeForm"),
+            true,
+        ),
+        (
+            "<CommandSet><ExcludedCommand>CustomizeForm</ExcludedCommand></CommandSet>",
+            String::new(),
+            true,
+        ),
+        (
+            r#"<Events><Event name="OnOpen">OpenForm</Event></Events>"#,
+            String::new(),
+            false,
+        ),
+    ] {
+        let children = format!(
+            r#"<ChildItems><Table name="Probe" id="1">{PATH}
+            <TopLevelParent xsi:nil="true"/>{}</Table>{button}</ChildItems>"#,
+            table_services()
+        );
+        let xml = dynamic_list_form(root, &children);
+        let other = xml.replace("<MainAttribute>true</MainAttribute>", "");
+        let stored = r#",15,{"U"},16,{"N",0},19,{"S",""},20,"#;
+        let body = compile_native_form_body_through(xml.as_bytes(), None, None, None)?;
+        assert_eq!(body.contains(stored), defaults);
+        let blob = deflate_raw(body.as_bytes())?;
+        assert!(RootPatchDefaults::read_base(&blob, false)?.empty_group_list);
+        let secondary = compile_native_form_body_through(other.as_bytes(), None, None, None)?;
+        assert!(!secondary.contains(stored));
+    }
+    Ok(())
+}
+
 fn element(name: &str, value: &str) -> String {
     if let Some(attrs) = value.strip_prefix('@') {
         format!("<{name} {attrs}/>")
@@ -528,177 +730,104 @@ fn check_probe(tag: &str, name: &str, value: &str, spec: &form_slots::Property) 
     Ok(())
 }
 
-// Keep the native child intact, including its service controls. A minimal
-// envelope isolates the stored editor from root and attribute rewriting.
-fn stored_field(tag: &str, name: &str, property: &str) -> Result<String> {
-    let source = form(tag, name, property);
-    let body = compile_native_form_body_through(source.as_bytes(), None, None, None)?;
+fn period_record() -> Result<String> {
+    let xml = form("PeriodField", "MinWidth", "");
+    let body = compile_native_form_body_through(xml.as_bytes(), None, None, None)?;
     let parsed = parse_form_body_plain(&body)?;
     Ok(only_child(&parsed.layout)?.to_owned())
 }
 
-fn field_overlay(tag: &str, record: &str, property: &str, dialect: &str) -> Result<Vec<u8>> {
-    let kind = native_child_kind_uuid(tag).unwrap();
-    let body = format!(r#"{{4,{{59,1,{kind},{record}}},"module",{{0}}}}"#);
-    let head = FORM.replace("2.20", dialect);
+// The native comparison fixes the coordinates independently of the writer.
+fn period_with_width(record: &str, width: &str) -> Result<String> {
+    let options = scan_braced_fields(record, 0)?[39].start;
+    let cell = scan_braced_fields(record, options)?[11].clone();
+    let mut result = record.to_owned();
+    result.replace_range(cell, width);
+    Ok(result)
+}
+
+fn period_body(records: &[&str]) -> Result<Vec<u8>> {
+    let kind = native_child_kind_uuid("PeriodField").unwrap();
+    let mut layout = format!("{{59,{}", records.len());
+    for record in records {
+        layout.push_str(&format!(",{kind},{record}"));
+    }
+    layout.push('}');
+    deflate_raw(format!(r#"{{4,{layout},"module",{{0}}}}"#).as_bytes())
+}
+
+fn patch_period(base: &[u8], property: &str) -> Result<Vec<u8>> {
     let xml = format!(
-        r#"{head}<ChildItems><{tag} name="Probe" id="1">{property}</{tag}></ChildItems></Form>"#
+        r#"{FORM}<ChildItems><PeriodField name="Probe" id="1">{property}</PeriodField></ChildItems></Form>"#
     );
-    let base = deflate_raw(body.as_bytes())?;
-    let packed =
-        pack_form_body_blob_from_form_xml_through(&base, xml.as_bytes(), None, None, None)?;
+    let packed = pack_form_body_blob_from_form_xml_through(base, xml.as_bytes(), None, None, None)?;
     Ok(packed.blob)
 }
 
-fn check_field_overlay(
-    tag: &str,
-    record: &str,
-    property: &str,
-    dialect: &str,
-    expected: &str,
-) -> Result<()> {
-    let kind = native_child_kind_uuid(tag).unwrap();
-    let body = format!(r#"{{4,{{59,1,{kind},{expected}}},"module",{{0}}}}"#);
-    let actual = field_overlay(tag, record, property, dialect)?;
-    assert_eq!(actual, deflate_raw(body.as_bytes())?, "{tag} {property}");
-    Ok(())
-}
-
-fn with_dimension(record: &str, spec: &form_slots::Property, value: &str) -> Result<String> {
-    let [outer, inner] = spec.path().unwrap() else {
-        anyhow::bail!("expected one nested slot");
-    };
-    let bag = scan_braced_fields(record, 0)?[*outer].clone();
-    let cell = scan_braced_fields(record, bag.start)?[*inner].clone();
-    let mut changed = record.to_owned();
-    changed.replace_range(cell, value);
-    Ok(changed)
-}
-
 #[test]
-fn stored_period_sizes_replace_reset_and_insert() -> Result<()> {
-    let tag = "PeriodField";
-    let base = stored_field(tag, "MinWidth", "")?;
-    for name in ["MinWidth", "Width", "Height", "MaxWidth", "MaxHeight"] {
-        let spec = form_slots::property(tag, name).unwrap();
-        let one = with_dimension(&base, spec, "1")?;
-        let changed = with_dimension(&base, spec, "17")?;
-        check_field_overlay(tag, &one, &element(name, "17"), "2.20", &changed)?;
-        check_field_overlay(tag, &changed, "", "2.20", &base)?;
-        check_field_overlay(tag, &base, &element(name, "1"), "2.20", &one)?;
-        check_field_overlay(tag, &changed, &element(name, "17"), "2.20", &changed)?;
+fn stored_period_min_width_changes_only_the_measured_cell() -> Result<()> {
+    let record = period_record()?;
+    for (before, after) in [("1", "17"), ("0", "300"), ("17", "0")] {
+        let base = period_body(&[&period_with_width(&record, before)?])?;
+        let expected = period_body(&[&period_with_width(&record, after)?])?;
+        assert_eq!(patch_period(&base, &element("MinWidth", after))?, expected);
     }
     Ok(())
 }
 
 #[test]
-fn unchanged_stored_document_sizes_leave_the_entire_body_intact() -> Result<()> {
-    let tag = "TextDocumentField";
-    let property = "<Width>52</Width><Height>11</Height>";
-    let record = stored_field(tag, "Width", property)?;
-    check_field_overlay(tag, &record, property, "2.20", &record)
+fn stored_period_min_width_equal_or_omitted_preserves_bytes() -> Result<()> {
+    let record = period_with_width(&period_record()?, "17")?;
+    let base = period_body(&[&record])?;
+    assert_eq!(patch_period(&base, "<MinWidth>17</MinWidth>")?, base);
+    assert_eq!(patch_period(&base, "")?, base);
+    let duplicate = period_body(&[&record, &record])?;
+    assert_eq!(patch_period(&duplicate, "")?, duplicate);
+    Ok(())
 }
 
 #[test]
-fn stored_fields_use_their_own_size_cells_and_control_defaults() -> Result<()> {
-    for tag in [
-        "CalendarField",
-        "ChartField",
-        "DendrogramField",
-        "FormattedDocumentField",
-        "GanttChartField",
-        "GeographicalSchemaField",
-        "GraphicalSchemaField",
-        "HTMLDocumentField",
-        "InputField",
-        "LabelField",
-        "PDFDocumentField",
-        "PictureField",
-        "PlannerField",
-        "ProgressBarField",
-        "SpreadSheetDocumentField",
-        "TextDocumentField",
-        "TrackBarField",
+fn stored_period_min_width_requires_a_unique_measured_record() -> Result<()> {
+    let record = period_record()?;
+    let mut unknown_header = record.clone();
+    unknown_header.replace_range(scan_braced_fields(&record, 0)?[0].clone(), "999");
+    let mut unknown = record.clone();
+    let options = scan_braced_fields(&record, 0)?[39].start;
+    unknown.replace_range(scan_braced_fields(&record, options)?[0].clone(), "999");
+    for base in [
+        period_body(&[&unknown_header])?,
+        period_body(&[&unknown])?,
+        period_body(&[])?,
+        period_body(&[&record, &record])?,
     ] {
-        let base = stored_field(tag, "Width", "")?;
-        let mut changed = base.clone();
-        let mut xml = String::new();
-        for (name, value) in [
-            ("MinWidth", "1"),
-            ("Width", "52"),
-            ("Height", "11"),
-            ("MaxWidth", "80"),
-            ("MaxHeight", "20"),
-        ] {
-            if let Some(spec) = form_slots::property(tag, name) {
-                assert_eq!(
-                    at(&base, spec.path().unwrap())?,
-                    spec.control_wire[0],
-                    "{tag}.{name}"
-                );
-                changed = with_dimension(&changed, spec, value)?;
-                xml.push_str(&element(name, value));
-            }
-        }
-        check_field_overlay(tag, &base, &xml, "2.20", &changed)?;
-        check_field_overlay(tag, &changed, "", "2.20", &base)?;
+        let error = patch_period(&base, "<MinWidth>17</MinWidth>").unwrap_err();
+        assert!(
+            format!("{error:#}").contains("PeriodField.MinWidth"),
+            "{error:#}"
+        );
     }
     Ok(())
 }
 
 #[test]
-fn stored_input_width_limit_follows_the_conditional_prefix() -> Result<()> {
-    let tag = "InputField";
-    let name = "MinWidth";
-    let record = stored_field(tag, name, "")?;
-    let changed = with_dimension(&record, form_slots::property(tag, name).unwrap(), "17")?;
-    let prefix = |mut text: String| -> Result<String> {
-        let fields = scan_braced_fields(&text, 0)?;
-        text.insert_str(fields[5].start, r#"{0,{0,{"B",0},0}},"#);
-        text.replace_range(fields[4].clone(), "1");
-        Ok(text)
-    };
-    check_field_overlay(
-        tag,
-        &prefix(record)?,
-        &element(name, "17"),
-        "2.20",
-        &prefix(changed)?,
-    )
-}
-
-#[test]
-fn stored_compact_input_refuses_an_unmeasured_minimum() -> Result<()> {
-    let tag = "InputField";
-    let xml = form(tag, "Width", "<Width>22</Width>");
-    let properties = parse_writable_form(xml.as_bytes())?;
-    let item = properties
-        .child_items
-        .iter()
-        .find(|i| i.tag == tag)
-        .unwrap();
-    let record = format_form_layout_new_extended_input_field_item(item, "0", &BTreeMap::new());
-    let error = field_overlay(tag, &record, "<MinWidth>17</MinWidth>", "2.20").unwrap_err();
-    assert!(
-        format!("{error:#}").contains("InputField.MinWidth"),
-        "{error:#}"
-    );
-    Ok(())
-}
-
-#[test]
-fn stored_fields_refuse_unmapped_or_invalid_sizes_by_name() -> Result<()> {
-    for (tag, name, value) in [
-        ("PlannerField", "MaxHeight", "17"),
-        ("CheckBoxField", "Width", "17"),
-        ("RadioButtonField", "MinWidth", "17"),
-        ("InputField", "MinWidth", "bad"),
+fn stored_period_min_width_rejects_invalid_or_duplicate_values() -> Result<()> {
+    let base = period_body(&[&period_record()?])?;
+    for property in [
+        "<MinWidth/>",
+        "<MinWidth>-1</MinWidth>",
+        "<MinWidth>4294967296</MinWidth>",
+        "<MinWidth>1</MinWidth><MinWidth>17</MinWidth>",
     ] {
-        let record = stored_field(tag, name, "")?;
-        let error = field_overlay(tag, &record, &element(name, value), "2.20").unwrap_err();
-        assert!(format!("{error:#}").contains(name), "{error:#}");
+        let error = patch_period(&base, property).unwrap_err();
+        assert!(format!("{error:#}").contains("MinWidth"), "{error:#}");
     }
     Ok(())
+}
+
+#[test]
+fn rows_accepts_explicit_period_min_width() -> Result<()> {
+    let xml = form("PeriodField", "MinWidth", "<MinWidth>300</MinWidth>");
+    validate_stored_form_xml_document(xml.as_bytes())
 }
 
 #[test]
@@ -887,45 +1016,36 @@ fn both_modern_sweeps_round_trip_storage_and_ordered_xml() {
 }
 
 #[test]
-fn stored_modern_sizes_preserve_both_tails_or_refuse_the_property() -> Result<()> {
-    for (build, dialect) in [(Build::V851, "2.21"), (Build::V854, "2.22")] {
-        for (tag, properties) in build.controls() {
-            if !tag.ends_with("Field") || !properties.contains_key("Width") {
-                continue;
-            }
-            let source = modern_xml(tag, "Width", "", dialect);
-            let body = compile_native_form_body_through(source.as_bytes(), None, None, None)?;
-            let parsed = parse_form_body_plain(&body)?;
-            let layout = ibcmd_form_body::layout_8_5_1::parse_node(&parsed.layout)?.to_text();
-            let base = only_child(&layout)?;
-            assert_eq!(at(base, &[0])?, "48");
-            for name in ["MinWidth", "Width", "Height", "MaxWidth", "MaxHeight"] {
-                let Some(spec) = properties.get(name) else {
-                    continue;
-                };
-                let old = form_slots::property(tag, name).unwrap();
-                assert_eq!(spec.path(), old.path(), "{dialect} {tag}.{name}");
-                assert_eq!(
-                    spec.control_wire, old.control_wire,
-                    "{dialect} {tag}.{name}"
-                );
-                assert_eq!(at(base, spec.path().unwrap())?, spec.control_wire[0]);
-                let one = with_dimension(base, spec, "1")?;
-                let property = element(name, "17");
-                if dialect == "2.22" {
-                    let error = field_overlay(tag, &one, &property, dialect).unwrap_err();
-                    assert!(
-                        format!("{error:#}").contains(&format!("{tag}.{name}")),
-                        "{error:#}"
-                    );
-                    continue;
-                }
-                let changed = with_dimension(base, spec, "17")?;
-                check_field_overlay(tag, &one, &property, dialect, &changed)?;
-                check_field_overlay(tag, &changed, "", dialect, base)?;
-                check_field_overlay(tag, &changed, &property, dialect, &changed)?;
-            }
+fn stored_modern_period_min_width_preserves_the_record_or_refuses_the_dialect() -> Result<()> {
+    for dialect in ["2.21", "2.22"] {
+        let source = modern_xml("PeriodField", "MinWidth", "<MinWidth>1</MinWidth>", dialect);
+        let body = compile_native_form_body_through(source.as_bytes(), None, None, None)?;
+        let parsed = parse_form_body_plain(&body)?;
+        let layout = ibcmd_form_body::layout_8_5_1::parse_node(&parsed.layout)?.to_text();
+        let record = only_child(&layout)?;
+        assert_eq!(at(record, &[0])?, "48");
+        assert_eq!(at(record, &[39, 11])?, "1");
+        let base = period_body(&[record])?;
+        let overlay = |property: &str| {
+            let head = FORM.replace("2.20", dialect);
+            let xml = format!(
+                r#"{head}<ChildItems><PeriodField name="Probe" id="1">{property}</PeriodField></ChildItems></Form>"#
+            );
+            pack_form_body_blob_from_form_xml_through(&base, xml.as_bytes(), None, None, None)
+        };
+        let edit = overlay("<MinWidth>17</MinWidth>");
+        if dialect == "2.22" {
+            let error = edit.unwrap_err();
+            assert!(
+                format!("{error:#}").contains("2.22 Form overlay"),
+                "{error:#}"
+            );
+            continue;
         }
+        let expected = period_body(&[&period_with_width(record, "17")?])?;
+        assert_eq!(edit?.blob, expected);
+        assert_eq!(overlay("")?.blob, base);
+        assert_eq!(overlay("<MinWidth>1</MinWidth>")?.blob, base);
     }
     Ok(())
 }
@@ -1291,5 +1411,331 @@ fn standalone_service_autofill_uses_its_own_payload() -> Result<()> {
     let body = compile_native_form_body_through(companion.as_bytes(), None, None, None)?;
     let parsed = parse_form_body_plain(&body)?;
     assert_eq!(at(only_child(&parsed.layout)?, &[42, 20])?, "{1,0}");
+    Ok(())
+}
+
+fn round_trip_control(source: &str, dialect: &str) -> Result<String> {
+    let body = compile_native_form_body_through(source.as_bytes(), None, None, None)?;
+    let parsed = parse_form_body_plain(&body)?;
+    if dialect == "2.20" {
+        export(&parsed)
+    } else {
+        modern_export(&parsed, dialect)
+    }
+}
+
+#[test]
+fn importance_survives_field_services_and_empty_groups() -> Result<()> {
+    for tag in [
+        "GanttChartField",
+        "DendrogramField",
+        "GeographicalSchemaField",
+        "PeriodField",
+        "PDFDocumentField",
+        "ContextMenu",
+    ] {
+        let source = form(tag, "", "")
+            .replace(
+                r#"name="Probe" id="1""#,
+                r#"name="Probe" id="1" DisplayImportance="Low""#,
+            )
+            .replace(r#"id="-1""#, r#"id="-1" DisplayImportance="High""#);
+        let xml = round_trip_control(&source, "2.20")?;
+        let end = if tag == "ContextMenu" { "/>" } else { ">" };
+        assert!(
+            xml.contains(&format!(
+                r#"<{tag} name="Probe" id="1" DisplayImportance="Low"{end}"#
+            )),
+            "{xml}"
+        );
+        assert!(
+            xml.contains(r#"id="-1" DisplayImportance="High"/>"#),
+            "{xml}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn common_shortcut_survives_field_group_and_button_headers() -> Result<()> {
+    for tag in [
+        "PeriodField",
+        "TrackBarField",
+        "PDFDocumentField",
+        "ContextMenu",
+        "Popup",
+        "ColumnGroup",
+        "Button",
+        "Page",
+        "Pages",
+        "UsualGroup",
+    ] {
+        let shortcut = "<Shortcut>F9</Shortcut>";
+        let source = form(tag, "Shortcut", shortcut);
+        let xml = round_trip_control(&source, "2.20")?;
+        assert_eq!(xml.matches(shortcut).count(), 1, "{tag}: {xml}");
+    }
+    Ok(())
+}
+
+#[test]
+fn conditional_visibility_preserves_controls_and_services() -> Result<()> {
+    let rights = "<UserVisible><xr:Common>false</xr:Common></UserVisible>";
+    for tag in [
+        "CalendarField",
+        "PeriodField",
+        "TrackBarField",
+        "PDFDocumentField",
+        "ContextMenu",
+        "ViewStatusAddition",
+    ] {
+        let source = form(tag, "UserVisible", rights);
+        let xml = round_trip_control(&source, "2.20")?;
+        assert_eq!(
+            xml.matches("<xr:Common>false</xr:Common>").count(),
+            1,
+            "{tag}: {xml}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn modern_field_tail_values_round_trip_outside_input_fields() -> Result<()> {
+    for dialect in ["2.21", "2.22"] {
+        for (tag, name, value) in [
+            ("PeriodField", "AutoWidthInTable", "ByDataAndTitle"),
+            ("PeriodField", "CellMark", "IconCircle"),
+            ("CalendarField", "CellMark", "ShapeUnderTextOval"),
+            ("RadioButtonField", "Orientation", "Horizontal"),
+            ("SpreadSheetDocumentField", "PointerType", "Regular"),
+        ] {
+            let property = element(name, value);
+            let source = modern_xml(tag, name, &property, dialect);
+            let xml = round_trip_control(&source, dialect)?;
+            assert_eq!(
+                xml.matches(property.as_str()).count(),
+                1,
+                "{dialect} {tag}: {xml}"
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn modern_table_color_settings_use_separate_tail_members() -> Result<()> {
+    for dialect in ["2.21", "2.22"] {
+        for (name, value) in [
+            ("SaveColors", "ByKeyForUser"),
+            ("IconSaveColorsKey", "Icon&amp;Key"),
+            ("ShapeSaveColorsKey", "Shape"),
+        ] {
+            let property = element(name, value);
+            let source = modern_xml("Table", name, &property, dialect);
+            let xml = round_trip_control(&source, dialect)?;
+            assert_eq!(xml.matches(property.as_str()).count(), 1, "{xml}");
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn empty_typed_strings_are_distinct_from_absent_properties() -> Result<()> {
+    for (tag, name) in [
+        ("InputField", "MinValue"),
+        ("InputField", "MaxValue"),
+        ("Pages", "AssociatedTableElementId"),
+        ("UsualGroup", "AssociatedTableElementId"),
+    ] {
+        let property = format!(r#"<{name} xsi:type="xs:string"/>"#);
+        let source = form(tag, name, &property);
+        assert!(round_trip_control(&source, "2.20")?.contains(&property));
+    }
+    Ok(())
+}
+
+#[test]
+fn addition_source_kind_is_independent_of_control_kind() -> Result<()> {
+    let source = form("Table", "", "")
+        .replace(">ViewStatusRepresentation<", ">SearchStringRepresentation<")
+        .replace(">SearchControl<", ">SearchStringRepresentation<");
+    let xml = round_trip_control(&source, "2.20")?;
+    assert_eq!(
+        xml.matches("<Type>SearchStringRepresentation</Type>")
+            .count(),
+        3,
+        "{xml}"
+    );
+    assert!(xml.contains("<ViewStatusAddition "));
+    assert!(xml.contains("<SearchControlAddition "));
+    Ok(())
+}
+
+#[test]
+fn isolated_empty_table_values_are_strings_not_undefined() -> Result<()> {
+    for (name, key) in [("TopLevelParent", "10"), ("RowFilter", "13")] {
+        let property = format!("<{name}/>");
+        let source = form("Table", name, &property);
+        let body = compile_native_form_body_through(source.as_bytes(), None, None, None)?;
+        let parsed = parse_form_body_plain(&body)?;
+        let record = ibcmd_form_body::layout_8_5_1::parse_node(&parsed.layout)?.to_text();
+        assert!(record.contains(&format!(r#",1,{key},{{"S",""}},"#)));
+        assert!(export(&parsed)?.contains(&property));
+    }
+    Ok(())
+}
+
+#[test]
+fn fields_keep_their_counted_table_as_a_direct_service() -> Result<()> {
+    let services = table_services()
+        .replace(r#"name="Menu""#, r#"name="TableMenu""#)
+        .replace(r#"name="Tip""#, r#"name="TableTip""#)
+        .replace(r#"id="2""#, r#"id="21""#)
+        .replace(r#"id="3""#, r#"id="22""#)
+        .replace("<Item>Probe</Item>", "<Item>Nested</Item>");
+    for tag in [
+        "CalendarField",
+        "PeriodField",
+        "TrackBarField",
+        "PDFDocumentField",
+    ] {
+        let table = format!(r#"<Table name="Nested" id="20">{PATH}{services}</Table>"#);
+        let (name, property) = match tag {
+            "CalendarField" => ("MaxWidth", "<MaxWidth>52</MaxWidth>"),
+            "TrackBarField" => ("MaxHeight", "<MaxHeight>52</MaxHeight>"),
+            _ => ("", ""),
+        };
+        let source = form(tag, name, property)
+            .replace(&view_status(), "")
+            .replace(TIP, &format!("{TIP}{table}"));
+        let xml = round_trip_control(&source, "2.20")?;
+        assert!(
+            xml.contains("\t\t\t<Table name=\"Nested\" id=\"20\">"),
+            "{xml}"
+        );
+        assert_eq!(xml.matches("<Item>Nested</Item>").count(), 3, "{xml}");
+        if !property.is_empty() {
+            assert!(xml.contains(property), "{xml}");
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn calendar_limits_are_independent_dates() -> Result<()> {
+    for name in ["BeginOfRepresentationPeriod", "EndOfRepresentationPeriod"] {
+        let property = element(name, "2024-01-01T00:00:00");
+        let source = form("CalendarField", name, &property);
+        let xml = round_trip_control(&source, "2.20")?;
+        assert!(xml.contains(&property), "{xml}");
+        assert!(!xml.contains("0001-01-01T00:00:00"));
+        assert!(round_trip_control(&source.replace("2024-01-01T00:00:00", "bad"), "2.20").is_err());
+    }
+    Ok(())
+}
+
+#[test]
+fn zero_width_border_is_an_explicit_style() -> Result<()> {
+    let border = r#"<Border width="0"><v8ui:style xsi:type="v8ui:ControlBorderType">WithoutBorder</v8ui:style></Border>"#;
+    for (tag, dialect) in [
+        ("PeriodField", "2.20"),
+        ("ViewStatusAddition", "2.20"),
+        ("HTMLDocumentField", "2.22"),
+    ] {
+        let source = if tag == "ViewStatusAddition" {
+            form("Table", "", "").replace(
+                r#"<ViewStatusAddition name="A8" id="8">"#,
+                &format!(r#"<ViewStatusAddition name="A8" id="8">{border}"#),
+            )
+        } else {
+            form(tag, "Border", border)
+        };
+        let source = source.replace(
+            "version=\"2.20\"",
+            &format!(r#"xmlns:v8ui="http://v8.1c.ru/8.1/data/ui" version="{dialect}""#),
+        );
+        let xml = round_trip_control(&source, dialect)?;
+        assert_eq!(xml.matches("<Border width=\"0\">").count(), 1, "{xml}");
+        assert!(xml.contains(">WithoutBorder</v8ui:style>"));
+    }
+    Ok(())
+}
+
+#[test]
+fn collapsed_group_distinguishes_absent_and_empty_item() -> Result<()> {
+    let property = r#"<CollapsedRepresentationItem xsi:type="xs:string"/>"#;
+    for dialect in ["2.21", "2.22"] {
+        let source = modern_xml(
+            "UsualGroup",
+            "CollapsedRepresentationItem",
+            property,
+            dialect,
+        );
+        let xml = round_trip_control(&source, dialect)?;
+        assert!(xml.contains(property), "{xml}");
+        let absent = round_trip_control(&source.replace(property, ""), dialect)?;
+        assert!(!absent.contains("CollapsedRepresentationItem"));
+        assert!(round_trip_control(&source.replace("xs:string", "xs:int"), dialect).is_err());
+    }
+    Ok(())
+}
+
+#[test]
+fn representable_document_has_its_own_kind_and_no_html_border() -> Result<()> {
+    let tag = "RepresentableDocumentField";
+    let source = modern_xml(
+        tag,
+        "Output",
+        "<Output>Disable</Output><Width>52</Width>",
+        "2.22",
+    );
+    let xml = round_trip_control(&source, "2.22")?;
+    assert!(xml.contains("<RepresentableDocumentField "), "{xml}");
+    assert!(xml.contains("</RepresentableDocumentField>"));
+    assert!(xml.contains("<Output>Disable</Output>"));
+    assert!(xml.contains("<Width>52</Width>"));
+    assert!(!xml.contains("HTMLDocumentField"));
+    assert!(round_trip_control(&source.replace("2.22", "2.21"), "2.21").is_err());
+    assert!(
+        round_trip_control(&source.replace(MENU, &format!("<Border/>{MENU}")), "2.22").is_err()
+    );
+    Ok(())
+}
+
+#[test]
+fn modern_unprojected_members_only_accept_recorded_defaults() -> Result<()> {
+    use ibcmd_form_body::layout_8_5_1::{Node, down_convert_form_body_8_5_1};
+    for (tag, index, message) in [
+        ("CalendarField", 5, "item revision 48 tail member 5"),
+        ("Table", 21, "item revision 73 tail member 21"),
+        ("ColumnGroup", 1, "property bag 5 tail member 1"),
+    ] {
+        let source = modern_xml(tag, "", "", "2.22");
+        let body = compile_native_form_body_through(source.as_bytes(), None, None, None)?;
+        let parsed = parse_form_body_plain(&body)?;
+        modern_export(&parsed, "2.22")?;
+        let (base, mut facts) = down_convert_form_body_8_5_1(&parsed)?;
+        let item = facts.items.get_mut("1").unwrap();
+        let tail = if tag == "ColumnGroup" {
+            &mut item.bag_tail
+        } else {
+            &mut item.tail
+        };
+        tail[index] = Node::Leaf("99".to_owned());
+        let result = crate::form::xml_2_21_writer::apply_form_facts_for_dialect(
+            export(&base)?,
+            &facts,
+            &BTreeMap::new(),
+            None,
+            true,
+            false,
+        );
+        let Err(error) = result else {
+            panic!("unexpected success for {tag}")
+        };
+        let text = format!("{error:#}");
+        assert!(text.contains(tag) && text.contains(message), "{text}");
+    }
     Ok(())
 }

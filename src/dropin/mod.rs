@@ -64,6 +64,7 @@ use std::ffi::OsString;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
+use ibcmd_dump::mssql_dump::{EXPORT_LOCK_WARNING, incremental::IncrementalExportSummary};
 use serde::Serialize;
 
 use crate::cli::{
@@ -753,6 +754,7 @@ enum OutputReport {
     None,
     Ordinary(PathBuf),
     Protected(protected_report::ProtectedReport),
+    WithWarnings(Box<Self>, Vec<String>),
 }
 
 impl OutputReport {
@@ -817,11 +819,40 @@ impl OutputReport {
         }
     }
 
+    // Unchanged exports, object selections and failures write their own
+    // summaries instead of the full export report.
+    fn with_warnings(self, warnings: Vec<String>) -> Self {
+        if warnings.is_empty() || matches!(self, Self::None) {
+            self
+        } else {
+            Self::WithWarnings(Box::new(self), warnings)
+        }
+    }
+
     fn write(&self, value: &impl Serialize) -> anyhow::Result<()> {
         match self {
             Self::None => Ok(()),
             Self::Ordinary(path) => write_json(path, value),
             Self::Protected(report) => report.write_json(value),
+            Self::WithWarnings(report, warnings) => {
+                let mut summary = serde_json::to_value(value)?;
+                if let Some(entries) = summary
+                    .get_mut("warnings")
+                    .and_then(serde_json::Value::as_array_mut)
+                {
+                    for warning in warnings {
+                        if !entries
+                            .iter()
+                            .any(|entry| entry.as_str() == Some(warning.as_str()))
+                        {
+                            entries.push(serde_json::Value::String(warning.clone()));
+                        }
+                    }
+                } else {
+                    summary["warnings"] = serde_json::to_value(warnings)?;
+                }
+                report.write(&summary)
+            }
         }
     }
 
@@ -866,6 +897,19 @@ impl OutputReport {
     }
 }
 
+fn unchanged_sync_report(
+    summary: &IncrementalExportSummary,
+    warnings: &[String],
+) -> Option<serde_json::Value> {
+    (summary.sync
+        && summary.reason.is_none()
+        && summary.written_files == 0
+        && summary.removed_files.is_empty()
+        // OutputReport carries the directory warning on short reports too.
+        && warnings.iter().all(|warning| warning == EXPORT_LOCK_WARNING))
+    .then(|| serde_json::json!({ "unchanged": true, "incremental": summary }))
+}
+
 fn run_export(mut request: ExportRequest) -> i32 {
     let operation = if request.sync {
         Operation {
@@ -882,6 +926,20 @@ fn run_export(mut request: ExportRequest) -> i32 {
     } else {
         EXPORT
     };
+    // An ordinary failure report can itself target the busy export. Take
+    // the lock before any report and keep it through the last report write.
+    let output = Path::new(&request.path);
+    let lock = if (request.sync || request.base.is_some()) && output.is_dir() {
+        match ibcmd_dump::mssql_dump::ExportLock::acquire(output) {
+            Ok(lock) => Some(lock),
+            Err(error) => {
+                operation.start();
+                return operation.fail_with(&format!("{error:#}"), None);
+            }
+        }
+    } else {
+        None
+    };
     // Report custody is admitted before password handling, DB access or any
     // failure report can materialize/overwrite an extension source tree.
     let report = match OutputReport::prepare(
@@ -892,6 +950,12 @@ fn run_export(mut request: ExportRequest) -> i32 {
         Ok(report) => report,
         Err(error) => return operation.fail_with(&format!("{error:#}"), None),
     };
+    let protected = matches!(report, OutputReport::Protected(_));
+    let warnings = lock
+        .as_ref()
+        .map(|lock| lock.warnings())
+        .unwrap_or_default();
+    let report = report.with_warnings(warnings);
     if let Err(message) = read_requested_password(&mut request.common) {
         operation.start();
         return report.fail(operation, &message);
@@ -938,7 +1002,7 @@ fn run_export(mut request: ExportRequest) -> i32 {
         );
         eprintln!("[ERROR] {message}");
         // An ordinary report could create the missing sync directory.
-        if matches!(report, OutputReport::Protected(_)) {
+        if protected {
             report.record_failure(operation, &message);
         } else {
             crate::error_report::record_error(Some(operation.command), &message);
@@ -977,23 +1041,19 @@ fn run_export(mut request: ExportRequest) -> i32 {
             Err(error) => return report.fail(operation, &format!("{error:#}")),
         }
     }
-    match crate::infobase::export_config_native(&args) {
+    match crate::infobase::export_config_native(&args, lock.as_ref()) {
         Ok(value) => {
             for warning in &value.warnings {
-                eprintln!("[WARNING] {warning}");
+                if warning != EXPORT_LOCK_WARNING {
+                    eprintln!("[WARNING] {warning}");
+                }
             }
             if let Some(summary) = &value.incremental {
+                if let Some(short) = unchanged_sync_report(summary, &value.warnings) {
+                    return report.succeed(operation, &short);
+                }
                 if let Some(reason) = &summary.reason {
                     println!("[INFO] Выполнена полная выгрузка ({reason}).");
-                } else if summary.sync
-                    && value.warnings.is_empty()
-                    && summary.written_files == 0
-                    && summary.removed_files.is_empty()
-                {
-                    return report.succeed(
-                        operation,
-                        &serde_json::json!({ "unchanged": true, "incremental": summary }),
-                    );
                 }
             }
             if let (Some(dest), Some(staging)) = (archive_dest.as_deref(), archive_staging.as_ref())
@@ -1575,6 +1635,62 @@ mod tests {
         ] {
             assert_eq!(refusal_exit_code(&refusal), EXIT_UNSUPPORTED, "{refusal:?}");
         }
+    }
+
+    #[test]
+    fn unchanged_sync_keeps_the_short_report_with_only_a_lock_warning() -> anyhow::Result<()> {
+        let summary = IncrementalExportSummary {
+            sync: true,
+            mode: "incremental".into(),
+            ..Default::default()
+        };
+        let warnings = vec![EXPORT_LOCK_WARNING.to_owned()];
+        let short = unchanged_sync_report(&summary, &warnings).expect("unchanged sync");
+        assert_eq!(unchanged_sync_report(&summary, &[]), Some(short.clone()));
+        let root = crate::test_scratch::TestScratch::new("sync-lock-warning");
+        let path = root.join("report.json");
+        OutputReport::Ordinary(path.clone())
+            .with_warnings(warnings)
+            .write(&short)?;
+        let actual: serde_json::Value = serde_json::from_slice(&std::fs::read(path)?)?;
+        assert_eq!(
+            actual,
+            serde_json::json!({
+                "unchanged": true,
+                "incremental": summary,
+                "warnings": [EXPORT_LOCK_WARNING],
+            })
+        );
+        let mixed = [EXPORT_LOCK_WARNING.to_owned(), "unknown row".to_owned()];
+        assert!(unchanged_sync_report(&summary, &mixed).is_none());
+        assert!(unchanged_sync_report(&summary, &mixed[1..]).is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn short_export_reports_keep_one_directory_warning() -> anyhow::Result<()> {
+        let root = crate::test_scratch::TestScratch::new("export-report");
+        let path = root.join("report.json");
+        let report = OutputReport::Ordinary(path.clone()).with_warnings(vec!["unlocked".into()]);
+        for summary in [
+            serde_json::json!({"unchanged": true}),
+            serde_json::json!({"ok": true}),
+            serde_json::json!({"ok": false, "error": "failed"}),
+            serde_json::json!({"warnings": ["unlocked"]}),
+        ] {
+            report.write(&summary)?;
+            let actual: serde_json::Value = serde_json::from_slice(&std::fs::read(&path)?)?;
+            let mut expected = summary;
+            expected["warnings"] = serde_json::json!(["unlocked"]);
+            assert_eq!(actual, expected);
+        }
+        report.write(&serde_json::json!({"warnings": ["unknown row"]}))?;
+        let actual: serde_json::Value = serde_json::from_slice(&std::fs::read(&path)?)?;
+        assert_eq!(
+            actual["warnings"],
+            serde_json::json!(["unknown row", "unlocked"])
+        );
+        Ok(())
     }
 
     #[test]

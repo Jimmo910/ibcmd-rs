@@ -953,6 +953,18 @@ fn configuration_projects_absent_roles_dictionaries_and_defaults() -> Result<()>
             "AdditionalFullTextSearchDictionaries",
             "CommonTemplate.Dictionary",
         );
+        context.names.set_name(OTHER, "Constant.Dictionary");
+        let constant = export_descriptor("Configuration", &bytes, &context)?;
+        assert!(constant.contains(">Constant.Dictionary</xr:Item>"));
+        let named = configuration_with_properties(
+            version,
+            &[("Constant", "Dictionary", OTHER)],
+            "<AdditionalFullTextSearchDictionaries><xr:Item xsi:type=\"xr:MDObjectRef\">Constant.Dictionary</xr:Item></AdditionalFullTextSearchDictionaries>",
+        )?;
+        let xml = export_descriptor("Configuration", &raw_row_text(&named)?, &context)?;
+        assert!(xml.contains(">Constant.Dictionary</xr:Item>"));
+        context.names.set_name(OTHER, "Catalog.Unrelated");
+        assert!(export_descriptor("Configuration", &bytes, &context).is_err());
         let out = TestScratch::new("configuration-defaults");
         dump_full_rows(&out, vec![root], version)?;
         let xml = std::fs::read_to_string(out.join("Configuration.xml"))?;
@@ -2142,6 +2154,63 @@ fn asset_row(owner: &str, suffix: &str, text: &str) -> Result<ConfigRow> {
     ))
 }
 
+#[test]
+fn only_unclaimed_modern_form_bodies_are_skipped_in_a_full_222_archive() -> Result<()> {
+    let body = r#"{4,{59,0,0,0,0,1,0,0,00000000-0000-0000-0000-000000000000,1,{1,0},1,0,1,1,1,0,1,0,{0,1,0},{0},1,{22,{-1,02023637-7868-4a5f-8576-835a76e0c9ba},0,0,0,9,"Bar",{1,0},{1,0},0,1,0,0,0,2,2,{4,4,{0},4},{8,3,0,1,100},{0,0,0},1,{1,0,1,0},0,1,0,0,0,3,3,0},0,"","",0,1,"",0,0,0,0,0,0,3,3,0,1,0,100,1,1,0,0,0,{59,0},1,{1,0},{4,0,{0},"",-1,-1,1,0,""},0,0,3,0,2,4,0,0,2,0},"",{4,0,0,0},{0,0},{0,0},{0,0},{0,0},0,0}"#;
+    let id = format!("{GONE}.0");
+    let version = InfobaseConfigSourceVersion::V2_22;
+    let out = TestScratch::new("detached-body");
+    let mut rows = vec![configuration(version, &[])?, asset_row(GONE, "0", body)?];
+    rows.extend(service_rows(version, &[ROOT, &id])?);
+    let dumped = dump_table_rows_with_options_mode(
+        &out,
+        false,
+        "Config",
+        rows,
+        false,
+        false,
+        true,
+        true,
+        version,
+        RootMetadataInventoryScope::Full,
+        SourceAssetCompletenessScope::Full,
+        false,
+        false,
+        true,
+        SourceOrigin::FullCf,
+    )?;
+    let row = dumped.rows.iter().find(|row| row.file_name == id).unwrap();
+    assert_eq!(row.warning, Some(ORPHAN_DESCRIPTOR));
+    assert_eq!(
+        row.omission_identity.as_deref(),
+        Some("kind=Form name=detached form body")
+    );
+    let index = std::fs::read_to_string(out.join("ConfigDumpInfo.xml"))?;
+    assert!(index.contains(ROOT));
+    assert!(!index.contains(GONE));
+
+    for (version, declared, payload) in [
+        (version, true, body),
+        (version, false, r#"{4,{59,0},"",{0}}"#),
+        (InfobaseConfigSourceVersion::V2_21, false, body),
+    ] {
+        let out = TestScratch::new("unproven-body");
+        let members = [("CommonForm", "Panel", GONE)];
+        let root = configuration(version, if declared { &members } else { &[] })?;
+        if let Ok(dumped) =
+            dump_full_rows(&out, vec![root, asset_row(GONE, "0", payload)?], version)
+        {
+            assert!(
+                !dumped
+                    .rows
+                    .iter()
+                    .any(|row| row.warning == Some(ORPHAN_DESCRIPTOR))
+            );
+        }
+    }
+    Ok(())
+}
+
 // The stored row proves the target exists but supplies no name. Both
 // exporters must reject the asset before publishing even Configuration.xml.
 fn assert_asset_refusal(
@@ -2807,6 +2876,39 @@ fn staged_export_names_a_whole_prepared_configuration_without_a_base() -> Result
             xml.contains(&format!(">{TYPE}.{GONE}</xr:FillValue>")),
             "{xml}"
         );
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn strict_collect_all_checks_the_parent_before_reading_rows() -> Result<()> {
+    use std::fs;
+    use std::os::unix::fs::PermissionsExt;
+
+    let _engine = ibcmd_cancel::engine();
+    let scratch = TestScratch::new("diagnostic-parent");
+    let out = scratch.join("tree");
+    fs::create_dir(&out)?;
+    fs::write(out.join("manifest.json"), b"old")?;
+    let mut args = stream_args(&out, DIALECTS[0].0)?;
+    args.overwrite = true;
+    args.collect_all_source_asset_diagnostics = true;
+    args.require_complete_root_metadata = true;
+    args.rows_dir = Some(scratch.join("missing-rows"));
+    let permissions = fs::metadata(&*scratch)?.permissions();
+    fs::set_permissions(&*scratch, fs::Permissions::from_mode(0o555))?;
+    // Privileged test runners may still create directories here.
+    let result = fs::create_dir(scratch.join("probe"))
+        .is_err()
+        .then(|| dump_config_with(&args, DumpHooks::default()));
+    fs::set_permissions(&*scratch, permissions)?;
+    if let Some(result) = result {
+        let message = format!("{:#}", result.unwrap_err());
+        assert!(message.contains("cannot create"), "{message}");
+        assert!(message.contains(".ibcmd-diagnostics-"), "{message}");
+        assert_eq!(fs::read(out.join("manifest.json"))?, b"old");
+        assert_eq!(fs::read_dir(&out)?.count(), 1);
     }
     Ok(())
 }
@@ -3778,6 +3880,16 @@ fn streamed_export_requires_a_full_main_configuration_for_absent_members() -> Re
         let mut sync = stream_args(&out.join("sync"), version)?;
         sync.sync = true;
         sync.extract_module_text = true;
+        // Library callers can supply a selection that the CLI rejects.
+        sync.file_names.push(SUBSYSTEM.into());
+        let error = dump_config_with(&sync, stream_hooks(rows.clone())).unwrap_err();
+        assert!(
+            error.to_string().contains("whole configuration"),
+            "{error:#}"
+        );
+        assert!(!sync.output_dir.try_exists()?);
+
+        sync.file_names.clear();
         dump_config_with(&sync, stream_hooks(rows.clone()))?;
         let path = "Subsystems/Root.xml";
         assert_eq!(std::fs::read_to_string(sync.output_dir.join(path))?, xml);
@@ -3790,7 +3902,12 @@ fn streamed_export_requires_a_full_main_configuration_for_absent_members() -> Re
         let missing = format!("{OTHER}.1c");
         let partial = with_nil_tail(&rows, &missing)?;
         let error = dump_config_with(&sync, stream_hooks(partial)).expect_err("incomplete sync");
-        assert!(format!("{error:#}").contains(&missing), "{error:#}");
+        let message = format!("{error:#}");
+        assert!(message.contains(&missing), "{message}");
+        assert!(
+            message.contains("full export into an empty directory"),
+            "{message}"
+        );
         assert_eq!(std::fs::read(&index)?, before);
         assert_eq!(std::fs::read_to_string(sync.output_dir.join(path))?, xml);
 

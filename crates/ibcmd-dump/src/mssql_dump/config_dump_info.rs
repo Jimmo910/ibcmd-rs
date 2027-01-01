@@ -854,7 +854,8 @@ pub(super) fn check_reference_inventory(
         && let Some(id) = &omitted
     {
         bail!(
-            "incremental export requires a verified Config inventory: missing nil-stamped row {id}"
+            "incremental export requires a verified Config inventory: missing nil-stamped row {id}. \
+             Run a full export into an empty directory without --sync or --base"
         );
     }
     Ok(exact && omitted.is_none())
@@ -1550,6 +1551,31 @@ mod tests {
             })
             .collect();
         assert_eq!(actual, expected);
+    }
+
+    #[test]
+    fn nested_module_role_depends_on_the_external_source_child_kind() {
+        for (owner, module) in [
+            ("ExternalDataSource.Source.Table.Entries", "ObjectModule"),
+            ("ExternalDataSource.Source.Cube.Balance", "RecordSetModule"),
+            (
+                "ExternalDataSource.Source.Cube.Balance.DimensionTable.Dates",
+                "ObjectModule",
+            ),
+        ] {
+            let refs = BTreeMap::from([("id".to_owned(), owner.to_owned())]);
+            assert_eq!(
+                config_dump_top_name(
+                    "id.2",
+                    &refs,
+                    &BTreeMap::new(),
+                    &BTreeMap::new(),
+                    &BTreeMap::new()
+                )
+                .unwrap(),
+                format!("{owner}.{module}"),
+            );
+        }
     }
 
     #[test]

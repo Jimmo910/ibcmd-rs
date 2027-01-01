@@ -203,6 +203,95 @@ fn export_form(
         .ok_or_else(|| anyhow!("expected compiled form body to export cleanly"))
 }
 
+#[test]
+fn fresh_object_forms_write_storage_defaults_and_patches_keep_both_spellings() -> Result<()> {
+    use ibcmd_form_writer::{pack_native_form_body_blob_for_patch, parse_form_body_blob};
+
+    let type_id = "20000000-0000-4000-8000-000000000002";
+    for (class, properties, old_count, new_count) in [
+        (
+            "CatalogObject",
+            "<UseForFoldersAndItems>Items</UseForFoldersAndItems>",
+            1,
+            4,
+        ),
+        ("TaskObject", "", 1, 3),
+    ] {
+        let ty = format!("cfg:{class}.Probe");
+        let mut source = StubMetadataSource::default();
+        source.type_ids.insert(ty.clone(), type_id.into());
+        let types = BTreeMap::from([(type_id.to_string(), ty.clone())]);
+        let xml = format!(
+            r#"{FORM_HEADER}{properties}<Events><Event name="OnOpen">OpenForm</Event></Events>
+            <AutoCommandBar name="Bar" id="-1"/>
+            <Attributes><Attribute name="Object" id="1"><Type><v8:Type>{ty}</v8:Type></Type>
+            <MainAttribute>true</MainAttribute></Attribute></Attributes></Form>"#
+        );
+        let body = compile_native_form_body_through(xml.as_bytes(), None, Some(&source), None)?;
+        let defaults = r#",24,{"B",0},25,{"U"},26,{"B",1}"#;
+        assert!(body.contains(defaults));
+        let old = if class == "CatalogObject" {
+            body.replacen(defaults, "", 1)
+        } else {
+            body.replacen(defaults, r#",24,{"B",0}"#, 1)
+        };
+        let start = if class == "CatalogObject" { "0" } else { "24" };
+        let old = old.replacen(
+            &format!(",{new_count},{start},{{"),
+            &format!(",{old_count},{start},{{"),
+            1,
+        );
+        let export = |s: &str| export_form(s, &types, &BTreeMap::new(), None);
+        assert_eq!(export(&body)?, export(&old)?);
+        for prior in [&old, &body] {
+            let base = ibcmd_module_blob::deflate_raw(prior.as_bytes())?;
+            let packed = pack_native_form_body_blob_for_patch(
+                xml.as_bytes(),
+                None,
+                Some(&source),
+                None,
+                Some(&base),
+            )?;
+            let parsed = parse_form_body_blob(&packed.blob)?;
+            assert_eq!(
+                ibcmd_form_writer::compact_1c_value(&parsed.layout),
+                parse_form_body_plain(prior)?.layout
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn report_defaults_keep_explicit_attribute_references() -> Result<()> {
+    let ty = "cfg:ReportObject.Probe";
+    let type_id = "20000000-0000-4000-8000-000000000003";
+    let mut source = StubMetadataSource::default();
+    source.type_ids.insert(ty.into(), type_id.into());
+    let xml = format!(
+        r#"{FORM_HEADER}<ReportFormType>Main</ReportFormType><ReportResult>13</ReportResult>
+        <AutoShowState>Auto</AutoShowState><ReportResultViewMode>Auto</ReportResultViewMode>
+        <ViewModeApplicationOnSetReportResult>Auto</ViewModeApplicationOnSetReportResult>
+        <Events><Event name="OnOpen">OpenForm</Event></Events>
+        <AutoCommandBar name="Bar" id="-1"/>
+        <Attributes><Attribute name="Report" id="1"><Type><v8:Type>{ty}</v8:Type></Type>
+        <MainAttribute>true</MainAttribute></Attribute></Attributes></Form>"#
+    );
+    let body = compile_native_form_body_through(xml.as_bytes(), None, Some(&source), None)?;
+    let uuid = ibcmd_format_schema::form_commands::FORM_REPORT_ATTRIBUTE_REF_UUID;
+    let empty = format!(r##"{{"#",{uuid},{{0,""}}}}"##);
+    assert!(body.contains(&format!(",6,{empty},7,")));
+    assert!(body.contains(&format!(",20,{empty},21,")));
+    assert!(body.contains(r#",23,{"N",0},27,"#));
+    let types = BTreeMap::from([(type_id.to_owned(), ty.to_owned())]);
+    let exported = export_form(&body, &types, &BTreeMap::new(), None)?;
+    assert!(exported.contains("<ReportResult>13</ReportResult>"));
+    for absent in ["DetailsData", "VariantAppearance", "CustomSettingsFolder"] {
+        assert!(!exported.contains(&format!("<{absent}")));
+    }
+    Ok(())
+}
+
 // ---------------------------------------------------------------------------
 // Issue #1307: embedded ChoiceButtonPicture.bmp round-trip & missing-asset refusal
 // ---------------------------------------------------------------------------
@@ -1615,6 +1704,129 @@ mod layout_85 {
             assert!(!legacy.contains(group));
             assert!(legacy.contains("<WindowOpeningMode>LockOwnerWindow</WindowOpeningMode>"));
         }
+        Ok(())
+    }
+
+    #[test]
+    fn overlay_keeps_the_native_85_table_when_editing_the_form() -> Result<()> {
+        let properties = concat!(
+            "<Representation>List</Representation><SkipOnInput>true</SkipOnInput>",
+            "<CommandBarLocation>Top</CommandBarLocation><ChangeRowOrder>false</ChangeRowOrder>",
+            "<RowSelectionMode>Cell</RowSelectionMode>",
+            "<EnableStartDrag>true</EnableStartDrag><EnableDrag>true</EnableDrag>",
+            "<DefaultItem>true</DefaultItem><ShowRoot>false</ShowRoot>",
+            "<AllowRootChoice>false</AllowRootChoice><RestoreCurrentRow>true</RestoreCurrentRow>",
+            "<FileDragMode>AsFile</FileDragMode><InitialTreeView>ExpandTopLevel</InitialTreeView>",
+            "<InitialListView>End</InitialListView><CurrentRowUse>Choice</CurrentRowUse>",
+            "<MultipleChoice>true</MultipleChoice><HorizontalScrollBar>UseAlways</HorizontalScrollBar>",
+            "<SearchOnInput>DontUse</SearchOnInput>"
+        );
+        let item = format!(
+            r#"<Table name="Rows" id="1">{properties}<DataPath>Entries</DataPath>
+            <AutoRefreshPeriod>60</AutoRefreshPeriod>
+            <ContextMenu name="Menu" id="2"/><AutoCommandBar name="Tools" id="3"/>
+            <ExtendedTooltip name="Tip" id="4"/>{}</Table>"#,
+            table_additions("Rows", 5)
+        );
+        let source = form("2.21", "", &item).replace(
+            "<Attributes/>",
+            r#"<Attributes><Attribute name="Entries" id="1"><Type><v8:Type>v8:ValueTable</v8:Type></Type></Attribute></Attributes>"#,
+        );
+        let stored =
+            pack_native_form_body_blob_for_patch(source.as_bytes(), None, None, None, None)?;
+        let mut expected = parse_form_body_blob(&stored.blob)?;
+        let layout = parse_raw_node(&expected.layout)?;
+        let table = record(&layout, r#""Rows""#).unwrap();
+        assert_eq!(table[0].as_leaf(), Some("73"));
+        // The 2.21 writer sets the legacy alternation flag when BWA is absent.
+        assert_eq!(codes(table, [16, 36]), ["1", "1"]);
+        let pairs = table[54].as_leaf().unwrap().parse::<usize>()?;
+        assert!(
+            table[55..55 + pairs * 2]
+                .chunks_exact(2)
+                .any(|pair| pair[0].as_leaf() == Some("11") && pair[1].to_text() == r#"{"B",0}"#)
+        );
+
+        let overlay = |xml: &str| {
+            pack_form_body_blob_from_form_xml_through(
+                &stored.blob,
+                xml.as_bytes(),
+                None,
+                None,
+                None,
+            )
+        };
+        let unchanged = format!(
+            r#"{}<ChildItems><Table name="Rows" id="1">{properties}</Table></ChildItems></Form>"#,
+            FORM_HEADER.replace("2.20", "2.21")
+        );
+        assert_eq!(
+            ibcmd_module_blob::inflate_raw(&overlay(&unchanged)?.blob)?,
+            ibcmd_module_blob::inflate_raw(&stored.blob)?
+        );
+        let edit = unchanged.replace("<ChildItems>", "<ReadOnly>true</ReadOnly><ChildItems>");
+        let fields = ibcmd_form_body::record_text::scan_braced_fields(&expected.layout, 0)?;
+        assert_eq!(&expected.layout[fields[16].clone()], "0");
+        expected.layout.replace_range(fields[16].clone(), "1");
+        assert_eq!(parse_form_body_blob(&overlay(&edit)?.blob)?, expected);
+        for (name, old, new) in [
+            ("Representation", "List", "Tree"),
+            ("CommandBarLocation", "Top", "Bottom"),
+            ("ChangeRowOrder", "false", "true"),
+            ("SkipOnInput", "true", "false"),
+            ("RowSelectionMode", "Cell", "Row"),
+            ("EnableStartDrag", "true", "false"),
+            ("EnableDrag", "true", "false"),
+            ("DefaultItem", "true", "false"),
+            ("RestoreCurrentRow", "true", "false"),
+            ("FileDragMode", "AsFile", "AsFileRef"),
+            ("InitialTreeView", "ExpandTopLevel", "ExpandAllLevels"),
+            ("InitialListView", "End", "Beginning"),
+            ("CurrentRowUse", "Choice", "SelectionPresentation"),
+            ("MultipleChoice", "true", "false"),
+            ("HorizontalScrollBar", "UseAlways", "DontUse"),
+            ("SearchOnInput", "DontUse", "Use"),
+            ("ShowRoot", "false", "true"),
+            ("AllowRootChoice", "false", "true"),
+        ] {
+            let changed = edit.replace(&format!("<{name}>{old}"), &format!("<{name}>{new}"));
+            let error = overlay(&changed).unwrap_err();
+            assert!(format!("{error:#}").contains(name), "{error:#}");
+        }
+        // The legacy head stores zero for both cases. XML 2.21 distinguishes
+        // an omitted mode from Cell in the appended part of the record.
+        let omitted = source.replace("<RowSelectionMode>Cell</RowSelectionMode>", "");
+        let other =
+            pack_native_form_body_blob_for_patch(omitted.as_bytes(), None, None, None, None)?;
+        let legacy = edit.replace("2.21", "2.20").replace(
+            "</Table>",
+            "<UseAlternationRowColor>true</UseAlternationRowColor></Table>",
+        );
+        assert_eq!(parse_form_body_blob(&overlay(&legacy)?.blob)?, expected);
+        let error = overlay(&legacy.replace("RowColor>true", "RowColor>false")).unwrap_err();
+        assert!(
+            format!("{error:#}").contains("UseAlternationRowColor"),
+            "{error:#}"
+        );
+        pack_form_body_blob_from_form_xml_through(
+            &other.blob,
+            legacy.as_bytes(),
+            None,
+            None,
+            None,
+        )?;
+        let error = pack_form_body_blob_from_form_xml_through(
+            &other.blob,
+            edit.as_bytes(),
+            None,
+            None,
+            None,
+        )
+        .unwrap_err();
+        assert!(
+            format!("{error:#}").contains("RowSelectionMode"),
+            "{error:#}"
+        );
         Ok(())
     }
 

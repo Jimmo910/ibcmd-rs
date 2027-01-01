@@ -24524,6 +24524,8 @@ fn names_the_http_patch_method() {
 
 // Tests of the onecdec fork, kept apart from the upstream file.
 mod configuration_rights_436;
+#[cfg(any(unix, windows))]
+mod export_lock;
 mod flowchart_references;
 mod header_routing;
 mod onecdec;
@@ -24894,6 +24896,12 @@ fn root_index_reads_compatibility_from_each_configuration_revision() {
     use InfobaseConfigSourceVersion::{V2_20, V2_21, V2_22};
     for (tag, arity, dialect, stored, expected) in [
         (67, 60, V2_20, "80321", "Version8_3_21"),
+        (68, 61, V2_20, "2", "Version8_2_13"),
+        (68, 61, V2_20, "0", "Version8_2_16"),
+        (76, 77, V2_21, "2", "Version8_2_13"),
+        (76, 77, V2_21, "0", "Version8_2_16"),
+        (79, 81, V2_22, "2", "Version8_2_13"),
+        (79, 81, V2_22, "0", "Version8_2_16"),
         (68, 61, V2_21, "80327", "Version8_3_27"),
         (76, 77, V2_21, "80501", "Version8_5_1"),
         (79, 81, V2_22, "80504", "Version8_5_4"),
