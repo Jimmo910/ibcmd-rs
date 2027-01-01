@@ -129,6 +129,13 @@ pub fn uses_nested_bar_codec(tag: &str, name: &str) -> bool {
         && matches!(name, "Enabled" | "GroupVerticalAlign" | "Title" | "ToolTip")
 }
 
+/// Native service groups use nested language pairs even for the first
+/// translation. Compact templates have separate, flat title slots.
+pub fn uses_nested_service_text(tag: &str, fields: &[&str], path: &[usize]) -> bool {
+    matches!(tag, "ContextMenu" | "AutoCommandBar")
+        && matches!(path, [slot] if record_slot(tag, fields, *slot).is_some())
+}
+
 pub fn needs_layout_check(tag: &str) -> bool {
     tag.ends_with("Field") || tag == "Table"
 }
@@ -180,18 +187,14 @@ pub fn plain_table_attribute(types: &[String]) -> bool {
 
 /// Typed XML properties outside the original template patchers.
 fn additional_patch_property(tag: &str, name: &str) -> bool {
+    if binding_path(tag, name).is_some() {
+        return true;
+    }
     matches!(
         (tag, name),
-        ("PeriodField", "FooterDataPath")
-            | ("ColumnGroup", "HeaderDataPath")
+        ("ContextMenu", "Autofill")
             | ("ButtonGroup", "TitleTextColor")
             | ("Popup", "GroupHorizontalAlign" | "GroupVerticalAlign")
-            | (
-                "InputField",
-                "MultipleValueDataPath"
-                    | "MultipleValuePictureDataPath"
-                    | "MultipleValuePresentDataPath",
-            )
             | (
                 "InputField",
                 "AutoShowClearButtonMode"
@@ -235,14 +238,33 @@ pub fn overlay_property(tag: &str, name: &str, skipped: bool) -> bool {
                 )))
 }
 
+/// The field's binding owns the relative multiple-value paths.
+pub const INPUT_DATA_PATH_SLOT: usize = 11;
+pub const MULTIPLE_VALUE_MEMBER: usize = 9;
+pub const MULTIPLE_VALUE_PICTURE_MEMBER: usize = 12;
+pub const MULTIPLE_VALUE_PRESENT_MEMBER: usize = 15;
+
+/// A menu's two-member marker must not be mistaken for a command bar's
+/// alignment and autofill tuple at the same group position.
+pub fn valid_service_payload(tag: &str, name: &str, values: &[&str]) -> bool {
+    match (tag, name) {
+        ("ContextMenu", "Autofill") => matches!(values, ["1", "0" | "1"]),
+        _ => true,
+    }
+}
+
 /// These bindings are measured by the typed readers, outside the scalar sweep.
 pub fn binding_path(tag: &str, name: &str) -> Option<&'static [usize]> {
     match (tag, name) {
         ("ColumnGroup", "HeaderDataPath") => Some(&[20, 7]),
         ("PeriodField", "FooterDataPath") => Some(&[12]),
-        ("InputField", "MultipleValueDataPath") => Some(&[39, 62, 9]),
-        ("InputField", "MultipleValuePictureDataPath") => Some(&[39, 62, 12]),
-        ("InputField", "MultipleValuePresentDataPath") => Some(&[39, 62, 15]),
+        ("InputField", "MultipleValueDataPath") => Some(&[39, 62, MULTIPLE_VALUE_MEMBER]),
+        ("InputField", "MultipleValuePictureDataPath") => {
+            Some(&[39, 62, MULTIPLE_VALUE_PICTURE_MEMBER])
+        }
+        ("InputField", "MultipleValuePresentDataPath") => {
+            Some(&[39, 62, MULTIPLE_VALUE_PRESENT_MEMBER])
+        }
         _ => None,
     }
 }

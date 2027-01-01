@@ -4872,7 +4872,7 @@ impl FormFieldSchema {
         matches!((field, property), ("InputField", "MultipleValuesPicture"))
     }
 
-    /// Validates a scalar property value for the ten measured field properties
+    /// Validates a scalar property value for measured field properties
     /// during write parsing. Returns `Some(true)` for a valid spelling,
     /// `Some(false)` for an empty or unmeasured spelling, or `None` for other
     /// `(field, property)` pairs.
@@ -4883,6 +4883,12 @@ impl FormFieldSchema {
     ) -> Option<bool> {
         let value = value.trim();
         match (field, property) {
+            (
+                "InputField",
+                "MultipleValueDataPath"
+                | "MultipleValuePictureDataPath"
+                | "MultipleValuePresentDataPath",
+            ) => Some(!value.is_empty()),
             ("ColumnGroup", FormColumnGroupSchema::HEADER_PATH)
             | ("PeriodField", "FooterDataPath") => Some(
                 FormPeriodFieldSchema::xml_scalar_is_measured("FooterDataPath", value),
@@ -9746,12 +9752,19 @@ impl FormTableTemplateProperty {
             return None;
         }
         let count = fields.get(count_slot)?.trim().parse::<usize>().ok()?;
-        let pairs = fields.get(count_slot + 1..)?;
-        if pairs.len() != count.checked_mul(2)? || fields.len() >= FormTableSchema::BASE_FIELD_COUNT
-        {
+        if fields.len() >= FormTableSchema::BASE_FIELD_COUNT {
             return None;
         }
-        Some(pairs)
+        // A short record can retain one empty record after the counted
+        // entries. It never contributes a key or value to the bag.
+        let (pairs, tail) = fields
+            .get(count_slot + 1..)?
+            .split_at_checked(count.checked_mul(2)?)?;
+        match tail {
+            [] => Some(pairs),
+            [marker] if marker.trim() == "{0}" => Some(pairs),
+            _ => None,
+        }
     }
 
     pub const fn xml_name(self) -> &'static str {
@@ -9843,7 +9856,9 @@ impl FormTableTemplate73 {
             return Some(Self::Bound);
         }
         let count = fields.get(10)?.trim().parse::<usize>().ok()?;
-        if count == 0 && fields.get(11)?.trim().starts_with('{') && events(31) {
+        // An empty child list may end at the count itself. Only the
+        // extended layout needs a binding after that zero.
+        if count == 0 && fields.get(11).is_some_and(|v| v.trim().starts_with('{')) && events(31) {
             return Some(Self::Extended);
         }
         let end = count.checked_mul(2)?.checked_add(11)?;
