@@ -61,6 +61,64 @@ fn decode(bytes: &[u8], label: &str) -> CfArchive {
     .unwrap()
 }
 
+#[test]
+fn form_attributes_overlay_distinguishes_the_source_and_platform_saved_table() {
+    use ibcmd_module_blob::{hex_sha256, inflate_raw};
+
+    let directory =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/native-evidence/8.3.27.2214");
+    let fixture = directory.join("dcs-form-attributes-conditional-appearance");
+    let manifest: serde_json::Value =
+        serde_json::from_slice(&fs::read(fixture.join("manifest.json")).unwrap()).unwrap();
+    let form = &manifest["form"];
+    let accepted = &manifest["compiler_acceptance"];
+    let bytes = |path| decode_base64(&fs::read_to_string(path).unwrap());
+    let base = decode(
+        &bytes(directory.join("dcs-conditional-appearance/configuration.cf.b64")),
+        "conditional-appearance",
+    );
+    let entry = base.entry(form["body_key"].as_str().unwrap()).unwrap();
+    let overlay = |xml: &str| {
+        let result = ibcmd_form_writer::pack_form_body_blob_from_form_xml_through(
+            entry.packed_payload(),
+            xml.as_bytes(),
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        inflate_raw(&result.blob).unwrap()
+    };
+    let xml = String::from_utf8(bytes(fixture.join("native-form.xml.b64"))).unwrap();
+    let original = overlay(&xml);
+    let parse = |raw: &[u8]| {
+        ibcmd_form_body::parse_form_body_plain(std::str::from_utf8(raw).unwrap()).unwrap()
+    };
+    let before = parse(entry.unpacked_payload());
+    let after = parse(&original);
+    assert_eq!(after.layout, before.layout);
+    assert_eq!(after.module_text, before.module_text);
+    assert_eq!(after.trailing[1..], before.trailing[1..]);
+    assert_ne!(after.trailing[0], before.trailing[0]);
+
+    // The manifest records the one extra property in the platform re-export.
+    // Its full XML digest fixes both the value and the position of the edit.
+    let saved = xml.replace(
+        "</CommandBarLocation>",
+        "</CommandBarLocation>\r\n\t\t\t<ChangeRowOrder>false</ChangeRowOrder>",
+    );
+    assert_eq!(
+        hex_sha256(saved.as_bytes()),
+        accepted["platform_native_form_sha256"].as_str().unwrap()
+    );
+    let candidate = overlay(&saved);
+    assert_eq!(
+        hex_sha256(&candidate),
+        accepted["body_unpacked_sha256"].as_str().unwrap()
+    );
+    assert_eq!(parse(&candidate).trailing, after.trailing);
+}
+
 fn assert_semantic_equal(expected: &CfArchive, actual: &CfArchive) {
     assert_eq!(expected.metadata().revision(), actual.metadata().revision());
     assert_eq!(

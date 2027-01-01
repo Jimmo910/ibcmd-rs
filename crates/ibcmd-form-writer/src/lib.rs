@@ -1461,6 +1461,7 @@ mod measured_slots {
             form_slots::patch_xml::VISIBLE,
             "Representation",
             "CommandBarLocation",
+            "ChangeRowOrder",
             "HeightInTableRows",
             "RowSelectionMode",
             "EnableStartDrag",
@@ -22347,7 +22348,7 @@ fn patch_form_layout_child_item_entry(
                 edits.push((fields[slot].clone(), value));
             }
         }
-        apply_control_edits(text, edits)?;
+        apply_control_edits(text, edits, None)?;
     } else {
         // Short groups have no extended members. Hide the count, child
         // pairs and event suffix from all template property encoders.
@@ -22424,6 +22425,7 @@ fn patch_template_members(
     });
     let fields = normalized.as_deref().unwrap_or(fields);
     let mut replacements = Vec::<(Range<usize>, String)>::new();
+    let mut explicit_period = None;
     if let Some(name_range) = form_layout_child_item_name_range(text, wrapper, fields)
         && parse_1c_quoted_string(&text[name_range.clone()]).is_ok()
     {
@@ -22673,7 +22675,7 @@ fn patch_template_members(
             && is_form_table_period_value(&text[period_range.clone()])
             && let Some(replacement) = format_form_table_period_value(period)
         {
-            replacements.push((period_range.clone(), replacement));
+            explicit_period = Some((period_range, replacement));
         }
         if let Some(initial_tree_view) = &item.initial_tree_view
             && let Some(code) = form_table_initial_tree_view_code(initial_tree_view)
@@ -23079,16 +23081,32 @@ fn patch_template_members(
         }
     }
 
-    apply_control_edits(text, replacements)
+    apply_control_edits(text, replacements, explicit_period)
 }
 
-fn apply_control_edits(text: &mut String, mut edits: Vec<(Range<usize>, String)>) -> Result<()> {
+fn apply_control_edits(
+    text: &mut String,
+    mut edits: Vec<(Range<usize>, String)>,
+    explicit_period: Option<(Range<usize>, String)>,
+) -> Result<()> {
+    // An unchanged table retains its native line breaks, including the
+    // picture binding. On a table edit the typed encoder writes an explicitly
+    // supplied Custom period compactly, as in the platform-saved DCS body.
+    let compact_period = explicit_period.as_ref().and_then(|(period, _)| {
+        edits
+            .iter()
+            .any(|(range, value)| !one_c_values_equal_ignoring_ws(&text[range.clone()], value))
+            .then(|| period.clone())
+    });
+    edits.extend(explicit_period);
     edits.sort_by_key(|(range, _)| range.start);
     let mut limit = text.len();
     for (range, replacement) in edits.into_iter().rev() {
         anyhow::ensure!(range.end <= limit, "overlapping control slots");
         limit = range.start;
-        if !one_c_values_equal_ignoring_ws(&text[range.clone()], &replacement) {
+        if compact_period.as_ref() == Some(&range)
+            || !one_c_values_equal_ignoring_ws(&text[range.clone()], &replacement)
+        {
             text.replace_range(range, &replacement);
         }
     }

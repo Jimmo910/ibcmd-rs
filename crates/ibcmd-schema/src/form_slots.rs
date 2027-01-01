@@ -377,6 +377,7 @@ pub mod patch_xml {
             && matches!(
                 name,
                 VISIBLE
+                    | "ChangeRowOrder"
                     | "ToolTipRepresentation"
                     | "RefreshRequest"
                     | "MinWidth"
