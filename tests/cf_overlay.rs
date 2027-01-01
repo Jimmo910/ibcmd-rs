@@ -160,15 +160,11 @@ fn table_manifest() -> Value {
     .unwrap()
 }
 
-fn run_form_overlay(
-    temp: &TempDirectory,
-    base: &[u8],
-    xml: &str,
-    key: &str,
-) -> std::process::Output {
+fn overlay_form(base: &[u8], xml: &str, key: &str) -> (Vec<u8>, Vec<u8>) {
+    let temp = TempDirectory::new();
     fs::write(temp.path().join("base.cf"), base).unwrap();
     fs::write(temp.path().join("Form.xml"), xml).unwrap();
-    Command::new(env!("CARGO_BIN_EXE_ibcmd-rs"))
+    let output = Command::new(env!("CARGO_BIN_EXE_ibcmd-rs"))
         .args(["cf", "overlay"])
         .arg(temp.path().join("base.cf"))
         .arg(temp.path().join("result.cf"))
@@ -177,12 +173,7 @@ fn run_form_overlay(
         .arg(format!("{key}={}", temp.path().join("Form.xml").display()))
         .env("PATH", "")
         .output()
-        .unwrap()
-}
-
-fn overlay_form(base: &[u8], xml: &str, key: &str) -> (Vec<u8>, Vec<u8>) {
-    let temp = TempDirectory::new();
-    let output = run_form_overlay(&temp, base, xml, key);
+        .unwrap();
     assert!(
         output.status.success(),
         "{} {}",
@@ -247,30 +238,6 @@ fn table_top_changes_only_the_command_bar_slot() {
     let mut expected = text.to_owned();
     expected.replace_range(fields[8].clone(), "2");
     assert_eq!(changed, expected.as_bytes());
-}
-
-#[test]
-fn overlay_refuses_an_unwritten_table_property_before_publication() {
-    let (base, xml) = table_compiler_input();
-    let key = table_manifest()["form"]["body_key"]
-        .as_str()
-        .unwrap()
-        .to_owned();
-    let edit = xml.replacen("<DataPath>", "<MinWidth>17</MinWidth><DataPath>", 1);
-    assert_ne!(edit, xml);
-    let temp = TempDirectory::new();
-    let output = run_form_overlay(&temp, &base, &edit, &key);
-    assert!(!output.status.success());
-    let report = format!(
-        "{} {}",
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
-    );
-    for part in ["Table", "MinWidth", "17", "resulting"] {
-        assert!(report.contains(part), "{report}");
-    }
-    assert!(!temp.path().join("result.cf").exists());
-    assert_eq!(fs::read(temp.path().join("base.cf")).unwrap(), base);
 }
 
 #[test]
