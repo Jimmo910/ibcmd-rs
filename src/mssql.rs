@@ -6846,9 +6846,8 @@ fn prepare_configuration_asset_body_rows(
 /// `{6,0,<count>,<parent uuid>,0,<uuid>,"<version>","<vendor>","<name>",...}`.
 /// The reverse of the exporter's `ParentConfigurationFile`; БСП 8.5.1.1150
 /// 3.2.1.356 keeps one parent of 103 199 340 bytes (its stored row is zlib
-/// level 9, memLevel 9 inside and again outside). A list naming more than
-/// one parent is refused, as the exporter leaves it: where the next entry
-/// starts is not on record.
+/// level 9, memLevel 9 inside and again outside). Multiple suppliers use
+/// the same counted records and unique name-to-ID mapping as export.
 ///
 /// The stream this deflates is another stream than the platform's (the
 /// library cannot set memLevel 9: on that row 99 663 207 bytes inside against
@@ -6868,7 +6867,8 @@ fn prepare_parent_configuration_rows(
     }
     let mut files = fs::read_dir(&dir)
         .with_context(|| format!("failed to list {}", dir.display()))?
-        .filter_map(|entry| entry.ok())
+        .collect::<std::io::Result<Vec<_>>>()?
+        .into_iter()
         .map(|entry| entry.path())
         .filter(|path| {
             path.is_file()
@@ -6962,7 +6962,7 @@ fn stored_row_holds_parent_configuration(stored: &[u8], cf: &[u8]) -> bool {
 }
 
 /// `(parent uuid, name)` of every parent `Ext/ParentConfigurations.bin`
-/// lists (0 or 1 of them).
+/// lists. Only stored files are staged.
 fn parse_parent_configuration_list(bytes: &[u8]) -> Result<Vec<(String, String)>> {
     let list = crate::metadata_model::brace::parse_row(bytes)?;
     let items = list
@@ -6989,9 +6989,8 @@ fn parse_parent_configuration_list(bytes: &[u8]) -> Result<Vec<(String, String)>
                 .ok_or_else(|| anyhow!("the parent configuration has no name"))?;
             Ok(vec![(uuid.to_ascii_lowercase(), name.to_string())])
         }
-        more => bail!(
-            "{more} parent configurations are listed; where the entry after the first starts is not on record"
-        ),
+        more => crate::mssql_dump::multiple_parent_configurations(std::str::from_utf8(bytes)?)
+            .with_context(|| format!("invalid or ambiguous supplier records in a list of {more} parent configurations")),
     }
 }
 
@@ -15590,6 +15589,62 @@ mod tests {
     }
 
     #[test]
+    fn bootstrap_and_import_keep_the_optional_queue_manager_module() -> anyhow::Result<()> {
+        let root = crate::test_scratch::TestScratch::new("queue-module");
+        let metadata = root.join("Queues/Jobs.xml");
+        let relative = "Queues/Jobs/Ext/ManagerModule.bsl";
+        let module = root.join(relative);
+        let xml = br#"<MetaDataObject version="2.22"><Queue uuid="aaaaaaaa-aaaa-4aaa-aaaa-aaaaaaaaaaaa"><Properties><Name>Jobs</Name></Properties></Queue></MetaDataObject>"#;
+        fs::create_dir_all(module.parent().unwrap())?;
+        fs::write(&metadata, xml)?;
+        let properties = super::parse_simple_metadata_xml_properties(xml)?;
+        let axes = super::mssql_compile_axes_from_metadata_xml(xml)?;
+        let expected = format!("{}.1", properties.uuid);
+
+        for text in [
+            None,
+            Some(b"\xef\xbb\xbf".as_slice()),
+            Some(b"// queue\r\n".as_slice()),
+        ] {
+            if let Some(bytes) = text {
+                fs::write(&module, bytes)?;
+            }
+            let source = MetadataSourceContext::new(root.to_path_buf());
+            let planned = super::metadata_body_bootstrap_rows(
+                &root,
+                &source,
+                &metadata,
+                xml,
+                &properties,
+                "Queues/Jobs",
+            )?;
+            let rows = super::prepare_metadata_body_rows(
+                &test_sql(),
+                "",
+                &metadata,
+                xml,
+                &properties,
+                Some(&source),
+                &axes,
+                None,
+            )?;
+            let Some(bytes) = text else {
+                assert!(planned.is_empty() && rows.is_empty());
+                continue;
+            };
+            assert_eq!(planned.len(), 1);
+            assert_eq!(planned[0].config_file_name, expected);
+            assert_eq!(planned[0].source_path, relative);
+            assert!(!planned[0].current_staging_fetches_base_blob);
+            assert_eq!(rows.len(), 1);
+            assert_eq!(rows[0].body_id, expected);
+            assert_eq!(rows[0].path, module);
+            assert_eq!(module_blob_text_sha256(&rows[0].blob)?, hex_sha256(bytes));
+        }
+        Ok(())
+    }
+
+    #[test]
     fn packs_recalculation_record_set_module_under_its_own_uuid() {
         let root =
             std::env::temp_dir().join(format!("ibcmd-recalculation-{}", uuid::Uuid::new_v4()));
@@ -18148,6 +18203,27 @@ mod tests {
         assert!(!row.current_staging_fetches_base_blob);
         assert!(row.reason.contains("inflated raw-deflated source bytes"));
         assert!(row.reason.contains("without reading the active Config row"));
+    }
+
+    #[test]
+    fn supplier_import_rejects_ambiguous_or_incomplete_records() {
+        let a = "11111111-1111-4111-8111-111111111111";
+        let b = "22222222-2222-4222-8222-222222222222";
+        for (id, name, count) in [
+            (a, "Second", 0),
+            (b, "FIRST", 0),
+            (b, "../Other", 0),
+            (b, "Second", 1),
+        ] {
+            let list = format!(
+                r#"{{6,0,2,{a},0,{b},"1","A","First",0,{id},0,{a},"2","B","{name}",{count}}}"#
+            );
+            let error = super::parse_parent_configuration_list(list.as_bytes()).unwrap_err();
+            assert!(
+                error.to_string().contains("invalid or ambiguous supplier"),
+                "{error}"
+            );
+        }
     }
 
     #[test]
