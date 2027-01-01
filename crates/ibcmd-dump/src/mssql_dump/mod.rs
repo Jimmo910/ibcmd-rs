@@ -4169,7 +4169,7 @@ fn dump_table_rows_with_options_mode(
                     },
                     || {
                         if extract_metadata_xml {
-                            build_command_interface_reference_index_from_texts(metadata_texts)
+                            build_command_interface_reference_index_from_sources(&sources)
                         } else {
                             BTreeMap::new()
                         }
@@ -4182,9 +4182,7 @@ fn dump_table_rows_with_options_mode(
                         rayon::join(
                             || {
                                 Arc::new(if extract_metadata_xml {
-                                    build_metadata_command_reference_index_from_texts(
-                                        metadata_texts,
-                                    )
+                                    build_metadata_command_reference_index_from_sources(&sources)
                                 } else {
                                     BTreeMap::new()
                                 })
@@ -4676,6 +4674,7 @@ fn dump_table_rows_with_options_mode(
                 .cloned()
                 .collect();
             let legacy = model_export::LegacyNames {
+                include_config_save: false,
                 orphans: &orphans,
                 object_refs: &object_refs,
                 type_index: &type_index,
@@ -5940,7 +5939,7 @@ fn dump_table_rows_streamed(
     let command_refs = if extract_metadata_xml
         && (source_reference_needs.command_refs || build_selected_local_refs)
     {
-        build_command_interface_reference_index_from_texts(&index_metadata_texts)
+        build_command_interface_reference_index_from_sources(&sources)
     } else {
         BTreeMap::new()
     };
@@ -5952,7 +5951,7 @@ fn dump_table_rows_streamed(
         if extract_metadata_xml
             && (source_reference_needs.metadata_refs || build_selected_local_refs)
         {
-            build_metadata_command_reference_index_from_texts(&index_metadata_texts)
+            build_metadata_command_reference_index_from_sources(&sources)
         } else {
             BTreeMap::new()
         },
@@ -6660,6 +6659,7 @@ fn dump_table_rows_streamed(
         // The legacy indexes fill in only while some kind's rows cannot
         // name themselves yet.
         let legacy = model_export::LegacyNames {
+            include_config_save,
             orphans: &orphans,
             object_refs: &object_refs,
             type_index: &type_index,
