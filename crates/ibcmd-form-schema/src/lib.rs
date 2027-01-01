@@ -4804,7 +4804,7 @@ impl FormPeriodFieldSchema {
             && compact(options[Self::EVENTS]) == "{0,1,0}"
             && (compact(options[Self::BORDER]).starts_with("{3,0,")
                 || compact(options[Self::BORDER]).starts_with("{4,0,"))
-            && options[Self::MIN_WIDTH].parse::<u32>().is_ok()
+            && options[Self::MIN_WIDTH] == "0"
     }
 }
 
@@ -9984,6 +9984,12 @@ impl FormTableSchema {
 
     pub fn is_table_wrapper(wrapper: &str) -> bool {
         matches!(wrapper, "73" | "54" | "55")
+    }
+
+    /// A damaged full record must never fall back to short-template keys.
+    /// Validate the header and the counted bag separately before writing.
+    pub fn has_full_record_size(wrapper: &str, field_count: usize) -> bool {
+        wrapper == "55" && field_count >= Self::BASE_FIELD_COUNT
     }
 
     pub fn name_slots(wrapper: &str) -> &'static [usize] {
