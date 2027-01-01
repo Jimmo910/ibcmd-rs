@@ -34,6 +34,737 @@ pub mod form {
 use form::load_8_5_1::writes_8_5_layout;
 
 pub mod adopted_form;
+mod patch_guard {
+    //! Compare independent reader projections before the stored-body route
+    //! publishes bytes. An entire ChildItems request does not authorize
+    //! changing arbitrary properties on a retained child.
+    use super::*;
+    use ibcmd_form_body::form_body::{FormParseContext, extract_form_body_xml_from_body_timed};
+    use ibcmd_schema::form_slots::patch_xml as schema;
+    use ibcmd_xml::{AttributeKind, XmlDocument, XmlElement, XmlNode, XmlReader};
+
+    fn read(body: &ParsedFormBodyBlob) -> Result<XmlDocument> {
+        let xml = extract_form_body_xml_from_body_timed(
+            body,
+            &FormParseContext::new(
+                &Default::default(),
+                &Default::default(),
+                &Default::default(),
+                &Default::default(),
+                &Default::default(),
+                &Default::default(),
+                &Default::default(),
+                None,
+                None,
+            ),
+            None,
+        )
+        .context("cannot read back stored Form properties")?;
+        Ok(XmlReader::from_slice(xml.as_bytes())?)
+    }
+
+    fn attributes(node: &XmlElement) -> impl Iterator<Item = (&str, &str)> {
+        node.attributes().iter().filter_map(|attr| {
+            if let AttributeKind::Ordinary(key) = attr.kind() {
+                Some((key.local(), attr.value()))
+            } else {
+                None
+            }
+        })
+    }
+
+    fn attr<'a>(node: &'a XmlElement, name: &str) -> Option<&'a str> {
+        attributes(node).find_map(|(key, value)| (key == name).then_some(value))
+    }
+
+    fn elements(node: &XmlElement) -> impl Iterator<Item = &XmlElement> {
+        node.children().iter().filter_map(|child| match child {
+            XmlNode::Element(node) => Some(node),
+            _ => None,
+        })
+    }
+
+    type Key<'a> = (&'a str, Option<&'a str>);
+    type Children<'a> = BTreeMap<Key<'a>, Vec<&'a XmlElement>>;
+
+    fn scalar(node: &XmlElement) -> Option<&str> {
+        node.children().iter().find_map(|child| match child {
+            XmlNode::Text(text) => Some(text.value().trim()),
+            XmlNode::CData(text) => Some(text.value().trim()),
+            _ => None,
+        })
+    }
+
+    fn column_tag(node: &XmlElement) -> &'static str {
+        schema::column_tag(
+            elements(node)
+                .find(|e| e.name().local() == schema::TYPE)
+                .and_then(scalar),
+        )
+    }
+
+    fn children(node: &XmlElement) -> Children<'_> {
+        let mut result = Children::new();
+        for child in elements(node) {
+            let tag = match (node.name().local(), child.name().local()) {
+                (schema::TABLE, schema::COLUMNS) => schema::CHILDREN,
+                (schema::COLUMNS, schema::COLUMN) => column_tag(child),
+                (_, tag) => tag,
+            };
+            let id = attr(child, schema::ID).or_else(|| {
+                if schema::collection(node.name().local()) {
+                    attr(child, schema::NAME)
+                } else {
+                    None
+                }
+            });
+            result.entry((tag, id)).or_default().push(child);
+        }
+        result
+    }
+
+    fn compare(
+        before: &XmlElement,
+        after: &XmlElement,
+        request: Option<&XmlElement>,
+    ) -> Result<()> {
+        let mut todo = vec![(before, after, request)];
+        while let Some((old, new, patch)) = todo.pop() {
+            let owner = old.name().local();
+            anyhow::ensure!(owner == new.name().local(), "changed Form element {owner}");
+            for (name, _) in attributes(old).chain(attributes(new)) {
+                let actual = attr(new, name);
+                anyhow::ensure!(
+                    attr(old, name) == actual
+                        || patch
+                            .and_then(|p| attr(p, name))
+                            .is_some_and(|value| Some(value) == actual),
+                    "unrequested {owner} attribute {name}"
+                );
+            }
+            let left = children(old);
+            let right = children(new);
+            let wanted = patch.map(children).unwrap_or_default();
+            let keys = left
+                .keys()
+                .chain(right.keys())
+                .copied()
+                .collect::<BTreeSet<_>>();
+            for key @ (tag, id) in keys {
+                let a = left.get(&key).map_or(&[][..], Vec::as_slice);
+                let b = right.get(&key).map_or(&[][..], Vec::as_slice);
+                if a == b {
+                    continue;
+                }
+                let requested = wanted
+                    .get(&key)
+                    .and_then(|nodes| nodes.first())
+                    .copied()
+                    .or_else(|| {
+                        id?;
+                        let name = attr(b.first()?, schema::NAME)?;
+                        elements(patch?).find(|child| {
+                            child.name().local() == tag && attr(child, schema::NAME) == Some(name)
+                        })
+                    });
+                let collection = schema::collection(tag);
+                if id.is_some() || collection {
+                    anyhow::ensure!(
+                        a.len() <= 1 && b.len() <= 1,
+                        "duplicate {owner}.{tag} {id:?}"
+                    );
+                    match (a, b) {
+                        ([old], [new]) => todo.push((old, new, requested)),
+                        ([], [_]) => anyhow::ensure!(
+                            requested.is_some(),
+                            "unexpected new {owner}.{tag} {id:?}"
+                        ),
+                        ([_], []) => anyhow::ensure!(
+                            (collection && requested.is_some_and(|p| elements(p).next().is_none()))
+                                || (schema::auxiliary(tag)
+                                    && patch
+                                        .is_some_and(|parent| elements(parent)
+                                            .any(|e| e.name().local() == tag)))
+                                || (schema::collection(owner)
+                                    && patch.is_some()
+                                    && requested.is_none()),
+                            "unexpected removal of {owner}.{tag} {id:?}"
+                        ),
+                        _ => anyhow::bail!("invalid {owner}.{tag} multiplicity"),
+                    }
+                } else {
+                    anyhow::ensure!(requested.is_some(), "unrequested change to {owner}.{tag}");
+                }
+            }
+        }
+        Ok(())
+    }
+
+    type ControlKey<'a> = (&'a str, &'a str);
+    // Compact tables can reuse a local id in distinct namespaces.
+    type RecordKey<'a> = (&'a str, &'a str, &'a str);
+    type Records<'a> = BTreeMap<RecordKey<'a>, &'a str>;
+
+    fn control<'a>(raw: &[&'a str]) -> Option<RecordKey<'a>> {
+        use ibcmd_form_schema::FormControlFramingSchema as Frame;
+        let identity = raw.get(Frame::IDENTITY_SLOT)?;
+        let pair = ibcmd_1c_text::split_1c_braced_fields(identity, 0)?;
+        if pair.len() != Frame::IDENTITY_ARITY
+            || !is_uuid_like_ascii(pair[Frame::IDENTITY_NAMESPACE_SLOT].as_bytes())
+            || pair[Frame::IDENTITY_ID_SLOT].parse::<i32>().is_err()
+        {
+            return None;
+        }
+        let (tag, id) = if raw
+            .first()
+            .is_some_and(|wrapper| FormTableSchema::is_previous_revision(wrapper))
+        {
+            (schema::TABLE, pair[Frame::IDENTITY_ID_SLOT])
+        } else {
+            ibcmd_form_body::form_body::stored_control_identity(raw)?
+        };
+        Some((tag, id, pair[Frame::IDENTITY_NAMESPACE_SLOT]))
+    }
+
+    fn records(layout: &str) -> Result<Records<'_>> {
+        // Index one generation at a time. The result borrows only the text.
+        let _jumps = ibcmd_1c_text::register_brace_jumps([layout]);
+        let mut result = Records::new();
+        let mut pending = vec![layout];
+        while let Some(record) = pending.pop() {
+            let raw = ibcmd_1c_text::split_1c_braced_fields(record, 0)
+                .context("invalid stored control framing")?;
+            if let Some(key) = control(&raw) {
+                anyhow::ensure!(
+                    result.insert(key, record).is_none(),
+                    "duplicate stored control {key:?}"
+                );
+            }
+            pending.extend(raw.into_iter().filter(|value| value.starts_with('{')));
+        }
+        Ok(result)
+    }
+
+    fn controls(root: &XmlElement) -> impl Iterator<Item = (ControlKey<'_>, &XmlElement)> {
+        let mut todo = vec![(root, false)];
+        std::iter::from_fn(move || {
+            while let Some((node, column)) = todo.pop() {
+                let tag = if column {
+                    column_tag(node)
+                } else {
+                    node.name().local()
+                };
+                for child in elements(node) {
+                    match child.name().local() {
+                        schema::COLUMNS if tag == schema::TABLE => {
+                            todo.extend(
+                                elements(child)
+                                    .filter(|e| e.name().local() == schema::COLUMN)
+                                    .map(|e| (e, true)),
+                            );
+                        }
+                        schema::CHILDREN => todo.extend(elements(child).map(|e| (e, false))),
+                        name if ibcmd_form_schema::FormControlKind::from_xml_tag(name)
+                            .is_some() =>
+                        {
+                            todo.push((child, false))
+                        }
+                        _ => {}
+                    }
+                }
+                // Include every entry of ChildItems, even when the model
+                // ignored its tag. An omitted id still permits a name match.
+                if !std::ptr::eq(node, root) {
+                    return Some(((tag, attr(node, schema::ID).unwrap_or_default()), node));
+                }
+            }
+            None
+        })
+    }
+
+    fn changed_member(old: &str, new: &str, paths: &[&[usize]]) -> bool {
+        if old == new || paths.iter().any(|path| path.is_empty()) {
+            return false;
+        }
+        if !old.starts_with('{') || !new.starts_with('{') {
+            return true;
+        }
+        let Some(a) = ibcmd_1c_text::split_1c_braced_fields(old, 0) else {
+            return true;
+        };
+        let Some(b) = ibcmd_1c_text::split_1c_braced_fields(new, 0) else {
+            return true;
+        };
+        // A nested control has its own authorization, checked by identity.
+        if let Some(key) = control(&a) {
+            return control(&b) != Some(key);
+        }
+        if !paths.is_empty() && ibcmd_schema::form_slots::activates_editor(&a, &b, paths) {
+            return false;
+        }
+        if a.len() != b.len() || paths.is_empty() {
+            return true;
+        }
+        a.into_iter()
+            .zip(b)
+            .enumerate()
+            .any(|(slot, (left, right))| {
+                let rest: Vec<_> = paths
+                    .iter()
+                    .filter_map(|path| path.strip_prefix(&[slot]))
+                    .collect();
+                changed_member(left, right, &rest)
+            })
+    }
+
+    /// Check physical members as well as XML: an omitted default and an
+    /// opaque record can be indistinguishable to the tolerant exporter.
+    fn verify_control(tag: &str, old: &str, new: &str, request: Option<&XmlElement>) -> Result<()> {
+        use ibcmd_schema::form_slots;
+        let mut a = patch_slots::values(old)?;
+        let mut b = patch_slots::values(new)?;
+        anyhow::ensure!(a.first() == b.first(), "changed {tag} wrapper");
+        let updated = patch_slots::readback_frame(tag, &b)?;
+        let Some(frame) = patch_slots::readback_frame(tag, &a)? else {
+            anyhow::ensure!(updated.is_none(), "changed {tag} template");
+            return Ok(());
+        };
+        let updated = updated.context("changed control family")?;
+        anyhow::ensure!(
+            frame.is_source() == updated.is_source(),
+            "changed {tag} template"
+        );
+        anyhow::ensure!(frame.offset() == updated.offset(), "changed {tag} prefix");
+        if let Some(prefix) = frame.conditional_prefix_slot() {
+            anyhow::ensure!(a.remove(prefix) == b.remove(prefix), "changed {tag} prefix");
+        }
+        let keys = request.map(children).unwrap_or_default();
+        if frame.is_source() || ibcmd_form_native::native_group_kind(tag).is_some() {
+            let children = frame.child_pairs();
+            let next = updated.child_pairs();
+            if frame.is_source() && keys.contains_key(&(schema::EVENTS, None)) {
+                a.truncate(children.end);
+                b.truncate(next.end);
+            }
+            if keys.contains_key(&(schema::CHILDREN, None)) {
+                // The XML check verifies membership, every retained child is
+                // checked separately, and the suffix is compared in place.
+                let start = children.start - frame.offset();
+                let end = next.start - updated.offset();
+                a[start - 1] = "0";
+                b[end - 1] = "0";
+                a.drain(start..children.end - frame.offset());
+                b.drain(end..next.end - updated.offset());
+            }
+        }
+        anyhow::ensure!(a.len() == b.len(), "unrequested change to {tag} length");
+        let mut permitted = BTreeMap::<usize, Vec<&[usize]>>::new();
+        for &(name, _) in keys.keys() {
+            if frame.is_source() {
+                continue;
+            }
+            for path in form_slots::patch_paths(tag, name) {
+                let Some((&outer, rest)) = path.split_first() else {
+                    continue;
+                };
+                if let Some(slot) = form_slots::overlay_slot(tag, &a, name, outer) {
+                    permitted.entry(slot).or_default().push(rest);
+                }
+            }
+        }
+        let name_slot = frame.name_slot() - frame.offset();
+        for (slot, (left, right)) in a.into_iter().zip(b).enumerate() {
+            if left == right
+                || (frame.is_source()
+                    && form_slots::compact_group_property(slot)
+                        .is_some_and(|name| keys.contains_key(&(name, None))))
+            {
+                continue;
+            }
+            if slot == name_slot
+                && let Some(name) = request.and_then(|p| attr(p, schema::NAME))
+            {
+                anyhow::ensure!(
+                    parse_1c_quoted_string(right)? == name,
+                    "unexpected {tag} rename"
+                );
+                continue;
+            }
+            let paths = permitted.get(&slot).map_or(&[][..], Vec::as_slice);
+            anyhow::ensure!(
+                !changed_member(left, right, paths),
+                "unexpected {tag} member {slot} change"
+            );
+        }
+        Ok(())
+    }
+
+    fn has_slot(
+        tag: &str,
+        record: &str,
+        raw: &[&str],
+        native: bool,
+        property: &XmlElement,
+    ) -> bool {
+        use ibcmd_form_schema::{FormTableTemplate73 as Template, FormTableTemplateProperty};
+        use ibcmd_schema::form_slots;
+        let name = property.name().local();
+        if native {
+            return !form_slots::patch_paths(tag, name).is_empty();
+        }
+        if tag != schema::TABLE {
+            if let Some(dimension) = InputFieldSlot::optional_dimension(name)
+                && let Some(slot) = schema::input_options_slot(raw)
+                && !patch_slots::values(raw[slot]).is_ok_and(|options| {
+                    schema::input_options(&options) && dimension.index() < options.len()
+                })
+            {
+                return false;
+            }
+            return schema::template_member(tag, raw, name);
+        }
+        let compact = Template::recognize(raw);
+        let short = compact.is_some() || FormTableTemplateProperty::matches_layout(raw);
+        if scalar(property)
+            .is_some_and(|value| form_slots::absent_table_default(raw[0], short, name, value))
+        {
+            return true;
+        }
+        if let Some(kind) = compact {
+            return schema::table73_member(name, kind != Template::Children)
+                && kind.supports(name, scalar(property).unwrap_or_default());
+        }
+        if let Some(key) = TableBagKey::required_patch_key(name) {
+            let Some(range) = scan_braced_fields(record, 0).ok().and_then(|fields| {
+                form_layout_table_property_bag_value_range(record, &fields, key)
+            }) else {
+                return false;
+            };
+            let value = &record[range];
+            return match key {
+                TableBagKey::AutoRefresh => is_complete_stored_form_property_bag_bool(value),
+                TableBagKey::AutoRefreshPeriod | TableBagKey::UserSettingsGroup => {
+                    is_form_property_bag_number_value(value)
+                }
+                TableBagKey::Period => is_form_table_period_value(value),
+                TableBagKey::ChoiceFoldersAndItems => {
+                    is_form_use_for_folders_and_items_value(value)
+                }
+                TableBagKey::RowFilter => is_form_property_bag_undefined_value(value),
+                TableBagKey::UpdateOnDataChange => is_form_update_on_data_change_value(value),
+                _ => false,
+            };
+        }
+        schema::table_member(name, short)
+    }
+
+    /// Check the XML itself, including members the writable model skips.
+    /// Outside a known layout the only acceptable value is the reader's
+    /// unchanged value. In particular an unchanged byte buffer alone does
+    /// not prove a successful patch.
+    fn verify_records(
+        before: &ParsedFormBodyBlob,
+        after: &ParsedFormBodyBlob,
+        request: &XmlElement,
+        projection: Option<&XmlDocument>,
+    ) -> Result<()> {
+        let old = before.layout.as_str();
+        let new = after.layout.as_str();
+        let records_after = records(new)?;
+        let mut by_id = BTreeMap::<ControlKey<'_>, Vec<&str>>::new();
+        let mut by_name = BTreeMap::new();
+        for (&(tag, id, _), &record) in &records_after {
+            by_id.entry((tag, id)).or_default().push(record);
+            let fields = scan_braced_fields(record, 0)?;
+            let wrapper = record[fields[0].clone()].trim();
+            if let Some(name) = form_layout_child_item_name(record, wrapper, &fields) {
+                by_name.insert((tag, name), record);
+            }
+        }
+        let mut wanted = BTreeMap::new();
+        let mut unverified = Vec::new();
+        for (key @ (tag, id), node) in controls(request) {
+            let name = attr(node, schema::NAME).unwrap_or_default();
+            let named = by_name.get(&(tag, name.to_owned())).copied();
+            let record = match by_id.get(&key).map(Vec::as_slice) {
+                Some([record]) => Some(*record),
+                Some(list) => named.filter(|record| list.contains(record)),
+                None => named,
+            };
+            let Some(record) = record else {
+                if schema::auxiliary(tag) && elements(node).next().is_none() {
+                    continue;
+                }
+                unverified.push((key, node, None));
+                continue;
+            };
+            if !name.is_empty() && !schema::auxiliary(tag) {
+                anyhow::ensure!(named == Some(record), "unapplied {tag} name {name} ({id})");
+            }
+            let raw = patch_slots::values(record)?;
+            let actual = control(&raw).context("lost Form identity")?;
+            anyhow::ensure!(
+                wanted.insert(actual, node).is_none(),
+                "duplicate request for {tag} {id}"
+            );
+            let layout = patch_slots::native(tag, &raw);
+            for property in elements(node) {
+                let member = property.name().local();
+                if schema::content(member)
+                    || ibcmd_form_schema::FormControlKind::from_xml_tag(member).is_some()
+                    || (node.name().local() == schema::COLUMN && member == schema::TYPE)
+                {
+                    continue;
+                }
+                if !layout
+                    .as_ref()
+                    .is_ok_and(|frame| has_slot(tag, record, &raw, frame.is_some(), property))
+                {
+                    unverified.push((key, node, Some(property)));
+                }
+            }
+        }
+        let unverified_root: Vec<_> = elements(request)
+            .filter(|p| !schema::root_member(p.name().local()))
+            .collect();
+        if !unverified.is_empty() || !unverified_root.is_empty() {
+            let fallback;
+            let document = if let Some(document) = projection {
+                document
+            } else {
+                fallback = read(after)?;
+                &fallback
+            };
+            for property in unverified_root {
+                anyhow::ensure!(
+                    elements(document.root())
+                        .any(|v| ibcmd_xml::source_elements_equal(v, property)),
+                    "cannot patch Form.{} in this layout",
+                    property.name().local()
+                );
+            }
+            let seen: BTreeMap<_, _> = controls(document.root()).collect();
+            for (key @ (tag, id), node, property) in unverified {
+                let name = attr(node, schema::NAME).unwrap_or_default();
+                let stored = seen
+                    .get(&key)
+                    .with_context(|| format!("missing {tag} {name} ({id}) after patch"))?;
+                if let Some(property) = property {
+                    anyhow::ensure!(
+                        elements(stored).any(|v| ibcmd_xml::source_elements_equal(v, property)),
+                        "cannot patch {tag}.{} on {name} in this layout",
+                        property.name().local()
+                    );
+                } else {
+                    anyhow::ensure!(
+                        ibcmd_xml::source_elements_equal(stored, node),
+                        "unmeasured {tag} {name} ({id})"
+                    );
+                }
+            }
+        }
+        if old != new {
+            for (key, original) in records(old)? {
+                if let Some(&updated) = records_after.get(&key)
+                    && original != updated
+                {
+                    verify_control(key.0, original, updated, wanted.get(&key).copied())
+                        .with_context(|| format!("checking retained {key:?}"))?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Asset files are an independent request, including when no XML was
+    /// supplied. Only their resolved base64 payloads can change.
+    pub(super) fn apply_assets(
+        plain: &mut String,
+        edits: Vec<(Range<usize>, String)>,
+    ) -> Result<()> {
+        if edits.is_empty() {
+            return Ok(());
+        }
+        let mut out = String::with_capacity(plain.len());
+        let mut start = 0;
+        for (range, payload) in edits {
+            out.push_str(
+                plain
+                    .get(start..range.start)
+                    .context("overlapping Form pictures")?,
+            );
+            out.push_str(&payload);
+            start = range.end;
+        }
+        out.push_str(&plain[start..]);
+        FormBodyContainer::parse(&out).context("invalid Form after picture edits")?;
+        *plain = out;
+        Ok(())
+    }
+
+    pub(super) fn verify(
+        original: &str,
+        candidate: &str,
+        xml: &[u8],
+        module: Option<&[u8]>,
+    ) -> Result<()> {
+        if original == candidate && xml.is_empty() && module.is_none() {
+            return Ok(());
+        }
+        let before = parse_form_body_plain(original)?;
+        let changed = (original != candidate)
+            .then(|| parse_form_body_plain(candidate))
+            .transpose()?;
+        let after = changed.as_ref().unwrap_or(&before);
+        let expected = match module {
+            Some(bytes) => std::str::from_utf8(bytes)?.trim_start_matches('\u{feff}'),
+            None => before.module_text.as_str(),
+        };
+        anyhow::ensure!(
+            after.module_text == expected,
+            "unexpected Form module change"
+        );
+        anyhow::ensure!(
+            before.revision == after.revision && before.trailing.len() == after.trailing.len(),
+            "changed Form envelope"
+        );
+        let document = (!xml.is_empty())
+            .then(|| XmlReader::from_slice(xml))
+            .transpose()?;
+        let request = document.as_ref().map(XmlDocument::root);
+        for (index, (old, new)) in before.trailing.iter().zip(&after.trailing).enumerate() {
+            anyhow::ensure!(
+                old == new
+                    || request.is_some_and(|form| elements(form)
+                        .any(|node| { schema::section(index) == Some(node.name().local()) })),
+                "unexpected change to Form section {index}"
+            );
+        }
+        if before.layout == after.layout && before.trailing == after.trailing {
+            if let Some(form) = request {
+                verify_records(&before, after, form, None)?;
+            }
+            return Ok(());
+        }
+        let form = request.context("unexpected Form layout change")?;
+        let right = read(after)?;
+        verify_records(&before, after, form, Some(&right))?;
+        let left = read(&before)?;
+        compare(left.root(), right.root(), request)
+    }
+}
+mod patch_slots {
+    //! Dispatch retained controls before any compact-template writer sees them.
+    //! No revision normalization here. Padded reader members have no byte range.
+    use super::*;
+    use ibcmd_form_schema::{
+        FormControlFramingSchema as Frame, FormControlKind, FormControlMemberKind,
+    };
+    use ibcmd_schema::form_slots;
+
+    fn classify(raw: &[&str], slot: usize) -> FormControlMemberKind {
+        use FormControlMemberKind::*;
+        // The scanner has already split complete records and quoted strings.
+        match raw.get(slot) {
+            Some(value) if value.starts_with('{') => Record,
+            Some(value) if value.starts_with('"') => Quoted,
+            Some(value) if value.parse::<i64>().is_ok() => Number,
+            _ => Other,
+        }
+    }
+
+    pub(super) fn frame(raw: &[&str]) -> Option<Frame> {
+        Frame::from_raw_layout(raw, |slot| classify(raw, slot))
+    }
+
+    pub(super) fn readback_frame(tag: &str, raw: &[&str]) -> Result<Option<Frame>> {
+        let frame = native(tag, raw)?;
+        if form_slots::numeric_group(raw) {
+            return Frame::from_source_layout(raw, |slot| classify(raw, slot))
+                .map(Some)
+                .context("invalid compact group header");
+        }
+        Ok(frame)
+    }
+
+    pub(super) fn values(text: &str) -> Result<Vec<&str>> {
+        ibcmd_1c_text::split_1c_braced_fields(text.trim(), 0).context("invalid stored control")
+    }
+
+    /// A native record is writable only with its own option grammar. A compact
+    /// control keeps the existing typed template codec.
+    pub(super) fn native(tag: &str, raw: &[&str]) -> Result<Option<Frame>> {
+        let Some(&wrapper) = raw.first() else {
+            anyhow::bail!("missing control wrapper");
+        };
+        if !form_slots::native_candidate(wrapper, raw) {
+            anyhow::ensure!(
+                form_slots::template_layout(tag, raw),
+                "unknown {tag} template {wrapper} ({} members)",
+                raw.len()
+            );
+            if form_slots::numeric_group(raw) {
+                ibcmd_form_schema::group_child_pairs(wrapper, raw)
+                    .context("invalid compact group or event suffix")?;
+            }
+            if let Some(slot) = form_slots::template_group_options(tag, raw) {
+                anyhow::ensure!(
+                    form_slots::template_group_revision(tag, &values(raw[slot])?),
+                    "unknown {tag} template options"
+                );
+            }
+            if let Some(prefix) = form_slots::template_field_prefix(raw) {
+                anyhow::ensure!(
+                    parse_form_layout_conditional_user_visible_common(raw[prefix]).is_some(),
+                    "unknown {tag} prefix"
+                );
+            }
+            if let Some(slot) = form_slots::patch_xml::input_options_slot(raw)
+                && FormControlKind::from_xml_tag(tag) == Some(FormControlKind::InputField)
+            {
+                anyhow::ensure!(
+                    form_slots::patch_xml::input_options(&values(raw[slot])?),
+                    "unknown {tag} template options"
+                );
+            }
+            return Ok(None);
+        }
+        let kind = FormControlKind::from_xml_tag(tag).context("unknown control")?;
+        let unknown = || anyhow!("unknown {tag} layout {wrapper} ({} members)", raw.len());
+        let frame = frame(raw).ok_or_else(unknown)?;
+        if let Some(slot) = frame.conditional_prefix_slot() {
+            anyhow::ensure!(
+                parse_form_layout_conditional_user_visible_common(raw[slot]).is_some(),
+                "unknown {tag} prefix"
+            );
+        }
+        let options = frame
+            .options_slot()
+            .map(|slot| values(raw[slot]))
+            .transpose()?
+            .unwrap_or_default();
+        let measured = if ibcmd_form_native::native_field_kind(tag).is_some() {
+            FormFieldSchema::overlay_options(raw, tag, &options)
+        } else {
+            match kind {
+                FormControlKind::Button => {
+                    form_slots::long_button_offset(tag, wrapper, raw.len()).is_some()
+                }
+                FormControlKind::AutoCommandBar => form_slots::native_bar_options(&options),
+                _ => {
+                    Frame::options_are_known(kind, &options)
+                        && form_slots::measured_revision(tag, &options)
+                }
+            }
+        };
+        if !measured {
+            return Err(unknown());
+        }
+        Ok(Some(frame))
+    }
+}
+#[cfg(test)]
+mod patch_slots_tests;
 mod measured_slots {
     //! Fill the formerly constant members of a freshly formatted record. Never
     //! apply unshifted sample coordinates to an arbitrary stored patch target.
@@ -41,7 +772,7 @@ mod measured_slots {
     use super::*;
     use ibcmd_schema::form_slots::{self, Kind};
 
-    fn requested(item: &FormXmlChildItem) -> BTreeSet<&str> {
+    fn requested(item: &FormXmlChildItem, stored_patch: bool) -> BTreeSet<&str> {
         let mut names = item
             .scalars
             .keys()
@@ -51,6 +782,7 @@ mod measured_slots {
             .map(String::as_str)
             .collect::<BTreeSet<_>>();
         for (name, present) in [
+            (form_slots::patch_xml::PICTURE, item.picture.is_some()),
             ("Title", !item.title.is_empty()),
             ("ToolTip", !item.tooltip.is_empty()),
             ("Font", item.font.is_some()),
@@ -63,7 +795,12 @@ mod measured_slots {
             }
         }
         let skipped = !is_form_layout_creatable_nested_item(item);
-        names.retain(|name| form_slots::overlay_property(&item.tag, name, skipped));
+        names.retain(|name| {
+            form_slots::overlay_property(&item.tag, name, skipped)
+                || (stored_patch
+                    && item.tag != FormTableSchema::XML_TAG
+                    && form_slots::property(&item.tag, name).is_some())
+        });
         names
     }
 
@@ -81,6 +818,9 @@ mod measured_slots {
         if item.localized.contains_key(name) {
             return Ok(native_localized(item, name));
         }
+        if name == form_slots::patch_xml::MASK {
+            return Ok(format_1c_string(&item.scalars[name]));
+        }
         match form_slots::kind(name) {
             Kind::Localized => Ok(format_form_title_value(&item.warning_on_edit)),
             Kind::FooterBackColor => native_scalar_color(item, name, source),
@@ -93,6 +833,98 @@ mod measured_slots {
             }
             _ => encode(item, name, spec, source)?.context("no measured encoding"),
         }
+    }
+
+    /// Without a configuration index a symbolic name cannot prove a UUID
+    /// change. Retain the opaque reference only when every other member
+    /// matches, including font overrides and picture transparency. Never
+    /// substitute that UUID into an edit.
+    pub(super) fn retained_reference(
+        item: &FormXmlChildItem,
+        name: &str,
+        old: &str,
+    ) -> Result<bool> {
+        use ibcmd_form_native as native;
+        use ibcmd_format_schema::ProfileId;
+        if !old.trim_start().starts_with('{') {
+            return Ok(false);
+        }
+        let fields = patch_slots::values(old)?;
+        let Some((reference, extended)) = form_slots::appearance_reference(&fields) else {
+            return Ok(false);
+        };
+        let Some(uuid) = form_slots::configuration_uuid(&patch_slots::values(reference)?) else {
+            return Ok(false);
+        };
+        let profile = if extended {
+            ProfileId::V8_5_1
+        } else {
+            ProfileId::V8_3_27
+        };
+        let mut unresolved = false;
+        let retain = |key: &str| {
+            unresolved = !key.trim().is_empty();
+            unresolved.then(|| uuid.to_owned())
+        };
+        let picture = if name == form_slots::patch_xml::PICTURE {
+            item.picture.as_ref()
+        } else {
+            item.pictures.get(name)
+        };
+        let expected = if let Some(picture) = picture
+            && picture.reference.as_deref().is_some_and(|reference| {
+                reference
+                    .strip_prefix(ibcmd_format_schema::pictures::COMMON_PICTURE_PREFIX)
+                    .is_some_and(|name| !name.trim().is_empty())
+            })
+            && ibcmd_1c_vocab::standard_picture_name(uuid).is_none()
+            && picture.abs.is_none()
+            && picture.unwritable.is_empty()
+        {
+            unresolved = true;
+            Some(native::format_native_item_picture(
+                Some(uuid),
+                parse_xml_bool_text(
+                    name,
+                    picture
+                        .load_transparent
+                        .as_deref()
+                        .context("missing picture transparency")?,
+                )?,
+                picture.transparent_x.as_deref(),
+                picture.transparent_y.as_deref(),
+            ))
+        } else {
+            match form_slots::kind(name) {
+                Kind::Color | Kind::FooterBackColor => native::format_native_color_for_profile(
+                    profile,
+                    item.scalars.get(name).map(String::as_str),
+                    retain,
+                ),
+                Kind::Font | Kind::TitleFont => {
+                    let attrs = item
+                        .fonts
+                        .get(name)
+                        .or_else(|| {
+                            if form_slots::kind(name) == Kind::TitleFont {
+                                item.title_font.as_ref()
+                            } else {
+                                item.font.as_ref()
+                            }
+                        })
+                        .context("missing font")?;
+                    native::format_native_font_for_profile(profile, attrs, retain)
+                }
+                _ => return Ok(false),
+            }
+        };
+        if unresolved {
+            anyhow::ensure!(
+                expected.is_some_and(|value| one_c_values_equal_ignoring_ws(old, &value)),
+                "changed {name} requires a configuration source"
+            );
+        }
+        Ok(unresolved)
     }
 
     fn binding(item: &FormXmlChildItem, name: &str, paths: &NativeDataPaths<'_>) -> Result<String> {
@@ -113,6 +945,7 @@ mod measured_slots {
         text: &'a str,
         fields: Vec<Range<usize>>,
         raw: Vec<&'a str>,
+        native: bool,
     }
 
     impl Stored<'_> {
@@ -282,12 +1115,23 @@ mod measured_slots {
                         self.compare(range, code.clone(), edits)?;
                     }
                     return Ok(());
-                } else if item.pictures.contains_key(name) {
-                    let path = form_slots::picture_path(spec).context("unknown picture layout")?;
-                    (
-                        self.range(tag, name, path)?,
-                        native_extra_picture(item, name, paths.source, assets)?,
-                    )
+                } else if item.pictures.contains_key(name) || name == form_slots::patch_xml::PICTURE
+                {
+                    let path = form_slots::picture_path(spec)
+                        .or_else(|| spec.path())
+                        .context("unknown picture layout")?;
+                    let range = self.range(tag, name, path)?;
+                    if paths.source.is_none()
+                        && retained_reference(item, name, &self.text[range.clone()])?
+                    {
+                        return Ok(());
+                    }
+                    let value = if name == form_slots::patch_xml::PICTURE {
+                        native_item_picture(item, paths.source, assets)?
+                    } else {
+                        native_extra_picture(item, name, paths.source, assets)?
+                    };
+                    (range, value)
                 } else {
                     let path = spec.path().context("no single slot")?;
                     if let [outer, inner, _] = path
@@ -302,6 +1146,15 @@ mod measured_slots {
                         }
                     }
                     let range = self.range(tag, name, path)?;
+                    if paths.source.is_none()
+                        && matches!(
+                            form_slots::kind(name),
+                            Kind::Color | Kind::FooterBackColor | Kind::Font | Kind::TitleFont
+                        )
+                        && retained_reference(item, name, &self.text[range.clone()])?
+                    {
+                        return Ok(());
+                    }
                     let localized = match form_slots::kind(name) {
                         Kind::Title => Some(&item.title),
                         Kind::ToolTip => Some(&item.tooltip),
@@ -334,7 +1187,9 @@ mod measured_slots {
             }
             anyhow::ensure!(
                 (old.trim().starts_with('{') && expected.starts_with('{'))
-                    || (old.trim().parse::<u32>().is_ok() && expected.parse::<u32>().is_ok()),
+                    || (old.trim().parse::<u32>().is_ok() && expected.parse::<u32>().is_ok())
+                    || (parse_1c_quoted_string(old.trim()).is_ok()
+                        && parse_1c_quoted_string(&expected).is_ok()),
                 "unexpected stored value"
             );
             edits.push((range, expected));
@@ -349,6 +1204,7 @@ mod measured_slots {
         props: &FormXmlBodyProperties,
         source: Option<&dyn MetadataSource>,
         assets: Option<&Path>,
+        stored_patch: bool,
     ) -> Result<()> {
         let mut pending = BTreeMap::new();
         let mut todo: Vec<_> = props
@@ -363,7 +1219,7 @@ mod measured_slots {
         while let Some(item) = todo.pop() {
             todo.extend(&item.child_items);
             todo.extend(item.extended_tooltip_item.as_deref());
-            let names = requested(item);
+            let names = requested(item, stored_patch);
             if !names.is_empty() {
                 let key = (item.tag.as_str(), item.id.as_str());
                 anyhow::ensure!(
@@ -415,8 +1271,22 @@ mod measured_slots {
                 } else {
                     continue;
                 };
-                let mut stored = Stored { text, fields, raw };
-                if let Some(prefix) = form_layout_header_skip(text, &stored.fields) {
+                let frame = if stored_patch {
+                    patch_slots::native(key.0, &raw)?
+                } else {
+                    None
+                };
+                let mut stored = Stored {
+                    text,
+                    fields,
+                    raw,
+                    native: frame.is_some(),
+                };
+                if let Some(prefix) = frame
+                    .as_ref()
+                    .and_then(|frame| frame.conditional_prefix_slot())
+                    .or_else(|| form_layout_header_skip(text, &stored.fields))
+                {
                     stored.fields.remove(prefix);
                     stored.raw.remove(prefix);
                 }
@@ -440,6 +1310,15 @@ mod measured_slots {
             };
             let mut bindings = Vec::new();
             for name in names {
+                if !record.is_some_and(|r| r.native)
+                    && !form_slots::overlay_property(
+                        &item.tag,
+                        name,
+                        !is_form_layout_creatable_nested_item(item),
+                    )
+                {
+                    continue;
+                }
                 if let Some(path) = form_slots::binding_path(&item.tag, name)
                     && matches!(path, [_, _, _])
                 {
@@ -579,6 +1458,7 @@ mod measured_slots {
         replacements: &mut Vec<(Range<usize>, String)>,
     ) -> Result<()> {
         for name in [
+            form_slots::patch_xml::VISIBLE,
             "Representation",
             "CommandBarLocation",
             "HeightInTableRows",
@@ -1854,6 +2734,7 @@ pub fn pack_form_body_blob_from_form_xml_through(
         module_text,
         source,
         form_item_assets_root,
+        Some(form_xml),
     )
 }
 
@@ -1863,7 +2744,9 @@ fn pack_form_template(
     module_text: Option<&[u8]>,
     source: Option<&dyn MetadataSource>,
     form_item_assets_root: Option<&Path>,
+    stored_patch: Option<&[u8]>,
 ) -> Result<PackedRawDeflatedBlob> {
+    let original = stored_patch.map(|xml| (plain.clone(), xml));
     if let Some(properties) = properties {
         // The legacy path modifies the stored layout directly. An unmeasured
         // value must not become writable merely because the native writer
@@ -1950,7 +2833,13 @@ fn pack_form_template(
                 properties.child_items_present,
             )
             .context("failed to patch Form layout child items")?;
-            measured_slots::overlay(&mut layout, properties, source, form_item_assets_root)?;
+            measured_slots::overlay(
+                &mut layout,
+                properties,
+                source,
+                form_item_assets_root,
+                stored_patch.is_some(),
+            )?;
             plain.replace_range(container.layout_range, &layout);
         }
         if properties.commands_present {
@@ -2011,6 +2900,10 @@ fn pack_form_template(
             .context("Form module text is not valid UTF-8")?
             .trim_start_matches('\u{feff}');
         plain.replace_range(container.module_range, &format_1c_string(module_text));
+    }
+    if let Some((original, xml)) = original {
+        patch_guard::verify(&original, &plain, xml, module_text)
+            .context("Form patch failed readback")?;
     }
     if let Some(form_item_assets_root) = form_item_assets_root {
         patch_form_item_picture_assets_with_source(&mut plain, form_item_assets_root, source)?;
@@ -9220,7 +10113,7 @@ fn pack_compact_form(
     }
 
     let template = format_form_base_free_template(&properties)?;
-    let packed = pack_form_template(template, Some(&properties), module_text, source, None)?;
+    let packed = pack_form_template(template, Some(&properties), module_text, source, None, None)?;
     validate_base_free_form_output(&packed.blob, &properties)?;
     Ok(packed)
 }
@@ -9822,10 +10715,7 @@ fn patch_form_item_picture_assets_with_source(
         offset = payload_end + 1;
     }
 
-    for (range, payload) in replacements.into_iter().rev() {
-        plain.replace_range(range, &payload);
-    }
-    Ok(())
+    patch_guard::apply_assets(plain, replacements)
 }
 
 fn resolve_form_item_asset_path(
@@ -18792,18 +19682,33 @@ fn patch_form_layout_auto_command_bar(
         && identity
             .first()
             .is_some_and(|range| text[range.clone()].trim() == command_bar.id)
-        && let Some(name_range) = fields.get(6)
-        && parse_1c_quoted_string(&text[name_range.clone()]).is_ok()
+        && let Some(wrapper) = fields.first().map(|r| text[r.clone()].trim())
+        && form_layout_child_item_tag(wrapper, text, &fields)
+            == Some(ibcmd_form_schema::FormControlKind::AutoCommandBar.xml_tag())
     {
+        use ibcmd_schema::form_slots;
+        let raw: Vec<_> = fields.iter().map(|r| text[r.clone()].trim()).collect();
+        let frame = patch_slots::native(
+            ibcmd_form_schema::FormControlKind::AutoCommandBar.xml_tag(),
+            &raw,
+        )?;
+        let offset = frame.as_ref().map_or(0, |f| f.offset());
+        let name_range = fields
+            .get(form_slots::GROUP_NAME_SLOT + offset)
+            .context("missing command bar name")?;
         let mut replacements = Vec::<(Range<usize>, String)>::new();
-        replacements.push((name_range.clone(), format_1c_string(&command_bar.name)));
+        if parse_1c_quoted_string(&text[name_range.clone()])? != command_bar.name {
+            replacements.push((name_range.clone(), format_1c_string(&command_bar.name)));
+        }
         if (command_bar.horizontal_align.is_some() || command_bar.autofill.is_some())
-            && let Some(settings_range) = fields.get(20)
+            && !form_slots::numeric_group(&raw)
+            && let Some(settings_range) = fields.get(form_slots::GROUP_OPTIONS_SLOT + offset)
             && let Some(settings) = format_form_auto_command_bar_settings(
                 &text[settings_range.clone()],
                 command_bar.horizontal_align,
                 command_bar.autofill,
             )?
+            && !one_c_values_equal_ignoring_ws(&text[settings_range.clone()], &settings)
         {
             replacements.push((settings_range.clone(), settings));
         }
@@ -20582,6 +21487,15 @@ fn form_existing_extended_group_title_text_color(
     source: Option<&dyn MetadataSource>,
     existing: &str,
 ) -> Result<String> {
+    if source.is_none()
+        && measured_slots::retained_reference(
+            item,
+            ibcmd_schema::form_slots::TITLE_TEXT_COLOR,
+            existing,
+        )?
+    {
+        return Ok(existing.to_owned());
+    }
     let formatted = form_new_extended_group_title_text_color(item, source)?;
     let existing = existing.trim();
     let fields = scan_braced_fields(existing, 0)?;
@@ -20614,6 +21528,11 @@ fn form_existing_extended_group_title_font(
     source: Option<&dyn MetadataSource>,
     existing: &str,
 ) -> Result<String> {
+    if source.is_none()
+        && measured_slots::retained_reference(item, ibcmd_schema::form_slots::TITLE_FONT, existing)?
+    {
+        return Ok(existing.to_owned());
+    }
     let formatted = form_new_extended_group_title_font(item, source)?;
     let existing = existing.trim();
     let existing_fields = scan_braced_fields(existing, 0)?;
@@ -21374,9 +22293,128 @@ fn patch_form_layout_child_item_entry(
     command_uuids: &BTreeMap<String, String>,
     source: Option<&dyn MetadataSource>,
 ) -> Result<()> {
-    let Some(wrapper) = fields.first().map(|range| text[range.clone()].trim()) else {
+    let raw: Vec<_> = fields.iter().map(|r| text[r.clone()].trim()).collect();
+    let layout = patch_slots::native(&item.tag, &raw);
+    if layout.is_err()
+        && item.scalars.is_empty()
+        && item.child_items.is_empty()
+        && !item.child_items_present
+        && item.events.is_empty()
+        && !item.control_border_seen
+        && form_layout_child_item_name(text, raw[0], fields).as_deref() == Some(item.name.as_str())
+    {
+        // An unchanged reference to an opaque sibling (for example a
+        // table's settings group) is not a request to rewrite its record.
         return Ok(());
-    };
+    }
+    if let Some(frame) = layout? {
+        // Native scalar and appearance properties are staged together after
+        // the tree edits. Do not run any compact-template indices on them.
+        let name = fields[frame.name_slot()].clone();
+        let mut edits = Vec::new();
+        if parse_1c_quoted_string(&text[name.clone()])? != item.name {
+            edits.push((name, format_1c_string(&item.name)));
+        }
+        if let Some(style) = item.control_border.as_ref().and_then(|border| border.style) {
+            let range = form_layout_control_border_style_range(text, fields, &item.tag)
+                .context("unmeasured border style")?;
+            edits.push((range, style.raw_code().to_string()));
+        }
+        if ibcmd_form_schema::FormButtonCommonSchema::is_item_tag(&item.tag)
+            && let Some(command) = &item.command_name
+        {
+            let slot = ibcmd_schema::form_slots::BUTTON_COMMAND_SLOT + frame.offset();
+            if let Some(value) =
+                format_form_button_command_reference(raw[slot], command, commands, source)?
+            {
+                edits.push((fields[slot].clone(), value));
+            }
+        }
+        if let Some(path) = &item.data_path {
+            use ibcmd_schema::form_slots;
+            if ibcmd_form_native::native_field_kind(&item.tag).is_some() {
+                let slot = form_slots::INPUT_DATA_PATH_SLOT + frame.offset();
+                if let Some(value) =
+                    form_attribute_data_path_replacement(raw[slot], path, attribute_ids_by_name)
+                {
+                    edits.push((fields[slot].clone(), value));
+                }
+            } else if ibcmd_form_schema::FormButtonCommonSchema::is_item_tag(&item.tag)
+                && let Some(value) =
+                    format_form_button_data_path(path, table_ids_by_name, table_column_ids_by_name)
+            {
+                let slot = form_slots::BUTTON_DATA_PATH_SLOT + frame.offset();
+                edits.push((fields[slot].clone(), value));
+            }
+        }
+        apply_control_edits(text, edits)?;
+    } else {
+        // Short groups have no extended members. Hide the count, child
+        // pairs and event suffix from all template property encoders.
+        let fields = if ibcmd_schema::form_slots::numeric_group(&raw) {
+            &fields[..ibcmd_schema::form_slots::COMPACT_GROUP_COUNT_SLOT]
+        } else {
+            fields
+        };
+        patch_template_members(
+            text,
+            fields,
+            item,
+            commands,
+            attribute_ids_by_name,
+            table_ids_by_name,
+            table_column_ids_by_name,
+            source,
+        )?;
+    }
+    patch_form_layout_events(text, &item.events, false, &item.tag, "")
+        .with_context(|| format!("failed to patch Form layout events for {}", item.name))?;
+    patch_form_layout_direct_child_items(
+        text,
+        item,
+        commands,
+        attribute_ids_by_name,
+        table_ids_by_name,
+        table_column_ids_by_name,
+        command_uuids,
+        source,
+    )
+    .with_context(|| {
+        format!(
+            "failed to patch Form layout direct child items for {}",
+            item.name
+        )
+    })?;
+    patch_form_layout_single_child_items(
+        text,
+        item,
+        commands,
+        attribute_ids_by_name,
+        table_ids_by_name,
+        table_column_ids_by_name,
+        command_uuids,
+        source,
+    )
+    .with_context(|| {
+        format!(
+            "failed to patch Form layout single child items for {}",
+            item.name
+        )
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn patch_template_members(
+    text: &mut String,
+    fields: &[Range<usize>],
+    item: &FormXmlChildItem,
+    commands: &[FormXmlCommand],
+    attribute_ids_by_name: &BTreeMap<String, String>,
+    table_ids_by_name: &BTreeMap<String, String>,
+    table_column_ids_by_name: &BTreeMap<(String, String), String>,
+    source: Option<&dyn MetadataSource>,
+) -> Result<()> {
+    let wrapper = text[fields.first().context("empty control")?.clone()].trim();
     // Retain original byte ranges while addressing the common header.
     // Child traversal rescans the stored text.
     let normalized = form_layout_header_skip(text, fields).map(|prefix| {
@@ -22041,44 +23079,19 @@ fn patch_form_layout_child_item_entry(
         }
     }
 
-    replacements.sort_by_key(|(range, _)| range.start);
-    for (range, replacement) in replacements.into_iter().rev() {
-        text.replace_range(range, &replacement);
+    apply_control_edits(text, replacements)
+}
+
+fn apply_control_edits(text: &mut String, mut edits: Vec<(Range<usize>, String)>) -> Result<()> {
+    edits.sort_by_key(|(range, _)| range.start);
+    let mut limit = text.len();
+    for (range, replacement) in edits.into_iter().rev() {
+        anyhow::ensure!(range.end <= limit, "overlapping control slots");
+        limit = range.start;
+        if !one_c_values_equal_ignoring_ws(&text[range.clone()], &replacement) {
+            text.replace_range(range, &replacement);
+        }
     }
-    patch_form_layout_events(text, &item.events, false, &item.tag, "")
-        .with_context(|| format!("failed to patch Form layout events for {}", item.name))?;
-    patch_form_layout_direct_child_items(
-        text,
-        item,
-        commands,
-        attribute_ids_by_name,
-        table_ids_by_name,
-        table_column_ids_by_name,
-        command_uuids,
-        source,
-    )
-    .with_context(|| {
-        format!(
-            "failed to patch Form layout direct child items for {}",
-            item.name
-        )
-    })?;
-    patch_form_layout_single_child_items(
-        text,
-        item,
-        commands,
-        attribute_ids_by_name,
-        table_ids_by_name,
-        table_column_ids_by_name,
-        command_uuids,
-        source,
-    )
-    .with_context(|| {
-        format!(
-            "failed to patch Form layout single child items for {}",
-            item.name
-        )
-    })?;
     Ok(())
 }
 
@@ -22087,7 +23100,14 @@ fn form_layout_child_item_group_range(
     fields: &[Range<usize>],
     item: &FormXmlChildItem,
 ) -> Option<Range<usize>> {
-    if matches!(item.tag.as_str(), "Pages" | "Page") {
+    if matches!(
+        ibcmd_form_schema::FormControlKind::from_xml_tag(&item.tag),
+        Some(
+            ibcmd_form_schema::FormControlKind::Pages
+                | ibcmd_form_schema::FormControlKind::Page
+                | ibcmd_form_schema::FormControlKind::AutoCommandBar
+        )
+    ) {
         for index in [8, 9] {
             let range = fields.get(index)?.clone();
             if form_child_group_code(item.group?) == Some(text[range.clone()].trim()) {
@@ -22099,7 +23119,10 @@ fn form_layout_child_item_group_range(
         }
         None
     } else {
-        fields.get(8).cloned()
+        fields
+            .get(8)
+            .filter(|r| !text[(*r).clone()].trim_start().starts_with('{'))
+            .cloned()
     }
 }
 
@@ -22108,10 +23131,18 @@ fn form_layout_child_item_show_title_range(
     fields: &[Range<usize>],
     item: &FormXmlChildItem,
 ) -> Option<Range<usize>> {
-    if matches!(item.tag.as_str(), "Pages" | "Page")
-        && fields
-            .get(8)
-            .is_some_and(|range| text[range.clone()].trim_start().starts_with('{'))
+    use ibcmd_form_schema::FormControlKind;
+    if matches!(
+        FormControlKind::from_xml_tag(&item.tag),
+        Some(
+            FormControlKind::Pages
+                | FormControlKind::Page
+                | FormControlKind::UsualGroup
+                | FormControlKind::AutoCommandBar
+        )
+    ) && fields
+        .get(8)
+        .is_some_and(|range| text[range.clone()].trim_start().starts_with('{'))
     {
         return fields.get(10).cloned();
     }
@@ -22153,17 +23184,16 @@ fn form_layout_input_field_extended_options_range(
     text: &str,
     fields: &[Range<usize>],
 ) -> Result<Option<Range<usize>>> {
-    for range in fields.iter().skip(39) {
-        let value = text[range.clone()].trim();
-        if !value.starts_with('{') {
-            continue;
-        }
-        let nested = scan_braced_fields(value, 0)?;
-        if nested.first().map(|field| value[field.clone()].trim()) == Some("38") {
-            return Ok(Some(range.clone()));
-        }
-    }
-    Ok(None)
+    use ibcmd_schema::form_slots::patch_xml;
+    let raw: Vec<_> = fields.iter().map(|r| text[r.clone()].trim()).collect();
+    let Some(slot) = patch_xml::input_options_slot(&raw) else {
+        return Ok(None);
+    };
+    anyhow::ensure!(
+        patch_xml::input_options(&patch_slots::values(raw[slot])?),
+        "unknown input option layout"
+    );
+    Ok(Some(fields[slot].clone()))
 }
 
 fn form_layout_usual_group_extended_options_range(
@@ -22624,7 +23654,9 @@ fn form_layout_direct_child_items_span(
     let (count_index, first_uuid_index) =
         if let Some(pair) = ibcmd_form_schema::group_child_pairs(wrapper, &raw) {
             pair
-        } else if matches!(wrapper, "22" | "73") {
+        } else if ibcmd_form_schema::FormTableTemplate73::recognize(&raw)
+            == Some(ibcmd_form_schema::FormTableTemplate73::Children)
+        {
             (10, 11)
         } else {
             return None;
@@ -22925,6 +23957,12 @@ fn retain_form_layout_direct_child_items(
         return Ok(());
     }
     let Some(span) = form_layout_direct_child_items_span(text, &fields) else {
+        anyhow::ensure!(
+            children.is_empty()
+                || ibcmd_format_schema::form::form_wrapper_kind(text[fields[0].clone()].trim())
+                    != Some(ibcmd_format_schema::form::FormWrapperKind::Group),
+            "invalid group child span"
+        );
         return Ok(());
     };
 
@@ -23463,7 +24501,8 @@ fn form_layout_header_skip(text: &str, fields: &[Range<usize>]) -> Option<usize>
     let wrapper = text[fields.first()?.clone()].trim();
     if form_wrapper_kind(wrapper)? == FormWrapperKind::FieldV48 {
         let raw: Vec<_> = fields.iter().map(|r| text[r.clone()].trim()).collect();
-        return ibcmd_form_body::source_checkbox_placeholder(&raw);
+        return ibcmd_form_body::source_checkbox_placeholder(&raw)
+            .or_else(|| ibcmd_schema::form_slots::template_field_prefix(&raw));
     }
     form_layout_group_prefix(text, fields)
 }
@@ -23490,6 +24529,15 @@ fn form_layout_child_item_tag(
         return ibcmd_format_schema::form::FormWrapperKind::Table.single_tag();
     }
     let wrapper_kind = ibcmd_format_schema::form::form_wrapper_kind(wrapper)?;
+    if matches!(
+        wrapper_kind,
+        FormWrapperKind::ListAdditionV5 | FormWrapperKind::FieldV37 | FormWrapperKind::Decoration
+    ) {
+        let raw: Vec<_> = fields.iter().map(|r| text[r.clone()].trim()).collect();
+        if let Some((tag, _)) = ibcmd_form_body::form_body::stored_control_identity(&raw) {
+            return Some(tag);
+        }
+    }
     match wrapper_kind {
         FormWrapperKind::Group => {
             let offset = usize::from(form_layout_group_prefix(text, fields).is_some());
@@ -23547,6 +24595,14 @@ fn form_layout_child_item_name_range(
         return fields
             .get(ibcmd_form_schema::FormConditionalGroupSchema::SHIFTED_NAME_SLOT)
             .cloned();
+    }
+    if let Some(frame) = patch_slots::frame(
+        &fields
+            .iter()
+            .map(|r| text[r.clone()].trim())
+            .collect::<Vec<_>>(),
+    ) {
+        return fields.get(frame.name_slot()).cloned();
     }
     let indexes: &[usize] = match wrapper {
         _ if FormTableSchema::is_table_wrapper(wrapper) => FormTableSchema::name_slots(wrapper),

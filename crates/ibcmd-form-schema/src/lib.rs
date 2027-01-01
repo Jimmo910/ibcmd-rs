@@ -9807,9 +9807,37 @@ pub fn group_child_pairs(wrapper: &str, fields: &[&str]) -> Option<(usize, usize
     }
     let offset = usize::from(fields.get(5)?.trim().starts_with('{'));
     let kind = fields.get(5 + offset)?.trim();
-    let payload = fields.get(20 + offset)?.trim();
-    (matches!(kind, "2" | "3" | "4" | "5" | "9") && payload.starts_with('{'))
-        .then_some((21 + offset, 22 + offset))
+    // In a compact header the grouping code occupies the native tooltip
+    // position. Member 20 can then be the fifth child, never an option bag.
+    let count = if offset == 0 && matches!(fields.get(8)?.trim(), "0" | "1" | "2" | "3" | "4") {
+        10
+    } else {
+        if !matches!(kind, "0" | "1" | "2" | "3" | "4" | "5" | "6" | "8" | "9")
+            || !fields.get(8 + offset)?.trim().starts_with('{')
+            || !fields.get(20 + offset)?.trim().starts_with('{')
+        {
+            return None;
+        }
+        FormControlFramingSchema::GROUP_CHILD_COUNT_SLOT + offset
+    };
+    let pairs = fields.get(count)?.trim().parse::<usize>().ok()?;
+    let start = count + 1;
+    let end = start.checked_add(pairs.checked_mul(2)?)?;
+    if count == 10 {
+        let events = fields.get(end..)?;
+        if !events.len().is_multiple_of(2)
+            || !events.iter().all(|value| value.trim().starts_with('"'))
+        {
+            return None;
+        }
+    }
+    fields
+        .get(start..end)?
+        .chunks_exact(2)
+        .all(|pair| {
+            uuid::Uuid::parse_str(pair[0].trim()).is_ok() && pair[1].trim().starts_with('{')
+        })
+        .then_some((count, start))
 }
 
 /// The overlay's wrapper 73 stores either child pairs, a direct binding,
@@ -10803,6 +10831,21 @@ pub enum FormTablePropertyBagKey {
 }
 
 impl FormTablePropertyBagKey {
+    /// These encoders replace existing values only. Other keys may have a
+    /// separate insertion rule or an implicit value supplied by the reader.
+    pub fn required_patch_key(property: &str) -> Option<Self> {
+        match property {
+            "AutoRefresh" => Some(Self::AutoRefresh),
+            "AutoRefreshPeriod" => Some(Self::AutoRefreshPeriod),
+            "Period" => Some(Self::Period),
+            "ChoiceFoldersAndItems" => Some(Self::ChoiceFoldersAndItems),
+            "RowFilter" => Some(Self::RowFilter),
+            "UpdateOnDataChange" => Some(Self::UpdateOnDataChange),
+            "UserSettingsGroup" => Some(Self::UserSettingsGroup),
+            _ => None,
+        }
+    }
+
     /// The no-period representation written by native_table_property_bag.
     /// The explicit Custom period carries a separate type and date pair.
     pub const EMPTY_PERIOD: &'static str = r##"{"#",2fdc88ec-7c9b-43cd-8b0d-7d4dbbd0d1b3}"##;
@@ -10909,6 +10952,15 @@ pub enum FormInputFieldExtendedOptionSlot {
 }
 
 impl FormInputFieldExtendedOptionSlot {
+    /// The last two dimensions are absent in some compact option revisions.
+    pub fn optional_dimension(property: &str) -> Option<Self> {
+        match property {
+            "AutoMaxHeight" => Some(Self::AutoMaxHeight),
+            "MaxHeight" => Some(Self::MaxHeight),
+            _ => None,
+        }
+    }
+
     pub const fn index(self) -> usize {
         match self {
             Self::ChoiceList => 1,
