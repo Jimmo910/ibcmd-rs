@@ -2082,11 +2082,14 @@ fn dump_config_inner(
             error
         }
     };
+    // An object selection remains a selection even if it yields no rows.
+    let has_selection = !selected_file_names.is_empty() || !args.objects.is_empty();
+    let mut current_descriptors =
+        (args.include_config_save && args.extract_metadata_xml && !has_selection).then(Vec::new);
     for role in table_roles {
         let inventory_plan = MssqlExportInventoryPlan::new(
             role,
-            // An object selection remains a selection even if it yields no rows.
-            !selected_file_names.is_empty() || !args.objects.is_empty(),
+            has_selection,
             args.extract_metadata_xml,
             args.extract_module_text,
             write_binary_rows,
@@ -2098,6 +2101,7 @@ fn dump_config_inner(
             &args.database,
             &selected_file_names,
             inventory_plan,
+            current_descriptors.as_mut(),
             &output_dir,
             to_disk && args.overwrite && role == MssqlConfigurationTableRole::Current,
             write_binary_rows,
@@ -2417,6 +2421,7 @@ pub fn export_staged_state(
             "",
             &BTreeSet::new(),
             plan,
+            None,
             output_root,
             false,
             false,
@@ -3052,7 +3057,10 @@ const UNRESOLVED_PARENT_BODY: &str = "unresolved_parent_configuration_body";
 /// An object with a stored header can outlive its entry in the configuration
 /// roster. External data sources index their children separately.
 #[derive(Default)]
-struct OrphanDescriptors(BTreeSet<String>);
+struct OrphanDescriptors {
+    unclaimed: BTreeSet<String>,
+    uncertainty: Option<String>,
+}
 
 impl OrphanDescriptors {
     fn from_plan(
@@ -3063,28 +3071,43 @@ impl OrphanDescriptors {
         let Some(plan) = plan.filter(|plan| plan.has_root()) else {
             return Self::default();
         };
-        Self(
-            metadata
-                .iter()
-                .filter(|row| {
-                    row.header.is_some()
-                        && plan.kind_of(&row.file_name).is_none()
-                        && eds
-                            .and_then(|index| index.reference_name(&row.file_name))
-                            .is_none()
-                })
-                .map(|row| row.file_name.clone())
-                .collect(),
-        )
+        let unclaimed = metadata
+            .iter()
+            .filter(|row| {
+                row.header.is_some()
+                    && plan.kind_of(&row.file_name).is_none()
+                    && eds
+                        .and_then(|index| index.reference_name(&row.file_name))
+                        .is_none()
+            })
+            .map(|row| row.file_name.clone())
+            .collect::<BTreeSet<_>>();
+        if unclaimed.is_empty() {
+            return Self::default();
+        }
+        Self {
+            unclaimed,
+            uncertainty: plan.verify_ownership(metadata).err().map(|e| e.to_string()),
+        }
     }
 
-    fn contains_row(&self, id: &str) -> bool {
-        self.0
+    fn unclaimed_row(&self, id: &str) -> bool {
+        self.unclaimed
             .contains(id.split_once('.').map_or(id, |(owner, _)| owner))
     }
 
+    fn contains_row(&self, id: &str) -> bool {
+        self.uncertainty.is_none() && self.unclaimed_row(id)
+    }
+
+    fn uncertainty_for(&self, id: &str) -> Option<&str> {
+        self.uncertainty
+            .as_deref()
+            .filter(|_| self.unclaimed_row(id))
+    }
+
     fn retain_live<T>(&self, paths: &mut BTreeMap<String, T>) {
-        if !self.0.is_empty() {
+        if !self.unclaimed.is_empty() && self.uncertainty.is_none() {
             paths.retain(|id, _| !self.contains_row(id));
         }
     }
@@ -3101,7 +3124,7 @@ impl OrphanDescriptors {
         self.retain_live(modules);
         self.retain_live(forms);
         self.retain_live(subsystems);
-        if !self.0.is_empty() {
+        if !self.unclaimed.is_empty() && self.uncertainty.is_none() {
             templates.retain(|id, template| template.orphaned || !self.contains_row(id));
         }
     }
@@ -3272,7 +3295,10 @@ impl DumpRowContext<'_> {
                     .map(|h| h.name.as_str())
             })
             .unwrap_or("unknown");
-        format!("kind={kind} name={name}")
+        match self.orphans.uncertainty_for(id) {
+            Some(reason) => format!("kind={kind} name={name} ownership unknown ({reason})"),
+            None => format!("kind={kind} name={name}"),
+        }
     }
 }
 
@@ -4092,12 +4118,19 @@ fn dump_table_rows_with_options_mode(
             (inventory_verified && active_extension.is_none()).then_some(&file_names_owned),
         )
     });
-    let orphans =
-        OrphanDescriptors::from_plan(model_plan.as_ref(), metadata_texts, eds_export.as_ref());
+    // Detached entries can be a subset. A standalone extension has its own
+    // manifest and runs with the extension context active.
+    let detached = matches!(source, SourceOrigin::Standalone) && active_extension.is_none();
+    let orphans = OrphanDescriptors::from_plan(
+        model_plan.as_ref().filter(|_| !detached),
+        metadata_texts,
+        eds_export.as_ref(),
+    );
     let inputs = model_plan
         .as_ref()
         .map_or(&descriptor_inputs, |plan| &plan.inputs);
-    let mut sources = eds_export::SourceRows::new(metadata_texts, eds_export.as_ref());
+    let mut sources =
+        eds_export::SourceRows::new(metadata_texts, eds_export.as_ref()).with_orphans(&orphans);
     let refs_for_standalone =
         extract_metadata_xml || needs_standalone_refs || needs_source_layout_refs;
     if refs_for_standalone || extract_module_text {
@@ -4176,9 +4209,7 @@ fn dump_table_rows_with_options_mode(
                                     },
                                     || {
                                         if refs_for_standalone {
-                                            build_subsystem_source_reference_index_from_texts(
-                                                metadata_texts,
-                                            )
+                                            build_subsystem_refs_for_rows(&sources)
                                         } else {
                                             BTreeMap::new()
                                         }
@@ -4429,10 +4460,8 @@ fn dump_table_rows_with_options_mode(
         &template_refs,
         &subsystem_refs,
     );
-    let source_asset_diagnostics = build_form_owner_resolution_diagnostics_from_texts(
-        metadata_texts,
-        verified_cf.map(|verified| &verified.common_forms),
-    );
+    let source_asset_diagnostics =
+        form_owner_diagnostics(&sources, verified_cf.map(|verified| &verified.common_forms));
     let rows_by_file_name = rows
         .iter()
         .map(|row| (row.file_name.as_str(), row))
@@ -5166,6 +5195,7 @@ fn dump_table_rows_streamed(
     database: &str,
     selected_file_names: &BTreeSet<String>,
     inventory_plan: MssqlExportInventoryPlan,
+    mut current_descriptors: Option<&mut Vec<ConfigRow>>,
     output_dir: &Path,
     replace_output: bool,
     write_binary_rows: bool,
@@ -5789,6 +5819,16 @@ fn dump_table_rows_streamed(
         write_index_rows =
             merge_config_rows_by_file_name(write_index_rows, supplemental_owner_rows.clone());
     }
+    // Keep the header batches, writer and audit scoped to the requested table.
+    // Only the lookup indexes can borrow descriptors from the other table.
+    let complete_ownership =
+        inventory_scope == RootMetadataInventoryScope::Full || current_descriptors.is_some();
+    if let Some(current) =
+        current_descriptors.take_if(|_| inventory_plan.role() == MssqlConfigurationTableRole::Saved)
+        && !headers.is_empty()
+    {
+        metadata_rows = saved_index_rows(std::mem::take(current), metadata_rows);
+    }
     let metadata_texts_started = Instant::now();
     let index_metadata_texts = if !(extract_metadata_xml
         || extract_module_text
@@ -5808,6 +5848,9 @@ fn dump_table_rows_streamed(
     } else {
         Cow::Borrowed(selected_metadata_texts.as_slice())
     };
+    if let Some(current) = current_descriptors {
+        *current = selected_metadata_rows;
+    }
     validate_index_header_revisions(&index_metadata_texts)?;
     timings.prepare_metadata_texts_ms += elapsed_ms(metadata_texts_started);
     if extract_metadata_xml && inventory_scope == RootMetadataInventoryScope::Full {
@@ -5865,13 +5908,12 @@ fn dump_table_rows_streamed(
     let configuration_module_groups =
         configuration_module_groups(&file_names, &index_metadata_texts);
     let orphans = OrphanDescriptors::from_plan(
-        model_plan
-            .as_ref()
-            .filter(|_| selected_file_names.is_empty()),
+        model_plan.as_ref().filter(|_| complete_ownership),
         &index_metadata_texts,
         eds_export.as_ref(),
     );
-    let mut sources = eds_export::SourceRows::new(&index_metadata_texts, eds_export.as_ref());
+    let mut sources = eds_export::SourceRows::new(&index_metadata_texts, eds_export.as_ref())
+        .with_orphans(&orphans);
 
     let index_part_started = Instant::now();
     let index_part_cpu = process_cpu_ms();
@@ -5981,7 +6023,7 @@ fn dump_table_rows_streamed(
         && (source_reference_needs.subsystem_refs || build_selected_local_refs))
         || needs_standalone_refs
     {
-        build_subsystem_source_reference_index_from_texts(&index_metadata_texts)
+        build_subsystem_refs_for_rows(&sources)
     } else {
         BTreeMap::new()
     };
@@ -6239,8 +6281,7 @@ fn dump_table_rows_streamed(
         detail_started,
     );
     let detail_started = PartClock::start();
-    let source_asset_diagnostics =
-        build_form_owner_resolution_diagnostics_from_texts(sources.texts, None);
+    let source_asset_diagnostics = form_owner_diagnostics(&sources, None);
     detail_ms(
         &mut timings,
         "source_assets.form_owner_diagnostics",
@@ -6344,7 +6385,9 @@ fn dump_table_rows_streamed(
     orphans.retain_live(&mut source_assets);
     orphans.retain_live(&mut source_asset_diagnostics);
     orphans.retain_live(&mut source_asset_discovery_misses);
-    if !selected_file_names.is_empty() {
+    if !selected_file_names.is_empty()
+        || inventory_plan.role() == MssqlConfigurationTableRole::Saved
+    {
         // Broad indexes supply references, not extra selected candidates.
         source_assets.retain(|name, _| file_names.contains(name));
         source_asset_diagnostics.retain(|name, _| file_names.contains(name));
@@ -7977,6 +8020,13 @@ fn streamed_metadata_value_owner_file_names(
     } else {
         selected_file_names.clone()
     }
+}
+
+/// ConfigSave contains changes. A saved descriptor supersedes the current
+/// one, but an unchanged owner (including the root) still supplies its list.
+fn saved_index_rows(mut current: Vec<ConfigRow>, saved: Vec<ConfigRow>) -> Vec<ConfigRow> {
+    current.retain(|row| is_uuid_text(&row.file_name));
+    merge_config_rows_by_file_name(current, saved)
 }
 
 fn merge_config_rows_by_file_name(
