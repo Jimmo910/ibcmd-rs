@@ -33,6 +33,7 @@ pub use root_records::{
     FormRootTrailerRole, FormRootVariant,
 };
 mod root_prefix;
+pub mod stored_slots;
 pub use body_envelope::{
     FormBodyEnvelopeSchema, FormBodyFieldRole, FormBodyRootKind, InitialFormAttribute,
     InitialFormColumn, form_body_initial_footer, form_body_section_records,
@@ -4659,7 +4660,8 @@ impl FormPeriodFieldSchema {
             "AutoCellHeight" | "CellHyperlink" | "ShowInHeader" | "ShowInFooter" => {
                 matches!(trimmed, "true" | "false")
             }
-            "Width" | "Height" | "MinWidth" | "MaxWidth" | "MaxHeight" | "TitleHeight" => trimmed
+            "MinWidth" => matches!(trimmed, "0" | "1" | "2"),
+            "Width" | "Height" | "MaxWidth" | "MaxHeight" | "TitleHeight" => trimmed
                 .parse::<u32>()
                 .is_ok_and(|number| number.to_string() == trimmed),
             "HorizontalStretch" | "VerticalStretch" | "AutoMaxWidth" | "AutoMaxHeight"
@@ -4758,32 +4760,33 @@ impl FormPeriodFieldSchema {
     /// Admit the measured geometry cohort; event and appearance variants
     /// remain errors until independently measured rather than disappearing.
     pub fn options_are_measured(options: &[&str]) -> bool {
+        Self::unmeasured_option(options).is_none()
+    }
+
+    pub fn unmeasured_option(options: &[&str]) -> Option<usize> {
         if options.len() != 14 || options.first().copied() != Some("2") {
-            return false;
+            return Some(0);
         }
-        let compact = |value: &str| {
-            value
-                .chars()
-                .filter(|c| !c.is_whitespace())
-                .collect::<String>()
-        };
-        [Self::WIDTH, Self::HEIGHT, Self::MAX_WIDTH, Self::MAX_HEIGHT]
+        options
             .iter()
-            .all(|slot| options[*slot].parse::<u32>().is_ok())
-            && [
-                Self::HORIZONTAL_STRETCH,
-                Self::VERTICAL_STRETCH,
-                Self::AUTO_MAX_WIDTH,
-                Self::AUTO_MAX_HEIGHT,
-            ]
-            .iter()
-            .all(|slot| matches!(options[*slot], "0" | "1"))
-            && compact(options[Self::FONT]).starts_with('{')
-            && compact(options[Self::BORDER_COLOR]).starts_with('{')
-            && compact(options[Self::EVENTS]) == "{0,1,0}"
-            && (compact(options[Self::BORDER]).starts_with("{3,0,")
-                || compact(options[Self::BORDER]).starts_with("{4,0,"))
-            && options[Self::MIN_WIDTH].parse::<u32>().is_ok()
+            .enumerate()
+            .position(|(slot, &value)| match slot {
+                Self::WIDTH | Self::HEIGHT | Self::MAX_WIDTH | Self::MAX_HEIGHT => {
+                    value.parse::<u32>().is_err()
+                }
+                Self::MIN_WIDTH => !Self::xml_scalar_is_measured("MinWidth", value),
+                Self::HORIZONTAL_STRETCH
+                | Self::VERTICAL_STRETCH
+                | Self::AUTO_MAX_WIDTH
+                | Self::AUTO_MAX_HEIGHT => !matches!(value, "0" | "1"),
+                Self::FONT | Self::BORDER_COLOR => !value.trim().starts_with('{'),
+                Self::EVENTS => !Self::events_are_measured(value),
+                Self::BORDER => {
+                    let compact: String = value.chars().filter(|c| !c.is_whitespace()).collect();
+                    !compact.starts_with("{3,0,") && !compact.starts_with("{4,0,")
+                }
+                _ => false,
+            })
     }
 }
 
@@ -8123,6 +8126,21 @@ pub struct FormSpecialFieldSchema {
 
 impl FormSpecialFieldSchema {
     pub const OPTIONS_SLOT: usize = 39;
+
+    /// Identify the owner even when its options fail the typed layout check.
+    pub fn declared_tag(wrapper: &str, fields: &[&str]) -> Option<&'static str> {
+        if wrapper != "37" {
+            return None;
+        }
+        match *fields.get(5)? {
+            "9" => Some("ProgressBarField"),
+            "10" => Some("TrackBarField"),
+            "11" => Some("ChartField"),
+            "12" => Some("GanttChartField"),
+            "13" => Some("DendrogramField"),
+            _ => None,
+        }
+    }
     /// The slot that declares whether a trailing member follows the shared
     /// 59-member field layout, at the record's own top-level offset.
     pub const NESTED_ITEM_COUNT_SLOT: usize = 58;

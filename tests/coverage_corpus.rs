@@ -1686,15 +1686,24 @@ fn period_field_unknown_storage_payloads_refuse() {
         body.contains(bag),
         "the exact native period bag must be exercised"
     );
-    for changed in [
-        bag.replacen("{2,", "{99,", 1),
-        bag.replace("{0,1,0}", "{1,1,0}"),
-        bag.replace(",1,0,0,1,0}", ",1,0,17,1,0}"),
-        bag.replace(",1,1,{3,0,", ",8,1,{3,0,"),
+    for (slot, changed) in [
+        (0, bag.replacen("{2,", "{99,", 1)),
+        (5, bag.replace("{0,1,0}", "{1,1,0}")),
+        (11, bag.replace(",1,0,0,1,0}", ",1,0,17,1,0}")),
+        (6, bag.replace(",1,1,{3,0,", ",8,1,{3,0,")),
     ] {
         let changed = body.replace(bag, &changed);
         let error = ibcmd_form_body::parse_form_body_plain(&changed).unwrap_err();
-        assert!(error.to_string().contains("PeriodField"), "{error:#}");
+        assert!(
+            error
+                .to_string()
+                .contains(&format!("PeriodField[39][{slot}]")),
+            "{error:#}"
+        );
+    }
+    for min_width in [1, 2] {
+        let changed = bag.replace(",1,0,0,1,0}", &format!(",1,0,{min_width},1,0}}"));
+        ibcmd_form_body::parse_form_body_plain(&body.replace(bag, &changed)).unwrap();
     }
     let unknown_revision = body.replace(
         "{37,{1,02023637-7868-4a5f-8576-835a76e0c9ba}",

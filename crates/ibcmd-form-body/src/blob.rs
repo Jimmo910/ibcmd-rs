@@ -195,12 +195,10 @@ fn validate_form_body_layout(layout: &str) -> Result<()> {
             "Form body layout field does not start with a numeric marker"
         ));
     }
-    validate_period_field_records(layout)?;
-    Ok(())
+    validate_control_records(layout)
 }
 
-fn validate_period_field_records(record: &str) -> Result<()> {
-    use ibcmd_form_schema::FormPeriodFieldSchema;
+fn validate_control_records(record: &str) -> Result<()> {
     let mut pending = vec![(record, 0_usize)];
     while let Some((record, depth)) = pending.pop() {
         if depth > ibcmd_core::limits::DEFAULT_MAX_CONTAINER_DEPTH {
@@ -213,24 +211,10 @@ fn validate_period_field_records(record: &str) -> Result<()> {
             .iter()
             .map(|range| record[range.clone()].trim())
             .collect::<Vec<_>>();
-        if let Some(slot) = FormPeriodFieldSchema::options_slot_for_record(&fields) {
-            if !FormPeriodFieldSchema::record_header_is_measured(&fields) {
-                return Err(anyhow!("PeriodField has an unmeasured record header"));
-            }
-            let bag = fields
-                .get(slot)
-                .ok_or_else(|| anyhow!("PeriodField has no property bag"))?;
-            let bag_ranges = scan_braced_fields(bag, 0)?;
-            let options = bag_ranges
-                .iter()
-                .map(|range| bag[range.clone()].trim())
-                .collect::<Vec<_>>();
-            if !FormPeriodFieldSchema::options_are_measured(&options) {
-                return Err(anyhow!(
-                    "PeriodField has an unmeasured property bag; no form is published"
-                ));
-            }
+        if depth == 0 {
+            stored_slots::root(&fields)?;
         }
+        stored_slots::control(&fields)?;
         for field in fields {
             if field
                 .strip_prefix('{')
@@ -241,6 +225,251 @@ fn validate_period_field_records(record: &str) -> Result<()> {
         }
     }
     Ok(())
+}
+
+pub(crate) mod stored_slots {
+    //! Validate the wire values before the XML projection can omit a default.
+    //! Only complete native records have the coordinates of the contrast matrix.
+
+    use anyhow::{Context, Result, ensure};
+    use ibcmd_form_schema::stored_slots::{StoredLayout, entry_code};
+    use ibcmd_form_schema::{
+        FormControlKind, FormFieldSchema, FormInputFieldExtendedOptionSlot as InputSlot,
+        FormPeriodFieldSchema as Period, FormRootPropertyBagSchema as RootBag,
+        FormSpecialFieldSchema, form_root_trailer_optional_blocks,
+        form_table_counted_property_bag_bounds,
+    };
+    use ibcmd_schema::form_slots::{self, Kind, Property};
+
+    use crate::{form_body, strict::fields};
+
+    pub(super) fn root(record: &[&str]) -> Result<()> {
+        let Some(start) = form_body::form_root_trailer_start(record) else {
+            return Ok(());
+        };
+        let Some(optional) =
+            form_root_trailer_optional_blocks(record.first().copied(), &record[start..])
+        else {
+            return Ok(());
+        };
+        for (name, spec) in form_slots::storage_bindings("Form") {
+            if spec.bag_key.is_some() {
+                continue;
+            }
+            for (member, path) in spec.slot_access.iter().enumerate() {
+                let [index] = path.as_slice() else { continue };
+                let slot = form_slots::root_slot(*index, start, optional);
+                if let Some(value) = record.get(slot) {
+                    ensure!(
+                        valid_scalar("Form", name, spec, member, value),
+                        "Form[{slot}] unmeasured {name}"
+                    );
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// The patcher reads the original root bag before deciding which
+    /// entries it can preserve. Keep that admission independent of export.
+    pub(crate) fn root_entries(record: &[&str]) -> Result<()> {
+        if form_body::form_root_trailer_start(record).is_none() {
+            return Ok(());
+        }
+        for (name, spec) in form_slots::storage_bindings("Form") {
+            if let Some(key) = spec.bag_key
+                && let Some(raw) = form_body::form_root_property_bag_value(record, &key.to_string())
+            {
+                check_entry("Form", name, spec, RootBag::COUNT_SLOT, key, raw)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn check_entry(
+        tag: &str,
+        name: &str,
+        spec: &Property,
+        slot: usize,
+        key: usize,
+        raw: &str,
+    ) -> Result<()> {
+        let entry = fields(raw).with_context(|| format!("{tag}[{slot}].{key} invalid {name}"))?;
+        if ibcmd_form_schema::stored_slots::nil_folder_usage(name, &entry) {
+            return Ok(());
+        }
+        let valid = entry_code(name, &entry).is_some_and(|code| {
+            if spec.wire_mappings.is_empty() {
+                code.parse::<u32>().is_ok()
+            } else {
+                spec.admits_code(tag, name, 0, code)
+            }
+        });
+        ensure!(valid, "{tag}[{slot}].{key} unmeasured {name}");
+        Ok(())
+    }
+
+    fn valid_scalar(tag: &str, name: &str, spec: &Property, member: usize, value: &str) -> bool {
+        if !spec.wire_mappings.is_empty() {
+            spec.admits_code(tag, name, member, value)
+        } else if !spec.control_wire.is_empty() {
+            value.parse::<i64>().is_ok() && form_slots::measured_number(tag, name, value)
+        } else {
+            true
+        }
+    }
+
+    fn valid_tuple(name: &str, value: &str) -> bool {
+        match form_slots::kind(name) {
+            Kind::Color | Kind::FooterBackColor => fields(value).is_ok_and(|outer| {
+                StoredLayout::deferred_color(&outer)
+                    || form_body::parse_form_control_color(value, &Default::default()).is_some()
+            }),
+            Kind::Font | Kind::TitleFont => fields(value).is_ok_and(|outer| {
+                StoredLayout::deferred_font(&outer)
+                    || form_body::parse_form_font_tuple_xml_tag(value, &Default::default(), name)
+                        .is_some()
+            }),
+            _ => form_body::parse_form_localized_strings_complete(value).is_some(),
+        }
+    }
+
+    pub(super) fn control(raw: &[&str]) -> Result<()> {
+        // Preserve the period reader's stricter header check, including a bad
+        // namespace or revision, before filtering out unrelated nested records.
+        if let Some(slot) = Period::options_slot_for_record(raw) {
+            ensure!(
+                Period::record_header_is_measured(raw),
+                "PeriodField has an unmeasured record header"
+            );
+            let options =
+                fields(raw[slot]).with_context(|| format!("PeriodField[{slot}] invalid bag"))?;
+            if let Some(index) = Period::unmeasured_option(&options) {
+                anyhow::bail!("PeriodField[{slot}][{index}] unmeasured property");
+            }
+        }
+        let Some(layout) = StoredLayout::from_fields(raw) else {
+            return Ok(());
+        };
+        let normalized = layout.prefix.map(|slot| {
+            let mut view = raw.to_vec();
+            view.remove(slot);
+            view
+        });
+        let record = normalized.as_deref().unwrap_or(raw);
+        let wrapper = *record.first().context("missing control revision")?;
+        if form_slots::numeric_group(record) {
+            return Ok(());
+        }
+        let Some(tag) = form_body::form_child_item_tag(wrapper, record)
+            .or_else(|| FormSpecialFieldSchema::declared_tag(wrapper, record))
+        else {
+            return Ok(());
+        };
+        let kind = FormControlKind::from_xml_tag(tag).context("unknown form control")?;
+        let offset = usize::from(layout.prefix.is_some());
+        let options = if let Some(slot) = layout.options {
+            let physical = slot + offset;
+            let bag =
+                fields(record[slot]).with_context(|| format!("{tag}[{physical}] invalid bag"))?;
+            if kind != FormControlKind::AutoCommandBar
+                && !form_slots::native_candidate(wrapper, record)
+                && form_slots::template_group_revision(tag, &bag)
+            {
+                return Ok(());
+            }
+            if ibcmd_form_native::native_field_kind(tag).is_some() {
+                let canonical = form_body::normalize_form_property_bag_revision(&bag);
+                ensure!(
+                    FormFieldSchema::overlay_options(
+                        record,
+                        tag,
+                        canonical.as_deref().unwrap_or(&bag)
+                    ) || (kind == FormControlKind::GanttChartField
+                        && form_body::parse_form_special_field_layout(wrapper, record).is_some()),
+                    "{tag}[{physical}][0] unmeasured field bag"
+                );
+            } else if let Some(index) = StoredLayout::options_error(kind, &bag) {
+                anyhow::bail!("{tag}[{physical}][{index}] unmeasured property bag");
+            }
+            form_slots::measured_revision(tag, &bag).then_some(bag)
+        } else {
+            None
+        };
+        let multiple = if kind == FormControlKind::InputField
+            && let Some(bag) = options.as_deref()
+            && let Some(raw) = bag.get(InputSlot::MultipleValuesOptions.index())
+        {
+            let slot = FormFieldSchema::OPTIONS_BASE_SLOT + offset;
+            let index = InputSlot::MultipleValuesOptions.index();
+            let values =
+                fields(raw).with_context(|| format!("{tag}[{slot}][{index}] invalid bag"))?;
+            ensure!(
+                StoredLayout::inactive_multiple_values(&values)
+                    || form_slots::is_multiple_values_tuple(&values),
+                "{tag}[{slot}][{index}][0] unmeasured property bag"
+            );
+            (!StoredLayout::inactive_multiple_values(&values)).then_some(values)
+        } else {
+            None
+        };
+        for (name, spec) in form_slots::storage_bindings(tag) {
+            if let Some(key) = spec.bag_key {
+                let [path] = spec.slot_access.as_slice() else {
+                    continue;
+                };
+                let [slot] = path.as_slice() else { continue };
+                let (start, end) = form_table_counted_property_bag_bounds(record)
+                    .with_context(|| format!("{tag}[{}] invalid property count", slot + offset))?;
+                for pair in record[start..end].chunks_exact(2) {
+                    if let [stored, value] = pair
+                        && stored.parse::<usize>() == Ok(key)
+                    {
+                        check_entry(tag, name, spec, slot + offset, key, value)?;
+                    }
+                }
+                continue;
+            }
+            let structured = spec.control_wire.is_empty() && spec.wire_mappings.is_empty();
+            let paths = spec
+                .slot_access
+                .iter()
+                .map(Vec::as_slice)
+                .filter(|_| !structured);
+            let tuple = structured
+                .then(|| spec.structured_path(tag, name))
+                .flatten();
+            for (member, path) in paths.chain(tuple).enumerate() {
+                let Some((&first, rest)) = path.split_first() else {
+                    continue;
+                };
+                let slot = form_slots::overlay_slot(tag, record, name, first)
+                    .with_context(|| format!("{tag}[{}] invalid {name} layout", first + offset))?;
+                let value = match rest {
+                    [] => record.get(slot),
+                    [index] => options.as_ref().and_then(|bag| bag.get(*index)),
+                    [_, child] => multiple.as_ref().and_then(|bag| bag.get(*child)),
+                    _ => None,
+                };
+                // Short typed revisions and inactive input bags lack the suffix.
+                let Some(value) = value else { continue };
+                let valid = if structured {
+                    valid_tuple(name, value)
+                } else {
+                    valid_scalar(tag, name, spec, member, value.trim())
+                };
+                if !valid {
+                    let physical = slot + offset;
+                    match rest {
+                        [a, b] => anyhow::bail!("{tag}[{physical}][{a}][{b}] unmeasured {name}"),
+                        [a] => anyhow::bail!("{tag}[{physical}][{a}] unmeasured {name}"),
+                        _ => anyhow::bail!("{tag}[{physical}] unmeasured {name}"),
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
 }
 
 /// Searches a managed form for native type IDs. The module text is separate

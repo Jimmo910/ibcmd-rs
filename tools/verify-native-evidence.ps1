@@ -1404,6 +1404,35 @@ try {
     $dcsFormAttributesCompilerInput = Get-Base64EvidenceBytes $dcsFormAttributesManifest.form.native_xml $dcsFormAttributesRoot
     [IO.File]::WriteAllBytes($dcsFormAttributesCandidateFormPath, $dcsFormAttributesCompilerInput)
     $overlayBinding = "$($dcsFormAttributesManifest.form.body_key)=$dcsFormAttributesCandidateFormPath"
+    # The oracle XML changes only the attributes. In particular, hiding the
+    # command bar must leave the independent ChangeRowOrder flag alone.
+    $sourceOverlay = Join-Path $temporaryRoot 'dcs-form-attributes-source.cf'
+    $sourceExport = Join-Path $temporaryRoot 'dcs-form-attributes-source-export'
+    $null = & $BinaryPath cf overlay $dcsConditionalCfPath $sourceOverlay `
+        --source-version 2.20 --form-xml $overlayBinding 2> $stderrPath
+    if ($LASTEXITCODE -ne 0) {
+        throw "DCS Form Attributes source overlay failed: $((Get-Content -LiteralPath $stderrPath -Raw))"
+    }
+    $null = & $BinaryPath cf export --source-version 2.20 $sourceOverlay $sourceExport 2> $stderrPath
+    if ($LASTEXITCODE -ne 0) {
+        throw "DCS Form Attributes source export failed: $((Get-Content -LiteralPath $stderrPath -Raw))"
+    }
+    $sourceForm = Join-Path $sourceExport 'Catalogs\FilterProbe\Forms\ListForm\Ext\Form.xml'
+    $sourceWrapper = Get-Utf8XmlFragmentBytes $sourceForm '<ConditionalAppearance>' '</ConditionalAppearance>'
+    Assert-Equal (Get-Sha256Hex $sourceWrapper) $dcsFormAttributesManifest.form.wrapper.sha256 'DCS Form Attributes source wrapper'
+    $sourceTable = Get-Utf8XmlFragmentBytes $sourceForm '<Table ' '</Table>'
+    $oracleTable = Get-Utf8XmlFragmentBytes $dcsFormAttributesFormPath '<Table ' '</Table>'
+    Assert-Equal (Get-Sha256Hex $sourceTable) (Get-Sha256Hex $oracleTable) 'DCS Form Attributes unchanged table'
+
+    # compiler_acceptance records a different platform export. Replay its
+    # explicit edit and authenticate the complete XML before compiling it.
+    $accepted = $dcsFormAttributesManifest.compiler_acceptance
+    $platformXml = [Text.Encoding]::UTF8.GetString($dcsFormAttributesCompilerInput).Replace(
+        '</CommandBarLocation>', "</CommandBarLocation>`r`n`t`t`t<ChangeRowOrder>false</ChangeRowOrder>")
+    $platformInput = [Text.Encoding]::UTF8.GetBytes($platformXml)
+    Assert-Equal $platformInput.Length ([long]$accepted.platform_native_form_size) 'DCS Form Attributes platform XML size'
+    Assert-Equal (Get-Sha256Hex $platformInput) $accepted.platform_native_form_sha256 'DCS Form Attributes platform XML'
+    [IO.File]::WriteAllBytes($dcsFormAttributesCandidateFormPath, $platformInput)
     $overlayResult = & $BinaryPath cf overlay $dcsConditionalCfPath $dcsFormAttributesCandidateCfPath `
         --source-version 2.20 `
         --form-xml $overlayBinding 2> $stderrPath
