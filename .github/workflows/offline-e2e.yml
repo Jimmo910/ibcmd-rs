@@ -445,16 +445,29 @@ jobs:
   offline-full:
     if: github.event_name != 'pull_request'
     name: Full offline matrix (${{ matrix.name }}, ${{ matrix.part }})
+    needs: [spec, quality]
     runs-on: ${{ vars.USE_SELF_HOSTED_RUNNERS == 'true' && matrix.os == 'windows-latest' && fromJSON('["self-hosted", "windows", "x64", "fast-win"]') || matrix.os }}
     strategy:
       fail-fast: false
       matrix:
-        name: [Linux]
+        name: [Linux, Windows, Linux ARM64, macOS ARM64]
         part: [checks, crates, root, lib]
         include:
           - name: Linux
             os: ubuntu-22.04
             target: x86_64-unknown-linux-gnu
+            binary: target/release/ibcmd-rs
+          - name: Windows
+            os: windows-latest
+            target: x86_64-pc-windows-msvc
+            binary: target/release/ibcmd-rs.exe
+          - name: Linux ARM64
+            os: ubuntu-22.04-arm
+            target: aarch64-unknown-linux-gnu
+            binary: target/release/ibcmd-rs
+          - name: macOS ARM64
+            os: macos-15
+            target: aarch64-apple-darwin
             binary: target/release/ibcmd-rs
     steps:
       - name: Checkout
