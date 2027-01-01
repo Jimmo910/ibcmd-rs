@@ -248,6 +248,57 @@ fn candidate_manifest(dir: &Path, output: &std::process::Output) -> Value {
 }
 
 #[test]
+fn incremental_diagnostics_report_withheld_xml_and_preserve_the_previous_tree() {
+    let temp = common::temp_dir("incremental-diagnostics");
+    let rows = temp.join("rows");
+    rows_of(&fixture("external/export_notes/withheld_form.cf"), &rows);
+    let previous = exported(HOME_PAGE, "diagnostic-base");
+    let base = previous.full.join("ConfigDumpInfo.xml");
+    let collect = OsStr::new("--collect-all-source-asset-diagnostics");
+    for (name, flags) in [
+        (
+            "patch",
+            vec![collect, OsStr::new("--base"), base.as_os_str()],
+        ),
+        ("sync", vec![collect, OsStr::new("--sync")]),
+        (
+            "both",
+            vec![
+                collect,
+                OsStr::new("--base"),
+                base.as_os_str(),
+                OsStr::new("--sync"),
+            ],
+        ),
+    ] {
+        let dir = temp.join(name);
+        let out = dir.join("tree");
+        fs::create_dir_all(&out).unwrap();
+        if name != "patch" {
+            copy_tree(&previous.full, &out);
+            put(&out, "manifest.json", "previous manifest");
+        }
+        let before = common::files(&out);
+        let output = run_dump(&rows, &out, &flags);
+        let error = String::from_utf8_lossy(&output.stderr);
+        assert!(!output.status.success(), "{name}");
+        assert!(error.contains("Form.xml withheld"), "{name}: {error}");
+        let report = if name == "patch" {
+            assert_eq!(common::files(&out).len(), 1);
+            serde_json::from_slice(&fs::read(out.join("manifest.json")).unwrap()).unwrap()
+        } else {
+            assert_eq!(common::files(&out), before);
+            candidate_manifest(&dir, &output)
+        };
+        let failures = report["tables"][0]["failed_rows"].as_array().unwrap();
+        assert!(failures.iter().any(|row| {
+            row["file_name"] == "5b6f3a52-0c0e-4d0b-9d49-3f7f2f8e1a21.0"
+                && row["message"].as_str().unwrap().contains("choice_list")
+        }));
+    }
+}
+
+#[test]
 fn collect_all_reports_the_withheld_form_before_refusing_publication() {
     let temp = common::temp_dir("streamed-collect-all");
     let rows = temp.join("rows");
@@ -297,6 +348,22 @@ fn collect_all_reports_the_withheld_form_before_refusing_publication() {
                 .any(|entry| entry["code"].as_str().unwrap().contains("choice_list"))
         );
     }
+}
+
+#[test]
+fn unreadable_form_cannot_seed_a_sync_inventory() {
+    let temp = common::temp_dir("unreadable-form");
+    let rows = temp.join("rows");
+    rows_of(&fixture("external/export_notes/wrong_kind.cf"), &rows);
+    let out = temp.join("tree");
+    let output = run_dump(&rows, &out, &[]);
+    let error = String::from_utf8_lossy(&output.stderr);
+    assert!(!output.status.success());
+    assert!(
+        error.contains("kind=CommonForm") && error.contains("not written"),
+        "{error}"
+    );
+    assert!(!out.join("ConfigDumpInfo.xml").exists());
 }
 
 #[test]
@@ -564,8 +631,6 @@ fn with_version_moved(text: &str, id: &str) -> String {
 const FIXTURES: &[&str] = &[
     // two common forms with modules, the home page, the interface
     "external/home_page/two_equal/input.cf",
-    // a form body written as a module only (`CommonForm.ФормаСправа.Module`)
-    "external/export_notes/wrong_kind.cf",
     // a constant, a defined type, an exchange plan, a session parameter
     "external/upgrade/exchange_plan/current.cf",
     // a role and its rights

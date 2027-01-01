@@ -887,6 +887,7 @@ fn source_asset_discovery_fails_closed_for_aggregate_decoder_miss() {
     let misses = source_asset_discovery_misses(
         &eds_export::SourceRows::new(&[metadata], None),
         &file_names,
+        &BTreeSet::new(),
         &rows_by_file_name,
         &BTreeMap::new(),
         &BTreeMap::new(),
@@ -4544,7 +4545,8 @@ fn protected_source_receipt_uses_typed_completeness_not_informational_messages()
     };
     assert_eq!(report.complete_source_paths().unwrap().len(), 1);
     report.storage.entries[1].no_file_kind = None;
-    assert!(report.complete_source_paths().is_err());
+    let error = report.complete_source_paths().unwrap_err().to_string();
+    assert!(error.contains("extension writer is incomplete"), "{error}");
     report.storage.entries[1].no_file_kind = Some("EmptyHelp");
     // Keep the legacy JSON contract unchanged, including informative notes.
     assert!(
@@ -4560,6 +4562,13 @@ fn protected_source_receipt_uses_typed_completeness_not_informational_messages()
         .assets
         .finish_inventory(SourceAssetCompletenessScope::Full, false, 1);
     assert!(report.complete_source_paths().is_err());
+    // Both checks fail. The receipt explains the loss more precisely.
+    report.storage.entries[1].no_file_kind = None;
+    let error = report.complete_source_paths().unwrap_err().to_string();
+    assert!(
+        error.contains("source asset candidate set is incomplete"),
+        "{error}"
+    );
 }
 
 #[test]
@@ -22092,13 +22101,10 @@ fn builds_object_family_generated_type_index_entries() {
             .as_bytes(),
         );
     let exchange_uuid = "eeeeeeee-eeee-4eee-eeee-eeeeeeeeeeee";
-    let exchange_ref_type_id = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
-    let exchange_blob = deflate_for_test(
-            format!(
-                "{{1,\r\n{{37,bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb,cccccccc-cccc-4ccc-8ccc-cccccccccccc,{exchange_ref_type_id},dddddddd-dddd-4ddd-8ddd-dddddddddddd,\r\n{{3,\r\n{{1,0,{exchange_uuid}}},\"Sync\",{{1,\"en\",\"Sync\"}},\"\"}}\r\n}},0}}"
-            )
-            .as_bytes(),
-        );
+    let exchange_ref_type_id = "33333333-3333-4333-8333-333333333331";
+    let tail = exchange_plan_default_owner_tail_for_test();
+    let exchange_raw = exact_exchange_plan_root_for_test(exchange_uuid, "37", &tail);
+    let exchange_blob = deflate_for_test(exchange_raw.as_bytes());
     let rows = vec![
         ConfigRow {
             file_name: defined_uuid.to_string(),
@@ -22286,6 +22292,37 @@ fn rejects_malformed_sequence_generated_type_guards() {
         )]);
         assert!(index.is_empty(), "{case}");
     }
+}
+
+#[test]
+fn extension_type_index_warns_by_name_only_for_rejected_owners() {
+    let uuid = "eeeeeeee-eeee-4eee-eeee-eeeeeeeeeeee";
+    let tail = exchange_plan_default_owner_tail_for_test();
+    let read = |raw| {
+        let row = metadata_text_row_from_text(uuid, raw).unwrap();
+        let mut warnings = Vec::new();
+        let indexes = build_metadata_type_indexes_with_warnings(&[row], |msg| warnings.push(msg));
+        (indexes.references, warnings)
+    };
+
+    let (types, warnings) = read(exact_exchange_plan_root_for_test(uuid, "37", &tail));
+    assert_eq!(types.len(), 5);
+    assert!(warnings.is_empty());
+
+    // Revision 37 without its final field still identifies the family.
+    let owner = exchange_plan_owner_object_for_test(uuid, "37", &tail, None);
+    let (types, warnings) = read(format!("{{1,{owner},0}}"));
+    assert!(types.is_empty());
+    assert_eq!(
+        warnings,
+        [
+            "warning: ExchangePlan.Sync: cannot index generated types for owner revision 37 (50 fields)"
+        ]
+    );
+
+    let (types, warnings) = read(format!("{{1,{{26,{}}},0}}", index_test_header("3", uuid)));
+    assert!(types.is_empty());
+    assert!(warnings.is_empty());
 }
 
 #[test]
