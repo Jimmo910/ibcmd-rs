@@ -31,7 +31,7 @@ fn index_test_header(tag: &str, id: &str) -> String {
 
 #[test]
 fn supplier_body_requires_the_full_archive_before_update() {
-    let out = TestScratch::new("supplier-update");
+    let out = crate::test_scratch::TestScratch::new("supplier-update");
     let body =
         "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa.bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb".to_owned();
     let result = export_cf_update_to_source(
@@ -887,6 +887,7 @@ fn source_asset_discovery_fails_closed_for_aggregate_decoder_miss() {
     let misses = source_asset_discovery_misses(
         &eds_export::SourceRows::new(&[metadata], None),
         &file_names,
+        &BTreeSet::new(),
         &rows_by_file_name,
         &BTreeMap::new(),
         &BTreeMap::new(),
@@ -4544,7 +4545,8 @@ fn protected_source_receipt_uses_typed_completeness_not_informational_messages()
     };
     assert_eq!(report.complete_source_paths().unwrap().len(), 1);
     report.storage.entries[1].no_file_kind = None;
-    assert!(report.complete_source_paths().is_err());
+    let error = report.complete_source_paths().unwrap_err().to_string();
+    assert!(error.contains("extension writer is incomplete"), "{error}");
     report.storage.entries[1].no_file_kind = Some("EmptyHelp");
     // Keep the legacy JSON contract unchanged, including informative notes.
     assert!(
@@ -4560,6 +4562,13 @@ fn protected_source_receipt_uses_typed_completeness_not_informational_messages()
         .assets
         .finish_inventory(SourceAssetCompletenessScope::Full, false, 1);
     assert!(report.complete_source_paths().is_err());
+    // Both checks fail. The receipt explains the loss more precisely.
+    report.storage.entries[1].no_file_kind = None;
+    let error = report.complete_source_paths().unwrap_err().to_string();
+    assert!(
+        error.contains("source asset candidate set is incomplete"),
+        "{error}"
+    );
 }
 
 #[test]
@@ -15969,26 +15978,42 @@ fn writes_role_rights_to_source_layout() {
     let configuration_uuid = "dddddddd-dddd-4ddd-dddd-dddddddddddd";
     let web_service_uuid = "99999999-9999-4999-9999-999999999999";
     let operation_uuid = "88888888-8888-4888-8888-888888888888";
+    // The root declares the role that owns the rights. The other descriptors
+    // below supply only the reference names used inside the rights body.
+    use ibcmd_metadata_model::metadata_model::{
+        DescriptorContext, compile_descriptor, index::ObjectEntry,
+    };
+    let mut context = DescriptorContext::standalone("2.20");
+    let role_path = Path::new("Roles/Editor.xml");
+    context.index.objects.insert(
+        "Role.Editor".into(),
+        ObjectEntry {
+            kind: "Role".into(),
+            name: "Editor".into(),
+            uuid: role_uuid.into(),
+            full_name: "Role.Editor".into(),
+            path: role_path.into(),
+        },
+    );
+    let role_xml = format!(
+        r#"<MetaDataObject xmlns="http://v8.1c.ru/8.3/MDClasses" version="2.20">
+        <Role uuid="{role_uuid}"><Properties><Name>Editor</Name><Synonym/><Comment/>
+        </Properties></Role></MetaDataObject>"#
+    );
     let role_metadata = deflate_for_test(
-            format!(
-                "{{1,\r\n{{6,\r\n{{3,\r\n{{1,0,{role_uuid}}},\"Editor\",{{1,\"en\",\"Editor\"}},\"\"}},0}}\r\n}}"
-            )
-            .as_bytes(),
-        );
-    // Rights refer to the configuration by its envelope UUID. Exercise the
-    // full descriptor writer alongside the rights name lookup.
-    use ibcmd_metadata_model::metadata_model::{DescriptorContext, compile_descriptor};
+        &compile_descriptor("Role", role_path, role_xml.as_bytes(), &context).unwrap(),
+    );
     let configuration_xml = format!(
         r#"<MetaDataObject xmlns="http://v8.1c.ru/8.3/MDClasses" version="2.20">
         <Configuration uuid="{configuration_uuid}"><Properties><Name>DemoApp</Name>
         <CompatibilityMode>Version8_3_27</CompatibilityMode></Properties>
-        <ChildObjects/></Configuration></MetaDataObject>"#
+        <ChildObjects><Role>Editor</Role></ChildObjects></Configuration></MetaDataObject>"#
     );
     let configuration = compile_descriptor(
         "Configuration",
         Path::new("Configuration.xml"),
         configuration_xml.as_bytes(),
-        &DescriptorContext::standalone("2.20"),
+        &context,
     )
     .unwrap();
     let configuration_metadata = deflate_for_test(&configuration);
@@ -16066,6 +16091,9 @@ fn writes_role_rights_to_source_layout() {
     let dumped = dump_table_rows(&root, "Config", rows, false, false, true).unwrap();
 
     assert!(root.join("Configuration.xml").is_file());
+    let configuration = fs::read_to_string(root.join("Configuration.xml")).unwrap();
+    assert!(configuration.contains("<Role>Editor</Role>"));
+    assert!(root.join(role_path).is_file());
     assert_eq!(dumped.source_asset_rows, 1);
     let xml = fs::read_to_string(root.join("Roles/Editor/Ext/Rights.xml")).unwrap();
     assert!(xml.starts_with('\u{feff}'));
@@ -22092,13 +22120,10 @@ fn builds_object_family_generated_type_index_entries() {
             .as_bytes(),
         );
     let exchange_uuid = "eeeeeeee-eeee-4eee-eeee-eeeeeeeeeeee";
-    let exchange_ref_type_id = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
-    let exchange_blob = deflate_for_test(
-            format!(
-                "{{1,\r\n{{37,bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb,cccccccc-cccc-4ccc-8ccc-cccccccccccc,{exchange_ref_type_id},dddddddd-dddd-4ddd-8ddd-dddddddddddd,\r\n{{3,\r\n{{1,0,{exchange_uuid}}},\"Sync\",{{1,\"en\",\"Sync\"}},\"\"}}\r\n}},0}}"
-            )
-            .as_bytes(),
-        );
+    let exchange_ref_type_id = "33333333-3333-4333-8333-333333333331";
+    let tail = exchange_plan_default_owner_tail_for_test();
+    let exchange_raw = exact_exchange_plan_root_for_test(exchange_uuid, "37", &tail);
+    let exchange_blob = deflate_for_test(exchange_raw.as_bytes());
     let rows = vec![
         ConfigRow {
             file_name: defined_uuid.to_string(),
@@ -22286,6 +22311,37 @@ fn rejects_malformed_sequence_generated_type_guards() {
         )]);
         assert!(index.is_empty(), "{case}");
     }
+}
+
+#[test]
+fn extension_type_index_warns_by_name_only_for_rejected_owners() {
+    let uuid = "eeeeeeee-eeee-4eee-eeee-eeeeeeeeeeee";
+    let tail = exchange_plan_default_owner_tail_for_test();
+    let read = |raw| {
+        let row = metadata_text_row_from_text(uuid, raw).unwrap();
+        let mut warnings = Vec::new();
+        let indexes = build_metadata_type_indexes_with_warnings(&[row], |msg| warnings.push(msg));
+        (indexes.references, warnings)
+    };
+
+    let (types, warnings) = read(exact_exchange_plan_root_for_test(uuid, "37", &tail));
+    assert_eq!(types.len(), 5);
+    assert!(warnings.is_empty());
+
+    // Revision 37 without its final field still identifies the family.
+    let owner = exchange_plan_owner_object_for_test(uuid, "37", &tail, None);
+    let (types, warnings) = read(format!("{{1,{owner},0}}"));
+    assert!(types.is_empty());
+    assert_eq!(
+        warnings,
+        [
+            "warning: ExchangePlan.Sync: cannot index generated types for owner revision 37 (50 fields)"
+        ]
+    );
+
+    let (types, warnings) = read(format!("{{1,{{26,{}}},0}}", index_test_header("3", uuid)));
+    assert!(types.is_empty());
+    assert!(warnings.is_empty());
 }
 
 #[test]

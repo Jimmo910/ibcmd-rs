@@ -134,6 +134,7 @@ use ibcmd_xml::config_dump_info::{
 };
 
 pub(super) struct ConfigDumpInfoInventory<'a> {
+    pub(super) orphans: &'a OrphanDescriptors,
     pub(super) file_names: &'a BTreeSet<String>,
     pub(super) metadata_texts: &'a [MetadataTextRow],
     pub(super) eds_export: Option<&'a super::eds_export::EdsExport<'a>>,
@@ -286,7 +287,7 @@ pub(super) fn canonical_reference_names(
     }
     add_configuration_root_command_interface_references(
         &mut canonical_refs,
-        inventory.metadata_texts,
+        inventory.configuration_module_groups,
         inventory.object_refs,
     );
     if let Some(eds) = inventory.eds_export {
@@ -377,7 +378,9 @@ fn write_config_dump_info_entries(
         // `ConfigDumpInfo.xml` (8.5.1.1150 BSP 3.2.1.356: the versions blob
         // names `66193438-….81401d17-…`, the native file does not).
         let vendor = is_parent_configuration_body_id(&entry.id, &canonical_refs);
-        if vendor || !entry.counted {
+        // Validate storage membership above, but a detached object cannot
+        // claim the canonical name of a live replacement in the checkpoint.
+        if vendor || !entry.counted || inventory.orphans.contains_row(&entry.id) {
             children_by_owner.remove(&entry.id);
             continue;
         }
@@ -495,6 +498,7 @@ pub(super) struct CurrentVersions {
 
 pub(super) fn current_config_versions(
     blob: &[u8],
+    orphans: &OrphanDescriptors,
     file_names: &BTreeSet<String>,
     canonical_refs: &BTreeMap<String, String>,
 ) -> Result<CurrentVersions> {
@@ -503,7 +507,7 @@ pub(super) fn current_config_versions(
     for entry in without_unstored_nil_versions(entries, file_names) {
         let group = if is_parent_configuration_body_id(&entry.id, canonical_refs) {
             &mut current.vendors
-        } else if !entry.counted {
+        } else if !entry.counted || orphans.contains_row(&entry.id) {
             &mut current.tail
         } else {
             &mut current.listed
@@ -973,16 +977,13 @@ pub(super) fn configuration_top_level_reference(
 /// both paths derive the identical route-based role name.
 fn add_configuration_root_command_interface_references(
     canonical_refs: &mut BTreeMap<String, String>,
-    metadata_texts: &[MetadataTextRow],
+    configuration_groups: &BTreeSet<String>,
     object_refs: &BTreeMap<String, String>,
 ) {
     let Some(configuration_reference) = configuration_top_level_reference(object_refs) else {
         return;
     };
-    for row in metadata_texts {
-        let Some(identity) = parse_configuration_header_uuid(&row.text) else {
-            continue;
-        };
+    for identity in configuration_groups {
         for suffix in ["9", "a"] {
             let Some(role) =
                 ibcmd_compiler_families::compiler::families::assets::SourceAssetRegistry
@@ -1141,14 +1142,6 @@ fn build_config_dump_children(
         // parts by `<identity>.<n>`, and the bare identity never appears as a
         // `<Metadata>` id (0 occurrences across УТ, БСП demo, ERP УХ and both
         // ERP УХ mini-configurations).
-        //
-        // That identity was previously recognized only through
-        // `configuration_module_groups`, which infers it from *file names* --
-        // an owner id carrying module-like suffixes but no bare record. ERP
-        // УХ's `Web_Service` and `MDM_Management` ship no configuration module
-        // records at all, so that set comes out empty, the identity header is
-        // taken for an unnameable child, and ConfigDumpInfo.xml is skipped
-        // whole. Reading it from the record that states it holds either way.
         let configuration_identity = parse_configuration_header_uuid(&row.text);
         let dimension_builtin_fields = (row.kind.as_deref()
             == Some(ibcmd_schema::external_data_source_children::DIMENSION_TABLE_KIND))
@@ -1727,7 +1720,13 @@ mod tests {
                 .collect::<Vec<_>>(),
             ["kept"]
         );
-        let current = current_config_versions(&row, &BTreeSet::new(), &BTreeMap::new()).unwrap();
+        let current = current_config_versions(
+            &row,
+            &OrphanDescriptors::default(),
+            &BTreeSet::new(),
+            &BTreeMap::new(),
+        )
+        .unwrap();
         assert_eq!(
             current
                 .listed

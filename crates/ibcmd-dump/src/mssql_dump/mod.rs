@@ -1038,6 +1038,11 @@ impl StorageImageSourceExportReport {
     /// A written module does not prove the form itself was convertible.
     #[doc(hidden)]
     pub fn complete_source_paths(&self) -> Result<&BTreeSet<PathBuf>> {
+        // A withheld asset also fails its storage row. Keep the path and
+        // property diagnostic ahead of the aggregate failure count.
+        if let Some(receipt) = &self.source_receipt {
+            receipt.assets.ensure_complete(true)?;
+        }
         anyhow::ensure!(
             self.storage.failed == 0
                 && self.storage.opaque == 0
@@ -1057,7 +1062,6 @@ impl StorageImageSourceExportReport {
             "extension metadata receipt is scoped, not full"
         );
         receipt.metadata.ensure_complete(true)?;
-        receipt.assets.ensure_complete(true)?;
         anyhow::ensure!(
             self.files_written == receipt.paths.len()
                 && self
@@ -2050,16 +2054,16 @@ fn dump_config_inner(
     // A body can fail after descriptor preflight. Hold both tables and their
     // manifest together until all rows have converted. Profiling writes only
     // its manifest and must never withdraw a source tree.
-    let overwrite = if to_disk
-        && args.overwrite
-        && !profile_indexes_only()
+    let replacing = to_disk && args.overwrite && !profile_indexes_only();
+    let existing_tree = (replacing
+        || (incremental.is_some() && args.collect_all_source_asset_diagnostics && write_manifest))
         && args.output_dir.try_exists()?
         && fs::read_dir(&args.output_dir)
             .with_context(|| format!("cannot read output directory {}", args.output_dir.display()))?
             .next()
             .transpose()?
-            .is_some()
-    {
+            .is_some();
+    let overwrite = if replacing && existing_tree {
         Some(crate::overwrite::Overwrite::prepare(&args.output_dir)?)
     } else {
         None
@@ -2078,11 +2082,14 @@ fn dump_config_inner(
             error
         }
     };
+    // An object selection remains a selection even if it yields no rows.
+    let has_selection = !selected_file_names.is_empty() || !args.objects.is_empty();
+    let mut current_descriptors =
+        (args.include_config_save && args.extract_metadata_xml && !has_selection).then(Vec::new);
     for role in table_roles {
         let inventory_plan = MssqlExportInventoryPlan::new(
             role,
-            // An object selection remains a selection even if it yields no rows.
-            !selected_file_names.is_empty() || !args.objects.is_empty(),
+            has_selection,
             args.extract_metadata_xml,
             args.extract_module_text,
             write_binary_rows,
@@ -2094,6 +2101,7 @@ fn dump_config_inner(
             &args.database,
             &selected_file_names,
             inventory_plan,
+            current_descriptors.as_mut(),
             &output_dir,
             to_disk && args.overwrite && role == MssqlConfigurationTableRole::Current,
             write_binary_rows,
@@ -2179,21 +2187,6 @@ fn dump_config_inner(
         source_assets.merge(&report.source_assets);
     }
 
-    // Collect-all records both inventories before evaluating the strict gates.
-    let manifest_path = output_dir.join("manifest.json");
-    if write_manifest {
-        let manifest = MssqlDumpManifest {
-            server: args.server.clone(),
-            database: args.database.clone(),
-            source_assets: source_assets.clone(),
-            tables: manifest_tables,
-            subprocess_journal,
-        };
-        let manifest_json = serde_json::to_string_pretty(&manifest)?;
-        fs::write(&manifest_path, manifest_json)
-            .with_context(|| format!("failed to write {}", manifest_path.display()))
-            .map_err(before_publication)?;
-    }
     let checks = if args.collect_all_source_asset_diagnostics {
         let root_metadata_inventory = reports
             .iter()
@@ -2212,19 +2205,34 @@ fn dump_config_inner(
             .context("strict full source asset check failed")
     };
 
-    if let Err(error) = checks {
-        let error = before_publication(error);
-        if overwrite.is_some() && args.collect_all_source_asset_diagnostics && write_manifest {
-            // The stage is discarded. Keep only the candidate manifest beside
-            // the destination, leaving the previous manifest with its tree.
-            let saved = save_candidate_manifest(&args.output_dir, &manifest_path);
+    if write_manifest {
+        let manifest = MssqlDumpManifest {
+            server: args.server.clone(),
+            database: args.database.clone(),
+            source_assets: source_assets.clone(),
+            tables: manifest_tables,
+            subprocess_journal,
+        };
+        let manifest_json = serde_json::to_string_pretty(&manifest)?;
+        // Incremental writes have their own stage. A failed candidate must
+        // never overwrite the manifest of the tree that survived the run.
+        if existing_tree
+            && args.collect_all_source_asset_diagnostics
+            && let Err(error) = checks
+        {
+            let error = before_publication(error);
+            let saved = save_candidate_manifest(&args.output_dir, &manifest_json);
             return Err(match saved {
                 Ok(path) => error.context(format!("Candidate manifest: {}", path.display())),
                 Err(cause) => error.context(format!("Cannot save candidate manifest: {cause:#}")),
             });
         }
-        return Err(error);
+        let manifest_path = output_dir.join("manifest.json");
+        fs::write(&manifest_path, manifest_json)
+            .with_context(|| format!("failed to write {}", manifest_path.display()))
+            .map_err(before_publication)?;
     }
+    checks.map_err(before_publication)?;
     if let Some(stage) = overwrite {
         stage.publish()?;
     }
@@ -2246,7 +2254,7 @@ fn dump_config_inner(
     })
 }
 
-fn save_candidate_manifest(output: &Path, manifest: &Path) -> Result<PathBuf> {
+fn save_candidate_manifest(output: &Path, manifest: &str) -> Result<PathBuf> {
     let output = fs::canonicalize(output)?;
     let dir = output
         .parent()
@@ -2254,7 +2262,7 @@ fn save_candidate_manifest(output: &Path, manifest: &Path) -> Result<PathBuf> {
         .join(format!(".ibcmd-diagnostics-{}", uuid::Uuid::new_v4()));
     fs::create_dir(&dir).with_context(|| format!("cannot create {}", dir.display()))?;
     let path = dir.join("manifest.json");
-    fs::copy(manifest, &path).with_context(|| format!("cannot write {}", path.display()))?;
+    fs::write(&path, manifest).with_context(|| format!("cannot write {}", path.display()))?;
     Ok(path)
 }
 
@@ -2413,6 +2421,7 @@ pub fn export_staged_state(
             "",
             &BTreeSet::new(),
             plan,
+            None,
             output_root,
             false,
             false,
@@ -3045,6 +3054,82 @@ const ORPHAN_DESCRIPTOR: &str = "orphan_descriptor";
 const UNRESOLVED_PARENT_LIST: &str = "unresolved_parent_configurations";
 const UNRESOLVED_PARENT_BODY: &str = "unresolved_parent_configuration_body";
 
+/// An object with a stored header can outlive its entry in the configuration
+/// roster. External data sources index their children separately.
+#[derive(Default)]
+struct OrphanDescriptors {
+    unclaimed: BTreeSet<String>,
+    uncertainty: Option<String>,
+}
+
+impl OrphanDescriptors {
+    fn from_plan(
+        plan: Option<&model_export::ModelPlan>,
+        metadata: &[MetadataTextRow],
+        eds: Option<&eds_export::EdsExport<'_>>,
+    ) -> Self {
+        let Some(plan) = plan.filter(|plan| plan.has_root()) else {
+            return Self::default();
+        };
+        let unclaimed = metadata
+            .iter()
+            .filter(|row| {
+                row.header.is_some()
+                    && plan.kind_of(&row.file_name).is_none()
+                    && eds
+                        .and_then(|index| index.reference_name(&row.file_name))
+                        .is_none()
+            })
+            .map(|row| row.file_name.clone())
+            .collect::<BTreeSet<_>>();
+        if unclaimed.is_empty() {
+            return Self::default();
+        }
+        Self {
+            unclaimed,
+            uncertainty: plan.verify_ownership(metadata).err().map(|e| e.to_string()),
+        }
+    }
+
+    fn unclaimed_row(&self, id: &str) -> bool {
+        self.unclaimed
+            .contains(id.split_once('.').map_or(id, |(owner, _)| owner))
+    }
+
+    fn contains_row(&self, id: &str) -> bool {
+        self.uncertainty.is_none() && self.unclaimed_row(id)
+    }
+
+    fn uncertainty_for(&self, id: &str) -> Option<&str> {
+        self.uncertainty
+            .as_deref()
+            .filter(|_| self.unclaimed_row(id))
+    }
+
+    fn retain_live<T>(&self, paths: &mut BTreeMap<String, T>) {
+        if !self.unclaimed.is_empty() && self.uncertainty.is_none() {
+            paths.retain(|id, _| !self.contains_row(id));
+        }
+    }
+
+    // Drop detached claims before checking collisions. Preserve the explicit
+    // no-file classification for common templates in the accounting pass.
+    fn filter_references(
+        &self,
+        modules: &mut BTreeMap<String, PathBuf>,
+        forms: &mut BTreeMap<String, FormSourceReference>,
+        templates: &mut BTreeMap<String, TemplateSourceReference>,
+        subsystems: &mut BTreeMap<String, SubsystemSourceReference>,
+    ) {
+        self.retain_live(modules);
+        self.retain_live(forms);
+        self.retain_live(subsystems);
+        if !self.unclaimed.is_empty() && self.uncertainty.is_none() {
+            templates.retain(|id, template| template.orphaned || !self.contains_row(id));
+        }
+    }
+}
+
 impl DumpRowContext<'_> {
     // ConfigDumpInfo names both the header group and the fixed alias
     // even when a reduced update has no application module to index.
@@ -3093,6 +3178,19 @@ impl DumpRowContext<'_> {
             return;
         }
         let id = row.file_name.as_str();
+        let owner = id.split_once('.').map_or(id, |(owner, _)| owner);
+        if templates
+            .get(owner)
+            .is_some_and(|template| template.orphaned)
+        {
+            row.no_file_kind = Some("OrphanCommonTemplate");
+            return;
+        }
+        if self.orphans.contains_row(id) {
+            row.omission_identity = Some(self.row_identity(id));
+            row.warning = Some(ORPHAN_DESCRIPTOR);
+            return;
+        }
         if row.module_text_path.is_none() {
             if cf_service_kind(id, source).is_some()
                 || (matches!(source, SourceOrigin::FullInfobase) && cf_dynamic_alias(id))
@@ -3102,7 +3200,7 @@ impl DumpRowContext<'_> {
             row.omission_identity = Some(self.row_identity(id));
             let diagnosis = diagnostics.get(id).map(String::as_str);
             let miss = discovery.get(id).map(String::as_str);
-            self.classify_omission(row, source, templates, diagnosis, miss);
+            self.classify_omission(row, source, diagnosis, miss);
         } else if !dumped.source_assets.affected_assets.is_empty() {
             row.omission_identity = Some(self.row_identity(id));
         }
@@ -3114,7 +3212,6 @@ impl DumpRowContext<'_> {
         &self,
         row: &mut MssqlDumpRowManifest,
         source: SourceOrigin<'_>,
-        templates: &BTreeMap<String, TemplateSourceReference>,
         diagnostic: Option<&str>,
         discovery: Option<&str>,
     ) {
@@ -3124,13 +3221,6 @@ impl DumpRowContext<'_> {
         let (owner, suffix) = id
             .split_once('.')
             .map_or((id, None), |(base, suffix)| (base, Some(suffix)));
-        if templates
-            .get(owner)
-            .is_some_and(|template| template.orphaned)
-        {
-            row.no_file_kind = Some("OrphanCommonTemplate");
-            return;
-        }
         let root = self
             .model_export
             .and_then(model_export::ModelExport::configuration_id);
@@ -3140,19 +3230,6 @@ impl DumpRowContext<'_> {
         let eds = self
             .eds_export
             .and_then(|index| index.reference_name(owner));
-        // A stale descriptor can identify the kind of every companion
-        // without making any of them reachable from this configuration.
-        let orphan = declared.is_none()
-            && eds.is_none()
-            && !self.is_configuration_group(owner)
-            && self
-                .metadata_texts_by_file_name
-                .get(owner)
-                .is_some_and(|row| row.header.is_some());
-        if root.is_some() && orphan {
-            row.warning = Some(ORPHAN_DESCRIPTOR);
-            return;
-        }
         let kind = self.owner_kind(owner);
         if let Some(message) = diagnostic {
             row.omission_failure = Some(message.to_owned());
@@ -3178,15 +3255,15 @@ impl DumpRowContext<'_> {
             if root.is_none() && !external {
                 return;
             }
-            row.warning = Some(if orphan {
-                ORPHAN_DESCRIPTOR
-            } else if (root == Some(owner) || self.is_configuration_group(owner))
-                && suffix.is_some_and(|id| is_uuid_like_ascii(id.as_bytes()))
-            {
-                UNRESOLVED_PARENT_BODY
-            } else {
-                UNKNOWN_STORAGE_ROW
-            });
+            row.warning = Some(
+                if (root == Some(owner) || self.is_configuration_group(owner))
+                    && suffix.is_some_and(|id| is_uuid_like_ascii(id.as_bytes()))
+                {
+                    UNRESOLVED_PARENT_BODY
+                } else {
+                    UNKNOWN_STORAGE_ROW
+                },
+            );
         }
     }
 
@@ -3218,7 +3295,10 @@ impl DumpRowContext<'_> {
                     .map(|h| h.name.as_str())
             })
             .unwrap_or("unknown");
-        format!("kind={kind} name={name}")
+        match self.orphans.uncertainty_for(id) {
+            Some(reason) => format!("kind={kind} name={name} ownership unknown ({reason})"),
+            None => format!("kind={kind} name={name}"),
+        }
     }
 }
 
@@ -3747,6 +3827,7 @@ fn export_empty_dcs_picture_spelling() -> ibcmd_schema::dcs_picture_values::Empt
 
 struct DumpRowContext<'a> {
     fail_on_model_fallback: bool,
+    orphans: &'a OrphanDescriptors,
     /// `--model-export`: descriptors of the modelled kinds go through it.
     model_export: Option<&'a model_export::ModelExport>,
     /// Asset readers also see positive identities on routes without a full model.
@@ -4024,22 +4105,55 @@ fn dump_table_rows_with_options_mode(
     if let Some(eds) = &eds_export {
         eds.take_rendering_from(&mut descriptor_inputs);
     }
-    let mut sources = eds_export::SourceRows::new(metadata_texts, eds_export.as_ref());
+    let configuration_module_groups =
+        configuration_module_groups(&file_names_owned, metadata_texts);
+    let active_extension = extension::active();
+    let model_plan = extract_metadata_xml.then(|| {
+        model_export::ModelPlan::from_rows(
+            &rows,
+            metadata_texts,
+            source_version,
+            true,
+            std::mem::take(&mut descriptor_inputs),
+            (inventory_verified && active_extension.is_none()).then_some(&file_names_owned),
+        )
+    });
+    // Detached entries can be a subset. A standalone extension has its own
+    // manifest and runs with the extension context active.
+    let detached = matches!(source, SourceOrigin::Standalone) && active_extension.is_none();
+    let orphans = OrphanDescriptors::from_plan(
+        model_plan.as_ref().filter(|_| !detached),
+        metadata_texts,
+        eds_export.as_ref(),
+    );
+    let inputs = model_plan
+        .as_ref()
+        .map_or(&descriptor_inputs, |plan| &plan.inputs);
+    let mut sources =
+        eds_export::SourceRows::new(metadata_texts, eds_export.as_ref()).with_orphans(&orphans);
     let refs_for_standalone =
         extract_metadata_xml || needs_standalone_refs || needs_source_layout_refs;
     if refs_for_standalone || extract_module_text {
-        sources.prepare_owner_index(&descriptor_inputs);
+        sources.prepare_owner_index(inputs);
     }
     let (
-        (module_text_paths, command_refs),
-        ((metadata_refs, metadata_type_indexes), (form_refs, (template_refs, subsystem_refs))),
+        (mut module_text_paths, command_refs),
+        (
+            (metadata_refs, metadata_type_indexes),
+            (mut form_refs, (mut template_refs, mut subsystem_refs)),
+        ),
     ) = parallel::install(|| {
         rayon::join(
             || {
                 rayon::join(
                     || {
                         if extract_module_text {
-                            module_body_paths_from_texts_with_forms(&rows, &sources, None)
+                            module_body_paths_from_texts_with_forms(
+                                &rows,
+                                &sources,
+                                &configuration_module_groups,
+                                None,
+                            )
                         } else {
                             BTreeMap::new()
                         }
@@ -4095,9 +4209,7 @@ fn dump_table_rows_with_options_mode(
                                     },
                                     || {
                                         if refs_for_standalone {
-                                            build_subsystem_source_reference_index_from_texts(
-                                                metadata_texts,
-                                            )
+                                            build_subsystem_refs_for_rows(&sources)
                                         } else {
                                             BTreeMap::new()
                                         }
@@ -4110,6 +4222,12 @@ fn dump_table_rows_with_options_mode(
             },
         )
     })?;
+    orphans.filter_references(
+        &mut module_text_paths,
+        &mut form_refs,
+        &mut template_refs,
+        &mut subsystem_refs,
+    );
     let mut metadata_type_indexes = metadata_type_indexes;
     if let Some(foreign) = foreign {
         merge_foreign_type_references(&mut metadata_type_indexes, foreign);
@@ -4133,7 +4251,7 @@ fn dump_table_rows_with_options_mode(
         let mut indexes = build_metadata_object_reference_indexes_with_children(
             &sources,
             children,
-            &descriptor_inputs,
+            inputs,
             eds_export.as_ref(),
         );
         if let Some(foreign) = foreign {
@@ -4168,7 +4286,7 @@ fn dump_table_rows_with_options_mode(
             (field_type_refs, type_set_leaves),
             (
                 (information_register_master_dimensions, metadata_field_declarations),
-                (help_refs, body_owners),
+                (help_refs, mut body_owners),
             ),
         ),
     ) = parallel::install(|| {
@@ -4311,6 +4429,7 @@ fn dump_table_rows_with_options_mode(
             },
         )
     })?;
+    orphans.retain_live(&mut body_owners);
     let mut help_refs = help_refs;
     if let Some(owner) = foreign.and_then(|refs| refs.external_help_owner.as_deref()) {
         externalize_help_references(&mut help_refs, owner);
@@ -4328,8 +4447,6 @@ fn dump_table_rows_with_options_mode(
     } else {
         BTreeMap::new()
     };
-    let configuration_module_groups =
-        configuration_module_groups(&file_names_owned, metadata_texts);
     let mut source_assets = source_asset_paths_with_indexes(
         &rows,
         &sources,
@@ -4343,10 +4460,8 @@ fn dump_table_rows_with_options_mode(
         &template_refs,
         &subsystem_refs,
     );
-    let source_asset_diagnostics = build_form_owner_resolution_diagnostics_from_texts(
-        metadata_texts,
-        verified_cf.map(|verified| &verified.common_forms),
-    );
+    let source_asset_diagnostics =
+        form_owner_diagnostics(&sources, verified_cf.map(|verified| &verified.common_forms));
     let rows_by_file_name = rows
         .iter()
         .map(|row| (row.file_name.as_str(), row))
@@ -4381,6 +4496,7 @@ fn dump_table_rows_with_options_mode(
     let mut source_asset_discovery_misses = source_asset_discovery_misses(
         &sources,
         &file_names_owned.iter().map(String::as_str).collect(),
+        &configuration_module_groups,
         &rows_by_file_name,
         &command_refs,
         &metadata_refs,
@@ -4504,6 +4620,9 @@ fn dump_table_rows_with_options_mode(
     // not about the export: both are withheld and named, and everything that
     // claims its path alone is still produced.
     let mut source_asset_diagnostics = source_asset_diagnostics;
+    orphans.retain_live(&mut source_assets);
+    orphans.retain_live(&mut source_asset_diagnostics);
+    orphans.retain_live(&mut source_asset_discovery_misses);
     for (file_name, message) in
         colliding_source_asset_paths(&source_assets, &source_asset_diagnostics)
     {
@@ -4532,17 +4651,8 @@ fn dump_table_rows_with_options_mode(
         }
     }
 
-    let active_extension = extension::active();
     let mut field_rows = Vec::new();
-    let model_export = if extract_metadata_xml {
-        let plan = model_export::ModelPlan::from_rows(
-            &rows,
-            metadata_texts,
-            source_version,
-            true,
-            descriptor_inputs,
-            (inventory_verified && active_extension.is_none()).then_some(&file_names_owned),
-        );
+    let model_export = if let Some(plan) = model_plan {
         if plan.has_descriptors() {
             let predefined_names = plan.predefined_body_file_names();
             if matches!(source, SourceOrigin::CfUpdate(_))
@@ -4630,6 +4740,7 @@ fn dump_table_rows_with_options_mode(
         &asset_files,
     );
     let context = DumpRowContext {
+        orphans: &orphans,
         asset_names: &asset_names,
         output: &output,
         fail_on_model_fallback: model_export.is_some() && model_export::fail_on_fallback(),
@@ -4785,6 +4896,7 @@ fn dump_table_rows_with_options_mode(
             "source_asset_candidate_missing",
         ));
     }
+    orphans.retain_live(&mut metadata_audit.misses);
     for (source_row_id, reason) in &metadata_audit.misses {
         source_asset_completeness.record_affected_reason(source_asset_audit_entry(
             table,
@@ -4874,6 +4986,7 @@ fn dump_table_rows_with_options_mode(
                     ConfigDumpInfoPartialInventoryPolicy::Skip
                 },
                 ConfigDumpInfoInventory {
+                    orphans: &orphans,
                     file_names: &file_names_owned,
                     metadata_texts: &metadata_audit.rows,
                     object_refs: &object_refs,
@@ -4916,6 +5029,7 @@ fn dump_table_rows_with_options_mode(
                 packed_sha1,
                 ConfigDumpInfoPartialInventoryPolicy::Fail,
                 ConfigDumpInfoInventory {
+                    orphans: &orphans,
                     file_names: &file_names_owned,
                     metadata_texts: &metadata_audit.rows,
                     object_refs: &object_refs,
@@ -5021,6 +5135,13 @@ impl ConfigDumpInfoInventory<'_> {
             {
                 continue;
             }
+            if self.orphans.contains_row(id) {
+                let name = names.get(owner).map_or("unknown", String::as_str);
+                warnings.push(format!(
+                    "{ORPHAN_DESCRIPTOR}: skipped by sync [id={id} name={name}]"
+                ));
+                continue;
+            }
             if let Err(error) = config_dump_info::config_dump_top_name(
                 id,
                 names,
@@ -5074,6 +5195,7 @@ fn dump_table_rows_streamed(
     database: &str,
     selected_file_names: &BTreeSet<String>,
     inventory_plan: MssqlExportInventoryPlan,
+    mut current_descriptors: Option<&mut Vec<ConfigRow>>,
     output_dir: &Path,
     replace_output: bool,
     write_binary_rows: bool,
@@ -5697,6 +5819,16 @@ fn dump_table_rows_streamed(
         write_index_rows =
             merge_config_rows_by_file_name(write_index_rows, supplemental_owner_rows.clone());
     }
+    // Keep the header batches, writer and audit scoped to the requested table.
+    // Only the lookup indexes can borrow descriptors from the other table.
+    let complete_ownership =
+        inventory_scope == RootMetadataInventoryScope::Full || current_descriptors.is_some();
+    if let Some(current) =
+        current_descriptors.take_if(|_| inventory_plan.role() == MssqlConfigurationTableRole::Saved)
+        && !headers.is_empty()
+    {
+        metadata_rows = saved_index_rows(std::mem::take(current), metadata_rows);
+    }
     let metadata_texts_started = Instant::now();
     let index_metadata_texts = if !(extract_metadata_xml
         || extract_module_text
@@ -5716,6 +5848,9 @@ fn dump_table_rows_streamed(
     } else {
         Cow::Borrowed(selected_metadata_texts.as_slice())
     };
+    if let Some(current) = current_descriptors {
+        *current = selected_metadata_rows;
+    }
     validate_index_header_revisions(&index_metadata_texts)?;
     timings.prepare_metadata_texts_ms += elapsed_ms(metadata_texts_started);
     if extract_metadata_xml && inventory_scope == RootMetadataInventoryScope::Full {
@@ -5731,7 +5866,8 @@ fn dump_table_rows_streamed(
     // a run that fetched part of it stays legacy.
     let plan_started = Instant::now();
     let plan_cpu = process_cpu_ms();
-    let build_plan = !inventory_only && extract_metadata_xml && broad_metadata_indexes;
+    // Inventory-only reads must resolve the same ownership as the writers.
+    let build_plan = extract_metadata_xml && broad_metadata_indexes;
     // Sync selects rows only after indexing the effective Current table.
     // A check or point read can also have that whole view. Selected headers
     // and a separate ConfigSave cannot rule out omitted rows.
@@ -5766,10 +5902,18 @@ fn dump_table_rows_streamed(
     let inputs = model_plan
         .as_ref()
         .map_or(&descriptor_inputs, |plan| &plan.inputs);
-    let mut eds_export = (extract_metadata_xml && !inventory_only)
+    let mut eds_export = extract_metadata_xml
         .then(|| eds_export::build(&index_metadata_texts, source_version.as_str(), inputs))
         .flatten();
-    let mut sources = eds_export::SourceRows::new(&index_metadata_texts, eds_export.as_ref());
+    let configuration_module_groups =
+        configuration_module_groups(&file_names, &index_metadata_texts);
+    let orphans = OrphanDescriptors::from_plan(
+        model_plan.as_ref().filter(|_| complete_ownership),
+        &index_metadata_texts,
+        eds_export.as_ref(),
+    );
+    let mut sources = eds_export::SourceRows::new(&index_metadata_texts, eds_export.as_ref())
+        .with_orphans(&orphans);
 
     let index_part_started = Instant::now();
     let index_part_cpu = process_cpu_ms();
@@ -5843,7 +5987,7 @@ fn dump_table_rows_streamed(
     if form_refs_complete || need_template_refs || need_object_refs || extract_module_text {
         sources.prepare_owner_index(inputs);
     }
-    let form_refs = if form_refs_complete {
+    let mut form_refs = if form_refs_complete {
         build_form_refs_for_rows(&sources)
     } else {
         BTreeMap::new()
@@ -5852,10 +5996,11 @@ fn dump_table_rows_streamed(
     cpu_add(&mut timings, "prepare.form_refs", index_part_cpu);
     let index_part_started = Instant::now();
     let index_part_cpu = process_cpu_ms();
-    let module_text_paths = if extract_module_text {
+    let mut module_text_paths = if extract_module_text {
         module_body_paths_from_texts_with_forms(
             &write_index_rows,
             &sources,
+            &configuration_module_groups,
             form_refs_complete.then_some(&form_refs),
         )
     } else {
@@ -5865,7 +6010,7 @@ fn dump_table_rows_streamed(
     cpu_add(&mut timings, "prepare.module_paths", index_part_cpu);
     let index_part_started = Instant::now();
     let index_part_cpu = process_cpu_ms();
-    let template_refs = if need_template_refs {
+    let mut template_refs = if need_template_refs {
         build_template_refs_for_rows(&metadata_rows, &sources)
     } else {
         BTreeMap::new()
@@ -5874,14 +6019,20 @@ fn dump_table_rows_streamed(
     cpu_add(&mut timings, "prepare.template_refs", index_part_cpu);
     let index_part_started = Instant::now();
     let index_part_cpu = process_cpu_ms();
-    let subsystem_refs = if (extract_metadata_xml
+    let mut subsystem_refs = if (extract_metadata_xml
         && (source_reference_needs.subsystem_refs || build_selected_local_refs))
         || needs_standalone_refs
     {
-        build_subsystem_source_reference_index_from_texts(&index_metadata_texts)
+        build_subsystem_refs_for_rows(&sources)
     } else {
         BTreeMap::new()
     };
+    orphans.filter_references(
+        &mut module_text_paths,
+        &mut form_refs,
+        &mut template_refs,
+        &mut subsystem_refs,
+    );
     timings.prepare_subsystem_refs_ms += elapsed_ms(index_part_started);
     cpu_add(&mut timings, "prepare.subsystem_refs", index_part_cpu);
     let index_part_started = Instant::now();
@@ -6076,8 +6227,6 @@ fn dump_table_rows_streamed(
     let index_part_started = Instant::now();
     let index_part_cpu = process_cpu_ms();
     let detail_started = PartClock::start();
-    let configuration_module_groups =
-        configuration_module_groups(&file_names, &index_metadata_texts);
     let mut source_assets = source_asset_paths_with_indexes(
         &write_index_rows,
         &sources,
@@ -6132,8 +6281,7 @@ fn dump_table_rows_streamed(
         detail_started,
     );
     let detail_started = PartClock::start();
-    let source_asset_diagnostics =
-        build_form_owner_resolution_diagnostics_from_texts(sources.texts, None);
+    let source_asset_diagnostics = form_owner_diagnostics(&sources, None);
     detail_ms(
         &mut timings,
         "source_assets.form_owner_diagnostics",
@@ -6157,6 +6305,7 @@ fn dump_table_rows_streamed(
     let mut source_asset_discovery_misses = source_asset_discovery_misses(
         selected_sources.as_ref().unwrap_or(&sources),
         &file_names.iter().map(String::as_str).collect(),
+        &configuration_module_groups,
         &write_rows_by_file_name,
         &command_refs,
         &metadata_refs,
@@ -6233,7 +6382,12 @@ fn dump_table_rows_streamed(
     // claims its path alone is still produced.
     let mut source_assets = source_assets;
     let mut source_asset_diagnostics = source_asset_diagnostics;
-    if !selected_file_names.is_empty() {
+    orphans.retain_live(&mut source_assets);
+    orphans.retain_live(&mut source_asset_diagnostics);
+    orphans.retain_live(&mut source_asset_discovery_misses);
+    if !selected_file_names.is_empty()
+        || inventory_plan.role() == MssqlConfigurationTableRole::Saved
+    {
         // Broad indexes supply references, not extra selected candidates.
         source_assets.retain(|name, _| file_names.contains(name));
         source_asset_diagnostics.retain(|name, _| file_names.contains(name));
@@ -6288,6 +6442,7 @@ fn dump_table_rows_streamed(
             VersionsBlobOrigin::MssqlConfigTable,
             ConfigDumpInfoPartialInventoryPolicy::Fail,
             ConfigDumpInfoInventory {
+                orphans: &orphans,
                 file_names: &file_names,
                 metadata_texts: &index_metadata_texts,
                 object_refs: &object_refs,
@@ -6325,7 +6480,7 @@ fn dump_table_rows_streamed(
     let body_indexes_cpu = process_cpu_ms();
     let index_part_started = Instant::now();
     let index_part_cpu = process_cpu_ms();
-    let body_owners = if (extract_metadata_xml
+    let mut body_owners = if (extract_metadata_xml
         && (source_reference_needs.body_owners || build_selected_local_refs))
         || needs_source_layout_refs
     {
@@ -6333,6 +6488,7 @@ fn dump_table_rows_streamed(
     } else {
         BTreeMap::new()
     };
+    orphans.retain_live(&mut body_owners);
     timings.prepare_body_owners_ms += elapsed_ms(index_part_started);
     cpu_add(&mut timings, "prepare.body_owners", index_part_cpu);
     let needs_predefined_item_refs =
@@ -6584,6 +6740,7 @@ fn dump_table_rows_streamed(
                 .context("incremental export requires a verified Config inventory")?;
             let no_emitted_paths = BTreeMap::new();
             let inventory = ConfigDumpInfoInventory {
+                orphans: &orphans,
                 file_names: &file_names,
                 metadata_texts: &index_metadata_texts,
                 object_refs: &object_refs,
@@ -6601,6 +6758,7 @@ fn dump_table_rows_streamed(
             let canonical = canonical_reference_names(&inventory).ok();
             let current = current_config_versions(
                 blob,
+                &orphans,
                 &file_names,
                 canonical.as_ref().unwrap_or(&BTreeMap::new()),
             )?;
@@ -6808,6 +6966,7 @@ fn dump_table_rows_streamed(
         &asset_files,
     );
     let context = DumpRowContext {
+        orphans: &orphans,
         asset_names: &asset_names,
         output: &output,
         fail_on_model_fallback,
@@ -6940,7 +7099,8 @@ fn dump_table_rows_streamed(
         table,
         replace_output,
         write_binary_rows,
-        inflate,
+        // Staged writes create their own folders on publication.
+        inflate && incremental.is_none(),
         extract_module_text,
     )?;
     let mut fetch_batch = |chunk: &[String], timings: &mut MssqlDumpTimingReport| {
@@ -7081,6 +7241,7 @@ fn dump_table_rows_streamed(
         );
     }
     let mut metadata_discovery_misses = selected_metadata_audit.misses.clone();
+    orphans.retain_live(&mut metadata_discovery_misses);
     let mut additional_help_assets = 0;
     if selected_object_export {
         // Streaming discovery has headers for bodies that will be fetched later.
@@ -7195,7 +7356,7 @@ fn dump_table_rows_streamed(
             }
         }
     }
-    if !failed_rows.is_empty() && (!collect_all_source_asset_diagnostics || incremental.is_some()) {
+    if !failed_rows.is_empty() && !collect_all_source_asset_diagnostics {
         let messages = failed_rows
             .iter()
             .map(|row| row.message.as_str())
@@ -7244,6 +7405,7 @@ fn dump_table_rows_streamed(
             VersionsBlobOrigin::MssqlConfigTable,
             ConfigDumpInfoPartialInventoryPolicy::Fail,
             ConfigDumpInfoInventory {
+                orphans: &orphans,
                 file_names: &file_names,
                 metadata_texts: &index_metadata_texts,
                 object_refs: &object_refs,
@@ -7261,6 +7423,7 @@ fn dump_table_rows_streamed(
     }
 
     let removed_files = publication
+        .filter(|_| failed_rows.is_empty())
         .map(|publication| output.publish(publication))
         .transpose()?
         .unwrap_or_default();
@@ -7859,6 +8022,13 @@ fn streamed_metadata_value_owner_file_names(
     }
 }
 
+/// ConfigSave contains changes. A saved descriptor supersedes the current
+/// one, but an unchanged owner (including the root) still supplies its list.
+fn saved_index_rows(mut current: Vec<ConfigRow>, saved: Vec<ConfigRow>) -> Vec<ConfigRow> {
+    current.retain(|row| is_uuid_text(&row.file_name));
+    merge_config_rows_by_file_name(current, saved)
+}
+
 fn merge_config_rows_by_file_name(
     mut left: Vec<ConfigRow>,
     right: Vec<ConfigRow>,
@@ -7997,7 +8167,10 @@ fn dump_table_row_bytes(
         None
     };
 
-    let static_source_asset = context.source_assets.get(file_name);
+    // Keep raw inspection output, but never render a detached descriptor or
+    // any part of its body (a form row can produce both XML and a module).
+    let orphan = context.orphans.contains_row(file_name);
+    let static_source_asset = context.source_assets.get(file_name).filter(|_| !orphan);
     let parsed_form_body = if matches!(
         static_source_asset.map(|asset| &asset.kind),
         Some(SourceAssetKind::Form { .. })
@@ -8023,7 +8196,7 @@ fn dump_table_row_bytes(
     let mut metadata_xml_diagnostic = None;
     let mut model_row = false;
     let mut model_fallback = None;
-    let metadata_xml_relative = if context.extract_metadata_xml {
+    let metadata_xml_relative = if context.extract_metadata_xml && !orphan {
         let started = Instant::now();
         let eds = eds_export::extract_eds_row(context.eds_export, file_name, bytes)?;
         let modelled = context
@@ -8218,7 +8391,7 @@ fn dump_table_row_bytes(
     let mut emitted_help = false;
     let mut no_file_kind = None;
     let mut source_assets = SourceAssetCompletenessReport::default();
-    let source_asset_relative = if metadata_xml_relative.is_none() {
+    let source_asset_relative = if metadata_xml_relative.is_none() && !orphan {
         let started = Instant::now();
         let dynamic_asset;
         let asset = match context.source_assets.get(file_name) {
@@ -8359,7 +8532,7 @@ fn dump_table_row_bytes(
     let mut module_text_rows = 0;
     // A decoded descriptor cannot also be a BSL container. Its module body
     // has a separate storage row, which still follows the normal path.
-    let module_text_relative = if context.extract_module_text && !model_row {
+    let module_text_relative = if context.extract_module_text && !model_row && !orphan {
         let started = Instant::now();
         let module_text = match unpack_module_blob_text(bytes) {
             Ok(text) => Some(text),
@@ -11051,7 +11224,9 @@ fn push_flowchart_connection_end_xml(
 fn module_body_paths(rows: &[ConfigRow]) -> BTreeMap<String, PathBuf> {
     let metadata_texts = build_metadata_text_rows(rows);
     let sources = eds_export::SourceRows::new(&metadata_texts, None);
-    module_body_paths_from_texts_with_forms(rows, &sources, None)
+    let names = rows.iter().map(|row| row.file_name.clone()).collect();
+    let groups = configuration_module_groups(&names, &metadata_texts);
+    module_body_paths_from_texts_with_forms(rows, &sources, &groups, None)
 }
 
 /// [`module_body_paths`], reading `form_refs` when the caller
@@ -11059,6 +11234,7 @@ fn module_body_paths(rows: &[ConfigRow]) -> BTreeMap<String, PathBuf> {
 fn module_body_paths_from_texts_with_forms(
     rows: &[ConfigRow],
     sources: &eds_export::SourceRows<'_>,
+    configuration_groups: &BTreeSet<String>,
     form_refs: Option<&BTreeMap<String, FormSourceReference>>,
 ) -> BTreeMap<String, PathBuf> {
     let metadata_texts = sources.texts;
@@ -11066,17 +11242,9 @@ fn module_body_paths_from_texts_with_forms(
         .iter()
         .map(|row| row.file_name.as_str())
         .collect::<BTreeSet<_>>();
-    let mut paths = configuration_module_body_paths(&file_names);
-    // An extension keeps only the root modules it extends, never the full set
-    // the file-name heuristic above recognises; its configuration row names
-    // the header they hang off (ИТК: `<header>.6` alone).
-    for row in metadata_texts {
-        if let Some(header_uuid) = parse_configuration_header_uuid(&row.text) {
-            paths.extend(configuration_module_body_paths_of(
-                &header_uuid,
-                &file_names,
-            ));
-        }
+    let mut paths = BTreeMap::new();
+    for group in configuration_groups {
+        paths.extend(configuration_module_body_paths_of(group, &file_names));
     }
 
     // Read in parallel, added in row order.
@@ -11116,34 +11284,6 @@ fn module_body_paths_from_texts_with_forms(
                 );
             }
         }
-    }
-
-    paths
-}
-
-fn configuration_module_body_paths(file_names: &BTreeSet<&str>) -> BTreeMap<String, PathBuf> {
-    let mut suffixes_by_id = BTreeMap::<&str, BTreeSet<&str>>::new();
-    for file_name in file_names {
-        let Some((metadata_id, suffix)) = file_name.rsplit_once('.') else {
-            continue;
-        };
-        if metadata_id.is_empty() {
-            continue;
-        }
-        suffixes_by_id
-            .entry(metadata_id)
-            .or_default()
-            .insert(suffix);
-    }
-
-    let mut paths = BTreeMap::new();
-    for (metadata_id, suffixes) in suffixes_by_id {
-        if file_names.contains(metadata_id)
-            || !is_configuration_module_group(metadata_id, &suffixes)
-        {
-            continue;
-        }
-        paths.extend(configuration_module_body_paths_of(metadata_id, file_names));
     }
 
     paths
@@ -11200,7 +11340,7 @@ fn is_configuration_module_group(owner: &str, suffixes: &BTreeSet<&str>) -> bool
                 .configuration_routes()
                 .any(|route| suffixes.contains(route.suffix().trim_start_matches('.')));
     }
-    // The configuration's own `Ext` bodies hang off the one id that has no
+    // For a rootless selection only, look for a group that has no
     // row of its own, and a configuration need not have every module: the
     // DMIL, ISL and mon configurations have no external connection module
     // (their splash and main section pictures went unwritten while all four
@@ -11850,6 +11990,19 @@ fn build_metadata_type_index_from_texts(rows: &[MetadataTextRow]) -> BTreeMap<St
 }
 
 fn build_metadata_type_indexes_from_texts(rows: &[MetadataTextRow]) -> MetadataTypeIndexes {
+    build_metadata_type_indexes_with_warnings(rows, |_| {})
+}
+
+// Base owners are not rendered during extension export, so a rejected layout
+// would otherwise leave no diagnostic explaining the missing type names.
+fn build_extension_type_indexes(rows: &[MetadataTextRow]) -> MetadataTypeIndexes {
+    build_metadata_type_indexes_with_warnings(rows, |message| eprintln!("{message}"))
+}
+
+fn build_metadata_type_indexes_with_warnings(
+    rows: &[MetadataTextRow],
+    mut warn: impl FnMut(String),
+) -> MetadataTypeIndexes {
     let mut indexes = MetadataTypeIndexes::default();
     let recalculation_refs = build_calculation_recalculation_reference_index(rows);
     for (type_id, qname) in DCS_BUILTIN_REFERENCE_TYPE_SETS {
@@ -11863,17 +12016,22 @@ fn build_metadata_type_indexes_from_texts(rows: &[MetadataTextRow]) -> MetadataT
     // Each row's generated types read in parallel, merged in row order (which
     // type id a collision keeps depends on it).
     let per_row = |row: &MetadataTextRow| {
-        recalculation_refs
+        let mut warning = None;
+        let entries = recalculation_refs
             .get(&row.file_name)
             .and_then(|recalculation_ref| {
                 parse_indexed_recalculation_generated_types_from_text(row, recalculation_ref)
             })
-            .or_else(|| parse_indexed_generated_types_from_text(row))
-            .or_else(|| parse_indexed_generated_types_from_source_xml_text(&row.text))
+            .or_else(|| read_indexed_generated_types(row, |message| warning = Some(message)))
+            .or_else(|| parse_indexed_generated_types_from_source_xml_text(&row.text));
+        (entries, warning)
     };
     let found = parallel::install(|| rows.par_iter().map(per_row).collect::<Vec<_>>())
         .unwrap_or_else(|_| rows.iter().map(per_row).collect());
-    for entries in found {
+    for (entries, warning) in found {
+        if let Some(message) = warning {
+            warn(message);
+        }
         let Some(entries) = entries else { continue };
         for entry in entries {
             let type_id = entry.type_id.to_ascii_lowercase();
@@ -11930,13 +12088,32 @@ fn parse_generated_type_entries_from_text(row: &MetadataTextRow) -> Option<Vec<(
 fn parse_indexed_generated_types_from_text(
     row: &MetadataTextRow,
 ) -> Option<Vec<IndexedGeneratedType>> {
+    read_indexed_generated_types(row, |_| {})
+}
+
+fn read_indexed_generated_types(
+    row: &MetadataTextRow,
+    warn: impl FnOnce(String),
+) -> Option<Vec<IndexedGeneratedType>> {
     let text = row.text.as_str();
     let header = row.header.as_ref()?;
     let root_fields = split_1c_braced_fields(text, 0)?;
     let object_text = *root_fields.get(1)?;
     let fields = split_1c_braced_fields(object_text, 0)?;
-    let mut entries =
-        generated_types::index_owner(row, &root_fields, &fields, header).unwrap_or_default();
+    let Some(mut entries) = generated_types::index_owner(row, &root_fields, &fields, header) else {
+        if let (Some(kind), Some(code)) = (row.kind.as_deref(), row.object_code)
+            && ibcmd_format_schema::generated_types::OWNERS
+                .iter()
+                .any(|owner| owner.kind.xml_name() == kind)
+        {
+            warn(format!(
+                "warning: {kind}.{}: cannot index generated types for owner revision {code} ({} fields)",
+                header.name,
+                fields.len()
+            ));
+        }
+        return Some(Vec::new());
+    };
     push_indexed_tabular_section_generated_types(&mut entries, text, &header.name);
 
     Some(entries)
