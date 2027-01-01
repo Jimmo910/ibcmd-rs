@@ -821,6 +821,13 @@ mod measured_slots {
         if name == form_slots::patch_xml::MASK {
             return Ok(format_1c_string(&item.scalars[name]));
         }
+        if let Some(raw) = item.scalars.get(name) {
+            anyhow::ensure!(
+                form_slots::measured_number(&item.tag, name, raw),
+                "unmeasured {}.{name} value {raw}",
+                item.tag
+            );
+        }
         match form_slots::kind(name) {
             Kind::Localized => Ok(format_form_title_value(&item.warning_on_edit)),
             Kind::FooterBackColor => native_scalar_color(item, name, source),
@@ -1397,6 +1404,7 @@ mod measured_slots {
         }
         if spec.wire_mappings.is_empty()
             && form_slots::kind(name) == Kind::Number
+            && form_slots::measured_number(&item.tag, name, value)
             && let Ok(number) = value.parse::<u32>()
         {
             return Ok(Some(number.to_string()));

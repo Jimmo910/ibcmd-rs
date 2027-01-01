@@ -144,6 +144,90 @@ pub fn property(tag: &str, name: &str) -> Option<&'static Property> {
     oracle().controls.get(tag)?.get(name)
 }
 
+/// Storage admission includes the typed properties too. Even a code whose
+/// XML spelling is omitted or normalized must be a known wire value.
+pub fn storage_bindings(tag: &str) -> impl Iterator<Item = (&'static str, &'static Property)> {
+    oracle()
+        .controls
+        .get(tag)
+        .into_iter()
+        .flatten()
+        .map(|(name, spec)| (name.as_str(), spec))
+}
+
+impl Property {
+    pub fn admits_code(&self, tag: &str, name: &str, member: usize, value: &str) -> bool {
+        let matches = |codes: &[String]| codes.get(member).is_some_and(|code| code == value);
+        matches(&self.control_wire)
+            || self.wire_mappings.values().any(|codes| matches(codes))
+            // The wide group reader knows a further HorizontalIfPossible
+            // spelling in the last of the three orientation members.
+            || matches!((tag, name, member, value), ("UsualGroup", "Group", 2, "4"))
+            // The typed readers also know the implicit edit mode, a true
+            // checkbox and the defaults inside an active multiple-value bag.
+            || matches!(
+                (name, value),
+                ("EditMode" | "ThreeState", "1")
+                    | ("ShowCheckBoxesInDropList" | "MultipleValuesHyperlink", "2")
+                    | (
+                        "AllowInputEmptyMultipleValues"
+                            | "AllowMultipleValuesDuplicates"
+                            | "MultipleValuePictureSize"
+                            | "MultipleValuePictureShape",
+                        "0"
+                    )
+            )
+    }
+
+    /// Structured properties filled by the matrix need the whole tuple,
+    /// including the unset form, before projection can drop that default.
+    pub fn structured_path(&self, tag: &str, name: &str) -> Option<&[usize]> {
+        if (supplemental(tag, name) || shared_property(tag, name) || tag == "PeriodField")
+            && matches!(
+                kind(name),
+                Kind::FooterBackColor
+                    | Kind::Color
+                    | Kind::TitleFont
+                    | Kind::Font
+                    | Kind::Title
+                    | Kind::ToolTip
+                    | Kind::HeaderFormat
+                    | Kind::Localized
+            )
+        {
+            self.path()
+        } else {
+            None
+        }
+    }
+}
+
+/// Numeric contrasts for formerly fixed members. Existing typed extents
+/// (including the progress bar's minimum) retain their own number grammar.
+pub fn measured_number(tag: &str, name: &str, value: &str) -> bool {
+    match (tag, name) {
+        ("PictureField", "ImageScale") => matches!(value, "100" | "101" | "102"),
+        (_, "MinWidth") if tag != "ProgressBarField" => matches!(value, "0" | "1" | "2"),
+        (
+            "CalendarField"
+            | "FormattedDocumentField"
+            | "SearchControlAddition"
+            | "ViewStatusAddition",
+            "MaxWidth",
+        )
+        | ("TrackBarField", "MaxHeight") => matches!(value, "0" | "1" | "2"),
+        _ => true,
+    }
+}
+
+/// The oracle root has no extra pairs or optional trailer records.
+pub fn root_slot(index: usize, trailer_start: usize, optional: usize) -> usize {
+    match index {
+        29.. => trailer_start + optional + (index - 26),
+        _ => index,
+    }
+}
+
 /// Properties still constant in the base record templates. The original
 /// codecs retain their typed values and layout-specific omission rules.
 /// Only these properties may overlay a template or extend its XML output.

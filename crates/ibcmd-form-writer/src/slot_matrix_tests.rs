@@ -776,6 +776,196 @@ fn enclose(record: String, xml: String, parent: &str, id: &str) -> Result<(Strin
 }
 
 #[test]
+fn every_matrix_control_refuses_unknown_stored_codes_and_bag_revisions() -> Result<()> {
+    let data: serde_json::Value = serde_json::from_str(include_str!(
+        "../../ibcmd-schema/data/form-oracle-slots-8.3.27.2214.json"
+    ))?;
+    for (tag, entries) in data["controls"].as_object().unwrap() {
+        let source = if tag == "Form" {
+            form(tag, "Width", "<Width>1</Width>")
+        } else {
+            form(tag, "Visible", "<Visible>false</Visible>")
+        };
+        let body = compile_native_form_body_through(source.as_bytes(), None, None, None)?;
+        let parsed = parse_form_body_plain(&body).with_context(|| tag.clone())?;
+        let record = if tag == "Form" {
+            parsed.layout.as_str()
+        } else {
+            only_child(&parsed.layout)?
+        };
+        let physical = |slot| -> Result<usize> {
+            Ok(if tag == "Table" {
+                slot + scan_braced_fields(record, 0)?.len() - 99
+            } else {
+                slot
+            })
+        };
+        let reject = |slot: usize, index: Option<usize>, value: &str| -> Result<()> {
+            let mut changed = record.to_owned();
+            let mut location = format!("{tag}[{slot}]");
+            if let Some(index) = index {
+                let mut options = at(record, &[slot])?.to_owned();
+                replace_braced_field(&mut options, index, value)?;
+                replace_braced_field(&mut changed, slot, &options)?;
+                location.push_str(&format!("[{index}]"));
+            } else {
+                replace_braced_field(&mut changed, slot, value)?;
+            }
+            let changed = body.replacen(record, &changed, 1);
+            assert_ne!(changed, body, "{location}");
+            let error = parse_form_body_plain(&changed).expect_err(&location);
+            assert!(
+                error.to_string().contains(&location),
+                "{location}: {error:#}"
+            );
+            Ok(())
+        };
+        let flag = if tag == "Form" {
+            "AutoTitle"
+        } else {
+            "Visible"
+        };
+        let slot = entries[flag]["slot_access"][0][0].as_u64().unwrap() as usize;
+        reject(physical(slot)?, None, "9")?;
+        reject(physical(slot)?, None, "{1,0}")?;
+        let bag = match tag.as_str() {
+            "Form" | "Button" | "Table" => None,
+            "LabelDecoration" | "PictureDecoration" => Some(18),
+            _ if tag.ends_with("Field") => Some(39),
+            _ if tag.ends_with("Addition") => Some(13),
+            _ => Some(20),
+        };
+        if let Some(slot) = bag {
+            reject(slot, Some(0), "99")?;
+        }
+        if tag == "InputField" {
+            reject(39, Some(57), "9")?;
+            reject(39, Some(60), "7")?;
+            reject(39, Some(63), "20")?;
+            reject(35, None, "{3,9,{0}}")?;
+        }
+        if tag == "SearchControlAddition" {
+            reject(13, Some(5), "{99,3,0,1,100}")?;
+        }
+        if tag == "UsualGroup" {
+            let mut options = at(record, &[20])?.to_owned();
+            replace_braced_field(&mut options, 27, "4")?;
+            let mut legacy = record.to_owned();
+            replace_braced_field(&mut legacy, 20, &options)?;
+            parse_form_body_plain(&body.replacen(record, &legacy, 1))?;
+            reject(20, Some(27), "5")?;
+        }
+        if let Some(path) = entries["MinWidth"]["slot_access"][0].as_array() {
+            let slot = physical(path[0].as_u64().unwrap() as usize)?;
+            let index = path.get(1).map(|n| n.as_u64().unwrap() as usize);
+            if tag != "ProgressBarField" {
+                reject(slot, index, "17")?;
+            }
+            reject(slot, index, "{1,0}")?;
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn counted_properties_refuse_a_foreign_type_or_code_at_the_measured_key() -> Result<()> {
+    use ibcmd_form_body::form_body::{
+        DetailedFormBodyExtraction, FormSchemaWriteError,
+        extract_form_body_xml_from_body_detailed_timed,
+    };
+    for (tag, name, value, count, key, bad) in [
+        (
+            "Form",
+            "UseForFoldersAndItems",
+            "Folders",
+            18,
+            "0",
+            r#"{"B",1}"#,
+        ),
+        ("Table", "AutoRefresh", "true", 54, "5", r#"{"B",2}"#),
+    ] {
+        let source = form(tag, name, &element(name, value));
+        let body = compile_native_form_body_through(source.as_bytes(), None, None, None)?;
+        let parsed = parse_form_body_plain(&body)?;
+        let record = if tag == "Form" {
+            parsed.layout.as_str()
+        } else {
+            only_child(&parsed.layout)?
+        };
+        let pairs = at(record, &[count])?.parse::<usize>()?;
+        let index = (count + 1..count + 1 + pairs * 2)
+            .step_by(2)
+            .find(|&slot| at(record, &[slot]).ok() == Some(key))
+            .context("missing property in the native bag")?;
+        let mut changed = record.to_owned();
+        replace_braced_field(&mut changed, index + 1, bad)?;
+        let stored = body.replacen(record, &changed, 1);
+        let reason = if tag == "Form" {
+            // Patching can inspect the raw root. XML export must refuse it.
+            let parsed = parse_form_body_plain(&stored)?;
+            let result = extract_form_body_xml_from_body_detailed_timed(
+                &parsed,
+                &FormParseContext::new(
+                    &Default::default(),
+                    &Default::default(),
+                    &Default::default(),
+                    &Default::default(),
+                    &Default::default(),
+                    &Default::default(),
+                    &Default::default(),
+                    None,
+                    None,
+                ),
+                None,
+                None,
+            );
+            let Some(DetailedFormBodyExtraction::Rejected {
+                error: FormSchemaWriteError::UnmeasuredRootProperty { reason },
+                ..
+            }) = result
+            else {
+                anyhow::bail!("expected root property refusal")
+            };
+            reason
+        } else {
+            parse_form_body_plain(&stored).unwrap_err().to_string()
+        };
+        assert!(
+            reason.contains(&format!("{tag}[{count}].{key}")),
+            "{reason}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn implicit_and_typed_codes_survive_but_unknown_editor_codes_refuse() -> Result<()> {
+    for (tag, name, value, index, expected) in [
+        ("CheckBoxField", "ThreeState", "true", 1, "1"),
+        ("ProgressBarField", "MinWidth", "5", 13, "5"),
+        ("InputField", "Width", "42", 2, "42"),
+    ] {
+        let source = form(tag, name, &element(name, value));
+        let body = compile_native_form_body_through(source.as_bytes(), None, None, None)?;
+        let parsed = parse_form_body_plain(&body)?;
+        assert_eq!(at(only_child(&parsed.layout)?, &[39, index])?, expected);
+    }
+    let xml = list_form(&element("MultipleValuePictureDataPath", "Rows.Picture"));
+    let body = compile_native_form_body_through(xml.as_bytes(), None, None, None)?;
+    let parsed = parse_form_body_plain(&body)?;
+    let child = only_child(&parsed.layout)?;
+    let editor = at(child, &[39, 62])?;
+    let mut changed = editor.to_owned();
+    replace_braced_field(&mut changed, 19, "8")?;
+    let error = parse_form_body_plain(&body.replacen(editor, &changed, 1)).unwrap_err();
+    assert!(
+        error.to_string().contains("InputField[39][62][19]"),
+        "{error:#}"
+    );
+    Ok(())
+}
+
+#[test]
 fn every_matrix_control_keeps_its_bytes_and_changes_only_visibility_at_each_depth() -> Result<()> {
     let data: serde_json::Value = serde_json::from_str(include_str!(
         "../../ibcmd-schema/data/form-oracle-slots-8.3.27.2214.json"

@@ -758,6 +758,14 @@ fn extract_form_body_xml_from_body_detailed_single(
     let numbered_layout = with_unidentified_form_items_numbered(&body.layout);
     let form_fields =
         split_1c_braced_fields(numbered_layout.as_deref().unwrap_or(&body.layout), 0)?;
+    if let Err(error) = crate::blob::stored_slots::root_entries(&form_fields) {
+        return Some(DetailedFormBodyExtraction::Rejected {
+            diagnostics: Vec::new(),
+            error: FormSchemaWriteError::UnmeasuredRootProperty {
+                reason: error.to_string(),
+            },
+        });
+    }
     if let Some(timings) = timings.as_deref_mut() {
         timings.source_asset_form_split_cpu_ms += elapsed_ms(started);
     }
@@ -2766,6 +2774,9 @@ pub(super) type CanonicalFormChoiceParameterCluster = FormChoiceParameterCluster
 #[derive(Debug, Clone, Eq, PartialEq)]
 pub enum FormSchemaWriteError {
     InvalidControlXml,
+    UnmeasuredRootProperty {
+        reason: String,
+    },
     UnresolvedReferenceMember {
         item_id: String,
     },
