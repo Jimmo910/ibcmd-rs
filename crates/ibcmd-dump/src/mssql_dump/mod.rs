@@ -3642,6 +3642,13 @@ fn export_direct_storage_rows_to_source(
             );
             if entry.outputs.is_empty() {
                 entry.no_file_kind = no_file_kind.or(service);
+                entry.message = match no_file_kind {
+                    Some(EMPTY_HELP) => Some("Help has no pages".to_owned()),
+                    Some(EMPTY_COMMAND_INTERFACE) => Some("Command interface is empty".to_owned()),
+                    Some(EMPTY_PREDEFINED_DATA) => Some("Predefined data has no items".to_owned()),
+                    Some(EMPTY_AGGREGATES) => Some("Aggregates table has no rows".to_owned()),
+                    _ => None,
+                };
             }
             if let Some(row) = row
                 && let Some(code) = row.warning
@@ -4858,9 +4865,11 @@ fn dump_table_rows_with_options_mode(
             .map(String::as_str)
             == Some(ACCUMULATION_REGISTER_AGGREGATES_EMPTY)
         {
-            dumped.manifest.no_file_kind = Some("EmptyAggregates");
-            source_asset_discovery_misses.remove(&row.file_name);
+            dumped.manifest.no_file_kind = Some(EMPTY_AGGREGATES);
         }
+        dumped
+            .manifest
+            .reconcile_empty_body(&mut source_asset_discovery_misses);
         if continue_on_row_error {
             context.account_source_row(
                 &mut dumped,
@@ -7176,6 +7185,9 @@ fn dump_table_rows_streamed(
             cpu_add(&mut timings, "process_rows", process_cpu);
             for dumped in dumped_rows? {
                 let mut dumped = dumped?;
+                dumped
+                    .manifest
+                    .reconcile_empty_body(&mut source_asset_discovery_misses);
                 // Both tables report skipped descriptors even when the combined
                 // export has no checkpoint. Keep failure gates checkpoint-only.
                 if generate_config_dump_info
@@ -8436,7 +8448,8 @@ fn dump_table_row_bytes(
                 let (emitted, primary_path, form_diagnostics, typed_rejection) = match written {
                     WrittenSourceAsset::NativeOmission(kind) => {
                         no_file_kind = Some(kind);
-                        source_assets.native_omitted += 1;
+                        // Only indexed assets contribute to the expected count.
+                        source_assets.native_omitted += usize::from(static_source_asset.is_some());
                         (None, asset.primary_path.clone(), Vec::new(), None)
                     }
                     WrittenSourceAsset::Emitted {
@@ -8532,11 +8545,8 @@ fn dump_table_row_bytes(
                 emitted.then_some(asset_path)
             }
             None => {
-                // Streamed discovery has only headers. Only the actual
-                // payload can prove the native empty-aggregate omission.
-                if empty_aggregate_body(context, file_name, bytes) {
-                    no_file_kind = Some("EmptyAggregates");
-                }
+                // Discovery may have only a header or no renderable asset.
+                no_file_kind = empty_body_kind(context, file_name, bytes);
                 timings.source_asset_cpu_ms += elapsed_ms(started);
                 None
             }
@@ -11476,6 +11486,10 @@ fn nested_command_headers_for_owner_from_text(
     text: &str,
     owner_uuid: &str,
 ) -> Vec<MetadataHeader> {
+    // Queue has no commands. A revision alone cannot override its collection roles.
+    if owner_kind == ibcmd_format_schema::queue::KIND {
+        return Vec::new();
+    }
     nested_headers_with_offsets_from_text(text, owner_uuid, |marker_start| {
         // A command entry comes in two shapes. The long one wraps its payload
         // in `{9, …}` and its header in `{3, …}`; the short one uses `{8, …}`
