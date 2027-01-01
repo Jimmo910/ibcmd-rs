@@ -445,7 +445,6 @@ jobs:
   offline-full:
     if: github.event_name != 'pull_request'
     name: Full offline matrix (${{ matrix.name }}, ${{ matrix.part }})
-    needs: [spec, quality]
     runs-on: ${{ vars.USE_SELF_HOSTED_RUNNERS == 'true' && matrix.os == 'windows-latest' && fromJSON('["self-hosted", "windows", "x64", "fast-win"]') || matrix.os }}
     strategy:
       fail-fast: false
