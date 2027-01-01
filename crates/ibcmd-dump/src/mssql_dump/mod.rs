@@ -48,7 +48,9 @@ use ibcmd_1c_vocab::{
     role_right_name, role_right_uuid,
 };
 use ibcmd_cf::archive::PackedCfArchive;
-use ibcmd_cf::export::{StorageExportEntryReport, StorageExportPlan, StorageExportReport};
+use ibcmd_cf::export::{
+    StorageExportDisposition, StorageExportEntryReport, StorageExportPlan, StorageExportReport,
+};
 use ibcmd_core::artifact::ProfileId;
 use ibcmd_core::diagnostic::MetadataSourceFailureClass;
 use ibcmd_core::family::FamilyId;
@@ -143,6 +145,8 @@ mod form_extension;
 pub use refs::constant_row_always_used;
 mod eds_export;
 mod forms;
+#[cfg(test)]
+mod generated_type_tests;
 pub use forms::{DeclaredFormType, declared_form_type_for_dependency_scan};
 pub mod help_audit;
 pub mod incremental;
@@ -258,8 +262,8 @@ pub use source_asset_diagnostics::{
 /// the inverse of and checks every page against.
 #[doc(hidden)]
 pub use source_assets::{
-    help_link_marker_is_anchor, help_standard_picture_negative_index, normalize_help_html,
-    rewrite_help_links,
+    help_link_marker_is_anchor, help_standard_picture_negative_index,
+    multiple_parent_configurations, normalize_help_html, rewrite_help_links,
 };
 
 pub(crate) use form_body::FormItemTraceSink;
@@ -345,6 +349,8 @@ const WEB_SERVICE_PARAMETER_COLLECTION_UUID: &str = "b78a00b2-2260-4ef5-a70c-178
 
 #[derive(Debug, Serialize, Deserialize)]
 pub struct MssqlDumpConfigReport {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
     pub database: String,
     pub output_dir: PathBuf,
     pub tables: Vec<MssqlDumpedTableReport>,
@@ -587,6 +593,14 @@ impl SourceAssetCompletenessReport {
             bail!("source asset completeness proof is scoped, not full");
         }
         if !self.candidate_set_complete {
+            if let Some(entry) = self.affected_assets.first() {
+                bail!(
+                    "source asset candidate set is incomplete: first affected {} row {} ({})",
+                    entry.table,
+                    entry.source_row_id,
+                    entry.code
+                );
+            }
             bail!("source asset candidate set is incomplete");
         }
         let first = self
@@ -594,9 +608,10 @@ impl SourceAssetCompletenessReport {
             .first()
             .map(|entry| {
                 format!(
-                    "{} (row={}, item={}, slot={}, sha256={})",
+                    "{} (row={}, code={}, item={}, slot={}, sha256={})",
                     entry.asset_path,
                     entry.source_row_id,
+                    entry.code,
                     entry.form_item_id,
                     entry.property_slot,
                     entry.raw_sha256
@@ -950,6 +965,10 @@ pub struct StorageImageSourceExportReport {
     pub source_version: String,
     pub files_written: usize,
     pub storage: StorageExportReport,
+    /// The configuration model or extension manifest identifies the descriptor
+    /// even when decoding failed before the writer could record a path.
+    #[serde(skip)]
+    pub configuration_id: Option<String>,
     /// Not the legacy per-row manifest: this is the writer's complete
     /// path ledger and typed conversion audit for a held extension tree.
     #[serde(skip)]
@@ -969,21 +988,47 @@ const MISSING_CONFIGURATION: &str =
     "Configuration.xml not written (missing or unreadable configuration descriptor)";
 
 impl StorageImageSourceExportReport {
+    fn configuration_output(
+        &self,
+        disposition: StorageExportDisposition,
+    ) -> Option<&StorageExportEntryReport> {
+        self.storage.entries.iter().find(|entry| {
+            entry.disposition == disposition
+                && entry.outputs.iter().any(|path| path == CONFIGURATION_XML)
+        })
+    }
+
+    /// Only the extension writer retains diagnostic XML on a failed row.
+    /// A consumer that requires a supported root must still reject it.
+    #[doc(hidden)]
+    pub fn has_diagnostic_configuration(&self) -> bool {
+        self.storage.failed > 0
+            && self
+                .configuration_output(StorageExportDisposition::Failed)
+                .is_some()
+    }
+
     /// Check the writer's own outputs for a full configuration export. An
     /// unrelated opaque entry or a stale file cannot explain a missing root.
     pub fn missing_configuration_reason(&self) -> Option<&str> {
-        if self.storage.entries.iter().any(|entry| {
-            entry.disposition == ibcmd_cf::export::StorageExportDisposition::Supported
-                && entry.outputs.iter().any(|path| path == CONFIGURATION_XML)
-        }) {
+        if self
+            .configuration_output(StorageExportDisposition::Supported)
+            .is_some()
+        {
             return None;
         }
+        let refused_root = self
+            .configuration_output(StorageExportDisposition::Failed)
+            .or_else(|| {
+                let id = self.configuration_id.as_deref()?;
+                self.storage.entries.iter().find(|entry| {
+                    entry.disposition != StorageExportDisposition::Supported
+                        && entry.logical_name == id
+                })
+            });
         Some(
-            self.storage
-                .entries
-                .iter()
-                .filter_map(|entry| entry.message.as_deref())
-                .find(|message| message.starts_with(CONFIGURATION_NOT_WRITTEN))
+            refused_root
+                .and_then(|entry| entry.message.as_deref())
                 .unwrap_or(MISSING_CONFIGURATION),
         )
     }
@@ -997,6 +1042,7 @@ impl StorageImageSourceExportReport {
             self.storage.failed == 0
                 && self.storage.opaque == 0
                 && self.storage.supported == self.storage.logical_entries
+                && !self.storage.entries.iter().any(|row| row.unaccounted())
                 && self.storage.entries.len() == self.storage.logical_entries,
             "extension writer is incomplete: {} failed and {} opaque storage rows",
             self.storage.failed,
@@ -1084,6 +1130,8 @@ struct MssqlDumpTableManifest {
     source_assets: SourceAssetCompletenessReport,
     metadata_root_inventory: RootMetadataInventoryReport,
     rows: Vec<MssqlDumpRowManifest>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    failed_rows: Vec<FailedDumpRow>,
 }
 
 #[derive(Debug, Serialize)]
@@ -1100,7 +1148,43 @@ struct MssqlDumpRowManifest {
     #[serde(skip)]
     emitted_help: bool,
     #[serde(skip)]
-    native_source_asset_omitted: bool,
+    no_file_kind: Option<&'static str>,
+    #[serde(skip)]
+    omission_identity: Option<String>,
+    #[serde(skip)]
+    omission_failure: Option<String>,
+    #[serde(skip)]
+    warning_detail: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    warning: Option<&'static str>,
+}
+
+impl MssqlDumpRowManifest {
+    fn source_outputs(&self) -> Vec<String> {
+        [
+            self.metadata_xml_path.as_ref(),
+            self.module_text_path.as_ref(),
+            self.source_asset_path.as_ref(),
+        ]
+        .into_iter()
+        .flatten()
+        .cloned()
+        .collect()
+    }
+
+    // A written module does not discharge a withheld Form.xml. Prefer
+    // the inventory's decoder detail to the route-only diagnostic.
+    fn source_failure(&self, note: Option<&str>) -> Option<String> {
+        if self.no_file_kind.is_some() || self.warning == Some(ORPHAN_DESCRIPTOR) {
+            return None;
+        }
+        let reason = note.or(self.omission_failure.as_deref())?;
+        let identity = self
+            .omission_identity
+            .as_deref()
+            .unwrap_or("kind=unknown name=unknown");
+        Some(format!("{reason} [id={} {identity}]", self.file_name))
+    }
 }
 
 /// The export with no hooks. It has no reader of the stored objects, so it
@@ -1650,6 +1734,12 @@ fn dump_config_with_options(
         );
     }
     // Check before opening the journal, including runs that only write a manifest.
+    if hooks.sink.is_none() && args.output_dir.is_file() {
+        bail!(
+            "output path exists and is not a directory: {}",
+            args.output_dir.display()
+        );
+    }
     if args.overwrite && hooks.sink.is_none() {
         ibcmd_xml::source_tree::check_overwrite(&args.output_dir)?;
     }
@@ -1952,9 +2042,42 @@ fn dump_config_inner(
 
     let mut reports = Vec::new();
     let mut manifest_tables = Vec::new();
+    let mut missing_files = Vec::new();
+    let mut warnings = Vec::new();
     let mut total_timings = MssqlDumpTimingReport::default();
     let mut incremental_summary = None;
     let write_manifest = to_disk && args.write_manifest;
+    // A body can fail after descriptor preflight. Hold both tables and their
+    // manifest together until all rows have converted. Profiling writes only
+    // its manifest and must never withdraw a source tree.
+    let overwrite = if to_disk
+        && args.overwrite
+        && !profile_indexes_only()
+        && args.output_dir.try_exists()?
+        && fs::read_dir(&args.output_dir)
+            .with_context(|| format!("cannot read output directory {}", args.output_dir.display()))?
+            .next()
+            .transpose()?
+            .is_some()
+    {
+        Some(crate::overwrite::Overwrite::prepare(&args.output_dir)?)
+    } else {
+        None
+    };
+    let output_dir = overwrite.as_ref().map_or_else(
+        || args.output_dir.clone(),
+        crate::overwrite::Overwrite::tree,
+    );
+    let before_publication = |error: anyhow::Error| {
+        if overwrite.is_some() {
+            error.context(
+                "The previous export was kept. To inspect any partial output, \
+                 export into a separate empty directory",
+            )
+        } else {
+            error
+        }
+    };
     for role in table_roles {
         let inventory_plan = MssqlExportInventoryPlan::new(
             role,
@@ -1971,7 +2094,7 @@ fn dump_config_inner(
             &args.database,
             &selected_file_names,
             inventory_plan,
-            &args.output_dir,
+            &output_dir,
             to_disk && args.overwrite && role == MssqlConfigurationTableRole::Current,
             write_binary_rows,
             args.inflate,
@@ -1988,8 +2111,8 @@ fn dump_config_inner(
                 .filter(|_| role == MssqlConfigurationTableRole::Current),
             hooks.object_recursion.is_some() && !args.objects.is_empty(),
             scope,
-        )?;
-        let mut dumped = dumped;
+        );
+        let mut dumped = dumped.map_err(before_publication)?;
         if dumped.incremental.is_some() {
             incremental_summary = dumped.incremental.take();
         }
@@ -2003,8 +2126,26 @@ fn dump_config_inner(
                 .context(format!(
                     "strict full {} root metadata check failed",
                     MssqlConfigurationTableRole::Current.sql_name()
-                ))?;
+                ))
+                .map_err(before_publication)?;
         }
+        warnings.append(&mut dumped.skipped_warnings);
+        warnings.extend(dumped.rows.iter().filter_map(|row| {
+            let code = row.warning?;
+            let detail = match code {
+                UNRESOLVED_PARENT_LIST => row.warning_detail.as_deref().unwrap_or(code),
+                UNRESOLVED_PARENT_BODY => "vendor .cf has no unique supplier name",
+                _ => "no source file written",
+            };
+            let identity = row
+                .omission_identity
+                .as_deref()
+                .unwrap_or("kind=Configuration");
+            Some(format!(
+                "{code}: {detail} [id={} {identity}]",
+                row.file_name
+            ))
+        }));
         reports.push(MssqlDumpedTableReport {
             table: table.to_string(),
             rows: dumped.rows.len(),
@@ -2018,12 +2159,14 @@ fn dump_config_inner(
             timings: dumped.timings.clone(),
         });
         total_timings.add_assign(&dumped.timings);
+        missing_files.extend(dumped.failed_rows.iter().map(|row| row.message.clone()));
         if write_manifest {
             manifest_tables.push(MssqlDumpTableManifest {
                 table: table.to_string(),
                 source_assets: dumped.source_assets,
                 metadata_root_inventory: dumped.metadata_root_inventory,
                 rows: dumped.rows,
+                failed_rows: dumped.failed_rows,
             });
         }
     }
@@ -2036,7 +2179,21 @@ fn dump_config_inner(
         source_assets.merge(&report.source_assets);
     }
 
-    // Keep diagnostics even on a strict refusal.
+    // Collect-all records both inventories before evaluating the strict gates.
+    let manifest_path = output_dir.join("manifest.json");
+    if write_manifest {
+        let manifest = MssqlDumpManifest {
+            server: args.server.clone(),
+            database: args.database.clone(),
+            source_assets: source_assets.clone(),
+            tables: manifest_tables,
+            subprocess_journal,
+        };
+        let manifest_json = serde_json::to_string_pretty(&manifest)?;
+        fs::write(&manifest_path, manifest_json)
+            .with_context(|| format!("failed to write {}", manifest_path.display()))
+            .map_err(before_publication)?;
+    }
     let checks = if args.collect_all_source_asset_diagnostics {
         let root_metadata_inventory = reports
             .iter()
@@ -2047,6 +2204,7 @@ fn dump_config_inner(
             args.require_complete_root_metadata,
             &source_assets,
             args.require_complete_source_assets,
+            missing_files,
         )
     } else {
         source_assets
@@ -2054,25 +2212,25 @@ fn dump_config_inner(
             .context("strict full source asset check failed")
     };
 
-    if write_manifest {
-        let manifest = MssqlDumpManifest {
-            server: args.server.clone(),
-            database: args.database.clone(),
-            source_assets: source_assets.clone(),
-            tables: manifest_tables,
-            subprocess_journal,
-        };
-        let manifest_json = serde_json::to_string_pretty(&manifest)?;
-        fs::write(args.output_dir.join("manifest.json"), manifest_json).with_context(|| {
-            format!(
-                "failed to write {}",
-                args.output_dir.join("manifest.json").display()
-            )
-        })?;
+    if let Err(error) = checks {
+        let error = before_publication(error);
+        if overwrite.is_some() && args.collect_all_source_asset_diagnostics && write_manifest {
+            // The stage is discarded. Keep only the candidate manifest beside
+            // the destination, leaving the previous manifest with its tree.
+            let saved = save_candidate_manifest(&args.output_dir, &manifest_path);
+            return Err(match saved {
+                Ok(path) => error.context(format!("Candidate manifest: {}", path.display())),
+                Err(cause) => error.context(format!("Cannot save candidate manifest: {cause:#}")),
+            });
+        }
+        return Err(error);
     }
-    checks?;
+    if let Some(stage) = overwrite {
+        stage.publish()?;
+    }
 
     Ok(MssqlDumpConfigReport {
+        warnings,
         database: args.database.clone(),
         output_dir: args.output_dir.clone(),
         total_rows: reports.iter().map(|table| table.rows).sum(),
@@ -2086,6 +2244,18 @@ fn dump_config_inner(
         tables: reports,
         incremental: incremental_summary,
     })
+}
+
+fn save_candidate_manifest(output: &Path, manifest: &Path) -> Result<PathBuf> {
+    let output = fs::canonicalize(output)?;
+    let dir = output
+        .parent()
+        .context("no parent directory for the diagnostic export")?
+        .join(format!(".ibcmd-diagnostics-{}", uuid::Uuid::new_v4()));
+    fs::create_dir(&dir).with_context(|| format!("cannot create {}", dir.display()))?;
+    let path = dir.join("manifest.json");
+    fs::copy(manifest, &path).with_context(|| format!("cannot write {}", path.display()))?;
+    Ok(path)
 }
 
 /// The rows an active dynamic generation of the Config table publishes under
@@ -2350,8 +2520,8 @@ fn ensure_collect_all_strict_gates(
     require_complete_root_metadata: bool,
     source_assets: &SourceAssetCompletenessReport,
     require_complete_source_assets: bool,
+    mut failures: Vec<String>,
 ) -> Result<()> {
-    let mut failures = Vec::new();
     if require_complete_root_metadata {
         let root_result = root_metadata_inventory
             .ok_or_else(|| anyhow!("current Config root metadata report is missing"))
@@ -2405,7 +2575,7 @@ mod collect_all_strict_gate_tests {
         )]);
         source.finish_inventory(SourceAssetCompletenessScope::Full, true, 1);
 
-        let error = ensure_collect_all_strict_gates(Some(&root), true, &source, true)
+        let error = ensure_collect_all_strict_gates(Some(&root), true, &source, true, Vec::new())
             .unwrap_err()
             .to_string();
 
@@ -2427,7 +2597,7 @@ mod collect_all_strict_gate_tests {
         let mut source = SourceAssetCompletenessReport::default();
         source.finish_inventory(SourceAssetCompletenessScope::Full, true, 0);
 
-        ensure_collect_all_strict_gates(Some(&root), true, &source, true).unwrap();
+        ensure_collect_all_strict_gates(Some(&root), true, &source, true, Vec::new()).unwrap();
     }
 }
 
@@ -2718,11 +2888,7 @@ pub fn export_verified_ordinary_cf_entries_to_source(
         .map(str::to_owned)
         .collect::<BTreeSet<_>>();
     if let Some(deleted) = rows.get(service::DELETED) {
-        let plain = ibcmd_restructure::configuration_service::inflate_complete_row(deleted)?;
-        anyhow::ensure!(
-            ibcmd_module_blob::parse_deleted_plain(&plain)?.is_empty(),
-            "ordinary CF contains a nonempty deleted service list"
-        );
+        validate_cf_deletion_history(deleted)?;
         service_rows.insert(service::DELETED.to_owned());
     }
     let verified = VerifiedOrdinaryCf {
@@ -2751,6 +2917,12 @@ pub fn export_verified_ordinary_cf_entries_to_source(
     Ok((report, paths))
 }
 
+struct CfUpdateInputs<'a> {
+    changed: &'a BTreeSet<String>,
+    predefined: Vec<ConfigRow>,
+    supplier_ids: Vec<String>,
+}
+
 #[derive(Clone, Copy)]
 enum SourceOrigin<'a> {
     FullInfobase,
@@ -2758,12 +2930,296 @@ enum SourceOrigin<'a> {
     Infobase,
     FullCf,
     VerifiedCf(&'a VerifiedOrdinaryCf),
-    /// All descriptors and changed bodies of a main CF. Retained list
-    /// candidates are index inputs only, outside the render inventory.
-    CfUpdate(&'a [ConfigRow]),
+    /// Descriptors, changed bodies and supplier lists. Unchanged supplier
+    /// payloads stay out of the render, but their names remain available.
+    CfUpdate(&'a CfUpdateInputs<'a>),
     /// Detached CF entries or a standalone CFE.
     Standalone,
     External(&'a ForeignReferences),
+}
+
+/// A stamped descriptor and its bodies belong to another object space.
+/// A substring alone is insufficient to suppress a row from source discovery.
+fn cf_dynamic_alias(name: &str) -> bool {
+    use ibcmd_compiler_families::compiler::families::assets::ConfigRowId;
+    use ibcmd_restructure::service_cache::configuration_rows::DYNAMIC_ALIAS_INFIX;
+
+    let Some((base, tail)) = name.split_once(DYNAMIC_ALIAS_INFIX) else {
+        return false;
+    };
+    let generation = tail.split_once('.').map_or(tail, |(id, _)| id);
+    is_uuid_like_ascii(base.as_bytes())
+        && is_uuid_like_ascii(generation.as_bytes())
+        && (tail == generation || ConfigRowId::parse(name).is_ok())
+}
+
+#[cfg(test)]
+#[test]
+fn alias_accounting_requires_both_uuids_and_a_valid_suffix() {
+    let id = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
+    assert!(cf_dynamic_alias(&format!("{id}_dynupdate_{id}.1c")));
+    for name in [
+        format!("other_dynupdate_{id}"),
+        format!("{id}_dynupdate_other"),
+        format!("{id}_dynupdate_{id}."),
+        format!("{id}_dynupdate_{id}.1.extra"),
+    ] {
+        assert!(!cf_dynamic_alias(&name));
+    }
+}
+
+/// Only archive service identities are structural. A suffix, a missing
+/// owner or a failed decoder never proves a native omission.
+fn cf_service_kind(name: &str, source: SourceOrigin<'_>) -> Option<&'static str> {
+    use ibcmd_restructure::service_cache::configuration_rows as service;
+
+    match source {
+        SourceOrigin::FullInfobase
+        | SourceOrigin::FullCf
+        | SourceOrigin::VerifiedCf(_)
+        | SourceOrigin::CfUpdate(_) => {}
+        SourceOrigin::External(_) => {
+            return match name {
+                service::ROOT => Some("ExternalRoot"),
+                service::VERSION => Some("ExternalVersion"),
+                service::VERSIONS => Some("ExternalVersions"),
+                _ => None,
+            };
+        }
+        _ => return None,
+    }
+    match name {
+        service::ROOT => Some("ConfigurationRoot"),
+        service::VERSION => Some("ConfigurationVersion"),
+        service::VERSIONS => Some("ConfigurationVersions"),
+        service::DELETED => Some("DeletionList"),
+        config_dump_info::DYNAMIC_UPDATE_SERVICE_NAME => Some("DynamicUpdateMarker"),
+        _ => None,
+    }
+}
+
+// Removal history in a CF snapshot has no source file, regardless of
+// its length. A database preparation has separate activation rules.
+fn validate_cf_deletion_history(packed: &[u8]) -> Result<()> {
+    let plain = ibcmd_restructure::configuration_service::inflate_complete_row(packed)?;
+    for (_, flag) in ibcmd_module_blob::parse_deleted_plain(&plain)? {
+        ibcmd_module_blob::DeletedEntryKind::from_wire(flag)
+            .with_context(|| format!("unclassified deletion flag {flag}"))?;
+    }
+    Ok(())
+}
+
+fn validate_cf_service(row: &ConfigRow, source: SourceOrigin<'_>) -> Result<()> {
+    use ibcmd_restructure::configuration_service as protocol;
+    use ibcmd_restructure::service_cache::configuration_rows as service;
+
+    if !matches!(
+        source,
+        SourceOrigin::FullCf | SourceOrigin::CfUpdate(_) | SourceOrigin::VerifiedCf(_)
+    ) {
+        return Ok(());
+    }
+    // The versions map has its own manifest and inventory checks.
+    let plain = || protocol::inflate_complete_row(&row.binary_bytes()?);
+    match row.file_name.as_str() {
+        service::ROOT => {
+            protocol::parse_root_plain(&plain()?)?;
+        }
+        service::VERSION => {
+            protocol::parse_version_plain(&plain()?)?;
+        }
+        service::DELETED if !matches!(source, SourceOrigin::VerifiedCf(_)) => {
+            validate_cf_deletion_history(&row.binary_bytes()?)?;
+        }
+        config_dump_info::DYNAMIC_UPDATE_SERVICE_NAME => anyhow::ensure!(
+            dynamic_generation::dynamic_generation_history(&row.binary_bytes()?).is_some(),
+            "invalid dynamic generation history"
+        ),
+        _ => {}
+    }
+    Ok(())
+}
+
+const UNKNOWN_STORAGE_ROW: &str = "unknown_storage_row";
+const ORPHAN_DESCRIPTOR: &str = "orphan_descriptor";
+const UNRESOLVED_PARENT_LIST: &str = "unresolved_parent_configurations";
+const UNRESOLVED_PARENT_BODY: &str = "unresolved_parent_configuration_body";
+
+impl DumpRowContext<'_> {
+    // ConfigDumpInfo names both the header group and the fixed alias
+    // even when a reduced update has no application module to index.
+    fn is_configuration_group(&self, owner: &str) -> bool {
+        self.configuration_module_groups.contains(owner)
+            || config_dump_info::is_configuration_alias(owner, self.object_refs)
+    }
+
+    fn owner_kind(&self, owner: &str) -> Option<&str> {
+        self.model_export
+            .and_then(|model| model.declared_kind(owner))
+            .or_else(|| {
+                self.is_configuration_group(owner)
+                    .then_some("Configuration")
+            })
+            .or_else(|| self.form_refs.contains_key(owner).then_some("Form"))
+            .or_else(|| {
+                self.subsystem_refs
+                    .contains_key(owner)
+                    .then_some("Subsystem")
+            })
+            .or_else(|| self.body_owners.get(owner).map(|body| body.kind.as_str()))
+    }
+
+    fn row_error_context(&self, id: &str) -> String {
+        format!(
+            "failed to export {} row {id} [{}]",
+            self.table,
+            self.row_identity(id)
+        )
+    }
+
+    fn account_source_row(
+        &self,
+        dumped: &mut DumpedRow,
+        source: SourceOrigin<'_>,
+        templates: &BTreeMap<String, TemplateSourceReference>,
+        diagnostics: &BTreeMap<String, String>,
+        discovery: &BTreeMap<String, String>,
+    ) {
+        let row = &mut dumped.manifest;
+        if row.metadata_xml_path.is_some()
+            || row.source_asset_path.is_some()
+            || row.no_file_kind.is_some()
+        {
+            return;
+        }
+        let id = row.file_name.as_str();
+        if row.module_text_path.is_none() {
+            if cf_service_kind(id, source).is_some()
+                || (matches!(source, SourceOrigin::FullInfobase) && cf_dynamic_alias(id))
+            {
+                return;
+            }
+            row.omission_identity = Some(self.row_identity(id));
+            let diagnosis = diagnostics.get(id).map(String::as_str);
+            let miss = discovery.get(id).map(String::as_str);
+            self.classify_omission(row, source, templates, diagnosis, miss);
+        } else if !dumped.source_assets.affected_assets.is_empty() {
+            row.omission_identity = Some(self.row_identity(id));
+        }
+    }
+
+    /// A recognized descriptor or routed companion owes a file. An unknown
+    /// suffix alone cannot establish that obligation, even on a known owner.
+    fn classify_omission(
+        &self,
+        row: &mut MssqlDumpRowManifest,
+        source: SourceOrigin<'_>,
+        templates: &BTreeMap<String, TemplateSourceReference>,
+        diagnostic: Option<&str>,
+        discovery: Option<&str>,
+    ) {
+        use ibcmd_compiler_families::compiler::families::assets::SourceAssetRegistry;
+
+        let id = row.file_name.as_str();
+        let (owner, suffix) = id
+            .split_once('.')
+            .map_or((id, None), |(base, suffix)| (base, Some(suffix)));
+        if templates
+            .get(owner)
+            .is_some_and(|template| template.orphaned)
+        {
+            row.no_file_kind = Some("OrphanCommonTemplate");
+            return;
+        }
+        let root = self
+            .model_export
+            .and_then(model_export::ModelExport::configuration_id);
+        let declared = self
+            .model_export
+            .and_then(|model| model.declared_kind(owner));
+        let eds = self
+            .eds_export
+            .and_then(|index| index.reference_name(owner));
+        // A stale descriptor can identify the kind of every companion
+        // without making any of them reachable from this configuration.
+        let orphan = declared.is_none()
+            && eds.is_none()
+            && !self.is_configuration_group(owner)
+            && self
+                .metadata_texts_by_file_name
+                .get(owner)
+                .is_some_and(|row| row.header.is_some());
+        if root.is_some() && orphan {
+            row.warning = Some(ORPHAN_DESCRIPTOR);
+            return;
+        }
+        let kind = self.owner_kind(owner);
+        if let Some(message) = diagnostic {
+            row.omission_failure = Some(message.to_owned());
+        } else if discovery == Some(source_assets::TEMPLATE_TYPE_MISS) {
+            row.omission_failure = Some(source_assets::TEMPLATE_TYPE_MISS.to_owned());
+        } else if let Some(route) = kind
+            .zip(suffix)
+            .and_then(|(kind, suffix)| SourceAssetRegistry.route_by_suffix(kind, suffix))
+        {
+            row.omission_failure = Some(format!("{} not written", route.relative_path()));
+        } else if (suffix.is_none() && (declared.is_some() || eds.is_some()))
+            || self.module_text_paths.contains_key(id)
+            || self.source_assets.contains_key(id)
+            || self.refused_output_paths.metadata_xml.contains_key(id)
+            || self.refused_output_paths.module_text.contains_key(id)
+        {
+            row.omission_failure = Some("required source file not written".to_owned());
+        } else {
+            // The external adapter sets the qualified owner only after
+            // decoding the main row and requires its XML before publication.
+            let external = matches!(source, SourceOrigin::External(refs)
+                if refs.external_help_owner.is_some());
+            if root.is_none() && !external {
+                return;
+            }
+            row.warning = Some(if orphan {
+                ORPHAN_DESCRIPTOR
+            } else if (root == Some(owner) || self.is_configuration_group(owner))
+                && suffix.is_some_and(|id| is_uuid_like_ascii(id.as_bytes()))
+            {
+                UNRESOLVED_PARENT_BODY
+            } else {
+                UNKNOWN_STORAGE_ROW
+            });
+        }
+    }
+
+    /// Preserve the graph's declared kind even if the descriptor reader
+    /// failed. For a companion, identify its owner and retain the full row id.
+    fn row_identity(&self, id: &str) -> String {
+        let owner = id.split_once('.').map_or(id, |(base, _)| base);
+        let kind = self.owner_kind(owner);
+        let owner = if self.is_configuration_group(owner) {
+            self.model_export
+                .and_then(model_export::ModelExport::configuration_id)
+                .unwrap_or(owner)
+        } else {
+            owner
+        };
+        let row = self.metadata_texts_by_file_name.get(owner);
+        let body = self.body_owners.get(owner);
+        let kind = kind
+            .or_else(|| row.and_then(|row| row.kind.as_deref()))
+            .unwrap_or("unknown");
+        let name = self
+            .asset_names
+            .name(owner)
+            .filter(|name| *name != kind)
+            .or_else(|| self.object_refs.get(owner).map(String::as_str))
+            .or_else(|| body.map(|owner| owner.canonical_name.as_str()))
+            .or_else(|| {
+                row.and_then(|row| row.header.as_ref())
+                    .map(|h| h.name.as_str())
+            })
+            .unwrap_or("unknown");
+        format!("kind={kind} name={name}")
+    }
 }
 
 fn config_versions_blob(rows: &[ConfigRow]) -> Result<Option<Cow<'_, [u8]>>> {
@@ -2846,9 +3302,22 @@ pub fn export_cf_update_to_source(
     scratch: &Path,
     source_version: InfobaseConfigSourceVersion,
 ) -> Result<StorageImageSourceExportReport> {
+    use ibcmd_compiler_families::compiler::families::assets::{
+        ConfigRowId, SourceAssetRegistry, SourceAssetRole,
+    };
     use ibcmd_metadata_model::metadata_model::{
         export::names::predefined_suffix, index::ROOT_COLLECTIONS,
     };
+
+    // Supplier files are named by a separate list. A subset can omit either
+    // side of the join and cannot account for a rename or a changed body.
+    if changed.iter().any(|name| {
+        name.split_once('.').is_some_and(|(owner, id)| {
+            is_uuid_like_ascii(owner.as_bytes()) && is_uuid_like_ascii(id.as_bytes())
+        })
+    }) {
+        return Err(FullCfExportRequired("supplier lists and bodies require a full export").into());
+    }
 
     // A suffix alone does not establish ownership. Keep candidates packed
     // until the same owner indexes as a full export select the actual lists.
@@ -2856,16 +3325,38 @@ pub fn export_cf_update_to_source(
         .iter()
         .filter_map(|(_, kind)| predefined_suffix(kind))
         .collect::<BTreeSet<_>>();
+    let list = SourceAssetRegistry
+        .route("Configuration", SourceAssetRole::ParentConfigurations)
+        .expect("registered configuration supplier list");
+    // As in full discovery, a descriptor of its own disqualifies a
+    // configuration group. Do not render unrelated, unchanged bodies.
+    let mut list_owners = entries
+        .iter()
+        .filter_map(|(name, _)| name.strip_suffix(list.suffix()))
+        .map(str::to_owned)
+        .collect::<BTreeSet<_>>();
+    for (name, _) in &entries {
+        list_owners.remove(name);
+    }
     let mut subset = Vec::new();
-    let mut retained = Vec::new();
+    let mut retained = CfUpdateInputs {
+        changed,
+        predefined: Vec::new(),
+        supplier_ids: Vec::new(),
+    };
     for (name, payload) in entries {
         if !name.contains('.') || changed.contains(&name) {
             subset.push((name, payload));
-        } else if name
-            .split_once('.')
-            .is_some_and(|(_, suffix)| suffixes.contains(suffix))
-        {
-            retained.push(packed_config_row(name, payload)?);
+        } else if let Some((_, suffix)) = name.split_once('.') {
+            if is_uuid_like_ascii(suffix.as_bytes()) && !cf_dynamic_alias(&name) {
+                retained.supplier_ids.push(name);
+            } else if name.ends_with(list.suffix())
+                && ConfigRowId::parse(&name).is_ok_and(|id| list_owners.contains(id.owner()))
+            {
+                subset.push((name, payload));
+            } else if suffixes.contains(suffix) {
+                retained.predefined.push(packed_config_row(name, payload)?);
+            }
         }
     }
     export_packed_rows(
@@ -2929,7 +3420,7 @@ fn export_packed_rows(
     reason = "moved verbatim in #559; cleanup later"
 )]
 fn export_direct_storage_rows_to_source(
-    rows: Vec<ConfigRow>,
+    mut rows: Vec<ConfigRow>,
     records: Vec<DirectStorageExportRecord>,
     source_profile: Option<String>,
     physical_entries: usize,
@@ -2941,6 +3432,11 @@ fn export_direct_storage_rows_to_source(
 ) -> Result<StorageImageSourceExportReport> {
     if !overwrite {
         prepare_output_dir(output_dir, false)?;
+    }
+    // Keep aliases in the receipt, outside the live descriptor and asset indexes.
+    let ordinary_cf = matches!(source, SourceOrigin::FullCf | SourceOrigin::CfUpdate(_));
+    if ordinary_cf {
+        rows.retain(|row| !cf_dynamic_alias(&row.file_name));
     }
     // ConfigDumpInfo eligibility describes the requested outputs. Only the
     // source can tell us whether all unchanged bodies came with the rows.
@@ -2993,46 +3489,60 @@ fn export_direct_storage_rows_to_source(
             ));
             continue;
         }
-        // Only the verified ordinary CF path has independently proved these
-        // complete non-source service rows. An invalid or unknown row keeps
-        // the normal writer's opaque/refusal classification.
-        if let SourceOrigin::VerifiedCf(verified) = source
-            && verified.service_rows.contains(&record.logical_name)
-        {
-            entries.push(StorageExportEntryReport::supported_packed(
-                record.logical_name.clone(),
-                record.logical_key.clone(),
-                record.part_count,
-                record.packed_bytes,
-                Vec::new(),
-            ));
-            continue;
-        }
-
         let row = successful.get(&record.logical_name);
         let outputs = row
-            .into_iter()
-            .flat_map(|manifest| {
-                [
-                    manifest.metadata_xml_path.as_ref(),
-                    manifest.module_text_path.as_ref(),
-                    manifest.source_asset_path.as_ref(),
-                ]
-            })
-            .flatten()
-            .cloned()
-            .collect::<Vec<_>>();
+            .map(MssqlDumpRowManifest::source_outputs)
+            .unwrap_or_default();
         let note = export_entry_note(notes.get(&record.logical_name), &outputs);
-        if outputs.is_empty() && !row.is_some_and(|row| row.native_source_asset_omitted) {
-            entries.push(StorageExportEntryReport::opaque_packed(
+        if let Some(message) = row.and_then(|row| row.source_failure(note.as_deref())) {
+            let mut entry = StorageExportEntryReport::failed_packed(
                 record.logical_name.clone(),
                 record.logical_key.clone(),
                 record.part_count,
                 record.packed_bytes,
-                note.unwrap_or_else(|| {
-                    "no legacy family decoder recognized this storage entry".to_owned()
-                }),
-            ));
+                message,
+            );
+            entry.outputs = outputs;
+            entries.push(entry);
+            continue;
+        }
+        let no_file_kind = if ordinary_cf && row.is_none() && cf_dynamic_alias(&record.logical_name)
+        {
+            Some("DynamicUpdateAlias")
+        } else {
+            row.and_then(|row| row.no_file_kind)
+        };
+        let service = row.and_then(|_| cf_service_kind(&record.logical_name, source));
+        let verified = matches!(source, SourceOrigin::VerifiedCf(proof)
+            if proof.service_rows.contains(&record.logical_name));
+        // Preserve strict mode's distinction between a structural row and
+        // an independently verified service row.
+        if outputs.is_empty() && no_file_kind.is_none() && !verified {
+            let message = if let Some(kind) = service {
+                format!("{kind} service record has no individual source file")
+            } else {
+                let identity = row
+                    .and_then(|row| row.omission_identity.as_deref())
+                    .unwrap_or("kind=unknown name=unknown");
+                let reason = note.as_deref().unwrap_or_else(|| {
+                    if row.and_then(|row| row.warning) == Some(UNRESOLVED_PARENT_BODY) {
+                        "no unique supplier name in ParentConfigurations.bin, vendor .cf not written"
+                    } else {
+                        "no source file written"
+                    }
+                });
+                format!("{reason} [id={} {identity}]", record.logical_name)
+            };
+            let mut entry = StorageExportEntryReport::opaque_packed(
+                record.logical_name.clone(),
+                record.logical_key.clone(),
+                record.part_count,
+                record.packed_bytes,
+                message,
+            );
+            entry.no_file_kind = service;
+            entry.warning = row.and_then(|row| row.warning);
+            entries.push(entry);
         } else {
             let mut entry = StorageExportEntryReport::supported_packed(
                 record.logical_name.clone(),
@@ -3041,7 +3551,17 @@ fn export_direct_storage_rows_to_source(
                 record.packed_bytes,
                 outputs,
             );
-            entry.message = note;
+            if entry.outputs.is_empty() {
+                entry.no_file_kind = no_file_kind.or(service);
+            }
+            if let Some(row) = row
+                && let Some(code) = row.warning
+            {
+                entry.disposition = StorageExportDisposition::Opaque;
+                entry.warning = Some(code);
+                let detail = row.warning_detail.as_deref().unwrap_or(code);
+                entry.message = Some(format!("{detail} [id={}]", record.logical_name));
+            }
             entries.push(entry);
         }
     }
@@ -3076,6 +3596,7 @@ fn export_direct_storage_rows_to_source(
         output_dir: output_dir.to_path_buf(),
         source_version: source_version.as_str().to_owned(),
         files_written,
+        configuration_id: dumped.configuration_id,
         source_receipt,
         storage: StorageExportReport::from_parts(
             source_profile,
@@ -3178,8 +3699,10 @@ fn export_entry_note(notes: Option<&Vec<(String, String)>>, outputs: &[String]) 
 
 #[derive(Default)]
 struct DumpedTable {
+    skipped_warnings: Vec<String>,
     rows: Vec<MssqlDumpRowManifest>,
     failed_rows: Vec<FailedDumpRow>,
+    configuration_id: Option<String>,
     binary_bytes: usize,
     inflated_rows: usize,
     module_text_rows: usize,
@@ -3194,6 +3717,7 @@ struct DumpedTable {
     incremental: Option<incremental::IncrementalExportSummary>,
 }
 
+#[derive(Debug, Serialize)]
 struct FailedDumpRow {
     file_name: String,
     message: String,
@@ -3446,7 +3970,8 @@ fn dump_table_rows_with_options_mode(
     };
     let inventory_verified = match source {
         SourceOrigin::VerifiedCf(receipt) => receipt.inventory_proves_absence,
-        SourceOrigin::FullCf => check_archive()?,
+        SourceOrigin::FullCf => check_archive()
+            .context("ConfigDumpInfo.xml not written [id=versions kind=Service name=versions]")?,
         // Detached entries may be a subset exported to fresh scratch.
         // Check any supplied list before allowing them to replace a tree.
         SourceOrigin::Standalone if replace_output => {
@@ -3803,9 +4328,12 @@ fn dump_table_rows_with_options_mode(
     } else {
         BTreeMap::new()
     };
-    let source_assets = source_asset_paths_with_indexes(
+    let configuration_module_groups =
+        configuration_module_groups(&file_names_owned, metadata_texts);
+    let mut source_assets = source_asset_paths_with_indexes(
         &rows,
         &sources,
+        &configuration_module_groups,
         &command_refs,
         &metadata_refs,
         &object_refs,
@@ -3823,6 +4351,33 @@ fn dump_table_rows_with_options_mode(
         .iter()
         .map(|row| (row.file_name.as_str(), row))
         .collect::<BTreeMap<_, _>>();
+    let lists = source_assets::parent_configuration_list_ids(&source_assets);
+    if !lists.is_empty() {
+        let mut names = rows_by_file_name.keys().copied().collect::<BTreeSet<_>>();
+        if let SourceOrigin::CfUpdate(inputs) = source {
+            if lists.iter().any(|id| inputs.changed.contains(id)) {
+                return Err(FullCfExportRequired("a supplier list changed").into());
+            }
+            names.extend(inputs.supplier_ids.iter().map(String::as_str));
+        }
+        let list_texts = lists
+            .into_iter()
+            .filter_map(|id| {
+                let bytes = rows_by_file_name.get(id.as_str())?.binary_bytes().ok()?;
+                Some((id, source_assets::inflated_row_text(&bytes)?))
+            })
+            .collect();
+        source_assets::insert_parent_configuration_assets(
+            &mut source_assets,
+            &list_texts,
+            &names,
+            metadata_texts,
+        );
+        // Retained names prove presence, but this render owes no vendor files.
+        if matches!(source, SourceOrigin::CfUpdate(_)) {
+            source_assets.retain(|id, _| file_names_owned.contains(id));
+        }
+    }
     let mut source_asset_discovery_misses = source_asset_discovery_misses(
         &sources,
         &file_names_owned.iter().map(String::as_str).collect(),
@@ -3875,7 +4430,8 @@ fn dump_table_rows_with_options_mode(
         refs
     };
     let (list_inputs, needs_predefined_item_refs) = match source {
-        SourceOrigin::CfUpdate(retained) => {
+        SourceOrigin::CfUpdate(inputs) => {
+            let retained = inputs.predefined.as_slice();
             if !predefined_data_body_file_names(&body_owners).is_disjoint(&file_names_owned) {
                 return Err(FullCfExportRequired("a predefined item list changed").into());
             }
@@ -3944,19 +4500,9 @@ fn dump_table_rows_with_options_mode(
         &mut metadata_object_refs,
         &metadata_value_predefined_item_refs,
     )?;
-    let mut configuration_module_groups = configuration_module_groups(&file_names_owned);
-    // An extension keeps only the root modules it extends; its configuration
-    // row names the header they hang off (see `module_body_paths_from_texts_with_forms`).
-    configuration_module_groups.extend(
-        metadata_audit
-            .rows
-            .iter()
-            .filter_map(|row| parse_configuration_header_uuid(&row.text)),
-    );
     // A path claimed by two storage entries is a refusal about those entries,
     // not about the export: both are withheld and named, and everything that
     // claims its path alone is still produced.
-    let mut source_assets = source_assets;
     let mut source_asset_diagnostics = source_asset_diagnostics;
     for (file_name, message) in
         colliding_source_asset_paths(&source_assets, &source_asset_diagnostics)
@@ -4148,10 +4694,13 @@ fn dump_table_rows_with_options_mode(
             context.validate_asset_references(&row.file_name, &bytes, continue_on_row_error)?;
         }
     }
+    if replace_output {
+        prepare_output_dir(output_dir, true)?;
+    }
     prepare_dump_output(
         output_dir,
         table,
-        replace_output,
+        false,
         write_binary_rows,
         inflate,
         extract_module_text,
@@ -4173,7 +4722,7 @@ fn dump_table_rows_with_options_mode(
     let mut model_fallbacks = BTreeMap::new();
     let mut failed_rows = Vec::new();
     for (row, dumped) in rows.iter().zip(dumped_rows) {
-        let dumped = match dumped {
+        let mut dumped = match dumped {
             Ok(dumped) => dumped,
             Err(error) if continue_on_row_error => {
                 failed_rows.push(FailedDumpRow {
@@ -4184,6 +4733,29 @@ fn dump_table_rows_with_options_mode(
             }
             Err(error) => return Err(error),
         };
+        if source_asset_discovery_misses
+            .get(&row.file_name)
+            .map(String::as_str)
+            == Some(ACCUMULATION_REGISTER_AGGREGATES_EMPTY)
+        {
+            dumped.manifest.no_file_kind = Some("EmptyAggregates");
+            source_asset_discovery_misses.remove(&row.file_name);
+        }
+        if continue_on_row_error {
+            context.account_source_row(
+                &mut dumped,
+                source,
+                &template_refs,
+                &source_asset_diagnostics,
+                &source_asset_discovery_misses,
+            );
+            if let Err(error) = validate_cf_service(row, source) {
+                failed_rows.push(FailedDumpRow {
+                    file_name: row.file_name.clone(),
+                    message: format!("{error:#}"),
+                });
+            }
+        }
         binary_bytes += dumped.binary_bytes;
         inflated_rows += dumped.inflated_rows;
         module_text_rows += dumped.module_text_rows;
@@ -4198,17 +4770,7 @@ fn dump_table_rows_with_options_mode(
         }
         manifests.push(dumped.manifest);
     }
-    if !model_fallbacks.is_empty() {
-        let failures = model_fallbacks
-            .into_iter()
-            .map(|(name, reason)| format!("{name}: {reason}"))
-            .collect::<Vec<_>>();
-        bail!(
-            "metadata model refused {} descriptor rows:\n{}",
-            failures.len(),
-            failures.join("\n")
-        );
-    }
+    model_export::check_fallbacks(model_fallbacks)?;
     if let Some(extension) = extension::active() {
         for (file_name, diagnostic) in &metadata_extraction_diagnostics {
             extension.note_diagnostic(file_name, extension::describe_diagnostic(diagnostic));
@@ -4252,17 +4814,23 @@ fn dump_table_rows_with_options_mode(
         source_assets.len() + source_asset_discovery_misses.len() + metadata_audit.misses.len(),
     );
 
-    if generate_config_dump_info {
-        // Every real compiler-produced full-snapshot CF carries a `versions`
-        // service record (confirmed across the T1/T2/T3 native-evidence
-        // corpora); a storage image without one is not presenting a
-        // versioned snapshot inventory at all, so ConfigDumpInfo.xml is
-        // simply not applicable rather than an error -- clean-room and
-        // partial images are first-class inputs for this offline exporter.
-        // A `versions` record that IS present but structurally corrupt
-        // (multipart, duplicated, undecodable) still fails the export:
-        // fail-closed applies to content we claim to decode.
-        // An extension keeps its versions in `configinfo` instead.
+    // Incremental renders omit retained bodies. Their caller updates the
+    // destination inventory instead of constructing one from the subset.
+    if generate_config_dump_info && !matches!(source, SourceOrigin::CfUpdate(_)) {
+        // Fragments without a snapshot envelope have no inventory. Once
+        // the archive supplies a root or version, require the versions map.
+        let snapshot = matches!(source, SourceOrigin::FullCf | SourceOrigin::VerifiedCf(_));
+        if snapshot
+            && versions_blob.is_none()
+            && let Some(service) = ["root", "version"]
+                .into_iter()
+                .find(|name| file_names_owned.contains(*name))
+        {
+            failed_rows.push(FailedDumpRow {
+                file_name: service.to_owned(),
+                message: "ConfigDumpInfo.xml not written: snapshot has no versions row".to_owned(),
+            });
+        }
         let mut versions_origin = VersionsBlobOrigin::CfStorageImage;
         if versions_blob.is_none()
             && !rows.iter().any(|row| row.file_name == "root")
@@ -4293,12 +4861,6 @@ fn dump_table_rows_with_options_mode(
                 );
             }
         }
-        // `dump_table_rows_with_options_mode`'s in-memory `Vec<ConfigRow>`
-        // callers are the CF export path (`export_storage_image_to_source`)
-        // and test helpers built the same way — never the streamed MSSQL SQL
-        // path (that one calls `write_config_dump_info` directly from
-        // `dump_table_rows_streamed` with `VersionsBlobOrigin::MssqlConfigTable`
-        // and the `Fail` partial-inventory policy).
         if let Some(versions_blob) = versions_blob {
             let written = write_config_dump_info(
                 &output,
@@ -4306,7 +4868,11 @@ fn dump_table_rows_with_options_mode(
                 source_version,
                 &versions_blob,
                 versions_origin,
-                ConfigDumpInfoPartialInventoryPolicy::Skip,
+                if snapshot {
+                    ConfigDumpInfoPartialInventoryPolicy::Fail
+                } else {
+                    ConfigDumpInfoPartialInventoryPolicy::Skip
+                },
                 ConfigDumpInfoInventory {
                     file_names: &file_names_owned,
                     metadata_texts: &metadata_audit.rows,
@@ -4321,37 +4887,34 @@ fn dump_table_rows_with_options_mode(
                     configuration_module_groups: &configuration_module_groups,
                 },
             );
-            match written {
-                // A versions record that does not describe its container
-                // costs ConfigDumpInfo.xml, reported on that entry, not the
-                // export (fixture `configinfo_mismatch`; 2.1.34.1.cf's
-                // versions failed the whole export once).
-                Err(error) => {
-                    let entry = if versions_origin == VersionsBlobOrigin::ExtensionConfigInfo {
-                        "configinfo"
-                    } else {
-                        "versions"
-                    };
-                    failed_rows.push(FailedDumpRow {
-                        file_name: entry.to_string(),
-                        message: format!("ConfigDumpInfo.xml not written: {error:#}"),
-                    });
-                }
-                written => {
-                    written?;
-                }
+            // A full snapshot must get a positive writer result. Keep the
+            // diagnostic on the service entry alongside all other row errors.
+            let result = written.and_then(|emitted| {
+                anyhow::ensure!(emitted || !snapshot, "incomplete snapshot inventory");
+                Ok(())
+            });
+            if let Err(error) = result {
+                let entry = if versions_origin == VersionsBlobOrigin::ExtensionConfigInfo {
+                    "configinfo"
+                } else {
+                    "versions"
+                };
+                failed_rows.push(FailedDumpRow {
+                    file_name: entry.to_string(),
+                    message: format!("ConfigDumpInfo.xml not written: {error:#}"),
+                });
             }
         } else if let Some(extension) = extension::active()
             && let Some(packed_sha1) = extension.packed_sha1()
         {
             // A configuration extension has no `versions` row: its CAS
             // manifest holds the digest of every row instead.
-            config_dump_info::write_extension_config_dump_info(
+            let written = config_dump_info::write_extension_config_dump_info(
                 &output,
                 output_dir,
                 source_version,
                 packed_sha1,
-                ConfigDumpInfoPartialInventoryPolicy::Skip,
+                ConfigDumpInfoPartialInventoryPolicy::Fail,
                 ConfigDumpInfoInventory {
                     file_names: &file_names_owned,
                     metadata_texts: &metadata_audit.rows,
@@ -4366,6 +4929,7 @@ fn dump_table_rows_with_options_mode(
                     configuration_module_groups: &configuration_module_groups,
                 },
             )?;
+            anyhow::ensure!(written, "ConfigDumpInfo.xml not written for extension");
         }
     }
 
@@ -4388,10 +4952,24 @@ fn dump_table_rows_with_options_mode(
     } else {
         RootMetadataInventoryReport::default()
     };
+    for failure in &mut failed_rows {
+        let id = &failure.file_name;
+        let identity = if cf_service_kind(id, source).is_some() {
+            format!("kind=Service name={id}")
+        } else {
+            context.row_identity(id)
+        };
+        failure.message.push_str(&format!(" [id={id} {identity}]"));
+    }
     let (_, written_paths) = output.finish_with_written()?;
     Ok(DumpedTable {
+        skipped_warnings: Vec::new(),
         rows: manifests,
         failed_rows,
+        configuration_id: model_export
+            .as_ref()
+            .and_then(model_export::ModelExport::configuration_id)
+            .map(str::to_owned),
         binary_bytes,
         inflated_rows,
         module_text_rows,
@@ -4422,10 +5000,56 @@ fn read_native_inventory_versions(
     .ok_or_else(|| anyhow!("full Config export has no versions row"))
 }
 
+impl ConfigDumpInfoInventory<'_> {
+    // Native sync skips unlisted bodies when the inventory matches. Report
+    // what the index establishes without pretending to have decoded them.
+    fn skipped_sync_warnings(
+        &self,
+        current: &config_dump_info::CurrentVersions,
+        names: &BTreeMap<String, String>,
+    ) -> Vec<String> {
+        let mut warnings = Vec::new();
+        for id in current.tail.keys() {
+            let owner = id.split_once('.').map_or(id.as_str(), |(owner, _)| owner);
+            if cf_service_kind(id, SourceOrigin::FullInfobase).is_some()
+                || cf_dynamic_alias(id)
+                || self
+                    .template_refs
+                    .get(owner)
+                    .is_some_and(|template| template.orphaned)
+                || self.source_assets.contains_key(id)
+            {
+                continue;
+            }
+            if let Err(error) = config_dump_info::config_dump_top_name(
+                id,
+                names,
+                self.module_text_paths,
+                self.source_assets,
+                self.emitted_source_asset_paths,
+            ) {
+                warnings.push(format!(
+                    "{UNKNOWN_STORAGE_ROW}: skipped by sync [id={id}] {error}"
+                ));
+            }
+        }
+        for id in current.vendors.keys() {
+            if !self.source_assets.contains_key(id) {
+                warnings.push(format!(
+                    "{UNRESOLVED_PARENT_BODY}: vendor .cf has no unique supplier name [id={id}]"
+                ));
+            }
+        }
+        warnings
+    }
+}
+
 fn native_inventory_table_report(timings: MssqlDumpTimingReport) -> DumpedTable {
     DumpedTable {
+        skipped_warnings: Vec::new(),
         rows: Vec::new(),
         failed_rows: Vec::new(),
+        configuration_id: None,
         binary_bytes: 0,
         inflated_rows: 0,
         module_text_rows: 0,
@@ -4579,8 +5203,10 @@ fn dump_table_rows_streamed(
             ..RootMetadataInventoryReport::default()
         };
         return Ok(DumpedTable {
+            skipped_warnings: Vec::new(),
             rows: Vec::new(),
             failed_rows: Vec::new(),
+            configuration_id: None,
             binary_bytes: 0,
             inflated_rows: 0,
             module_text_rows: 0,
@@ -4666,7 +5292,7 @@ fn dump_table_rows_streamed(
     }
     // The dotless metadata read includes the effective versions row, after
     // generation and stage overlays. Check it before any narrower index read
-    // and before an overwrite can clear the previous export.
+    // and before an overwrite can publish a replacement.
     let mut early_versions_blob = None;
     let inventory_verified = if check_full_inventory {
         let blob = config_versions_blob(&metadata_rows)?;
@@ -5450,9 +6076,12 @@ fn dump_table_rows_streamed(
     let index_part_started = Instant::now();
     let index_part_cpu = process_cpu_ms();
     let detail_started = PartClock::start();
+    let configuration_module_groups =
+        configuration_module_groups(&file_names, &index_metadata_texts);
     let mut source_assets = source_asset_paths_with_indexes(
         &write_index_rows,
         &sources,
+        &configuration_module_groups,
         &command_refs,
         &metadata_refs,
         &object_refs,
@@ -5494,6 +6123,7 @@ fn dump_table_rows_streamed(
             &mut source_assets,
             &list_texts,
             &index_file_names,
+            sources.texts,
         );
     }
     detail_ms(
@@ -5598,14 +6228,6 @@ fn dump_table_rows_streamed(
     };
     timings.prepare_standalone_refs_ms += elapsed_ms(index_part_started);
     cpu_add(&mut timings, "prepare.standalone_refs", index_part_cpu);
-    let mut configuration_module_groups = configuration_module_groups(&file_names);
-    // An extension keeps only the root modules it extends; its configuration
-    // row names the header they hang off (see `module_body_paths_from_texts_with_forms`).
-    configuration_module_groups.extend(
-        index_metadata_texts
-            .iter()
-            .filter_map(|row| parse_configuration_header_uuid(&row.text)),
-    );
     // A path claimed by two storage entries is a refusal about those entries,
     // not about the export: both are withheld and named, and everything that
     // claims its path alone is still produced.
@@ -5904,8 +6526,10 @@ fn dump_table_rows_streamed(
             incremental::prepare_output_dir(output_dir)?;
         }
         return Ok(DumpedTable {
+            skipped_warnings: Vec::new(),
             rows: Vec::new(),
             failed_rows: Vec::new(),
+            configuration_id: None,
             binary_bytes: 0,
             inflated_rows: 0,
             module_text_rows: 0,
@@ -5951,6 +6575,7 @@ fn dump_table_rows_streamed(
     // `--base`/`--sync` (#362): the rows of the entries the base lists with
     // their version and name are not converted. The batches below leave
     // out the versions row already checked against the effective headers.
+    let mut skipped_warnings = Vec::new();
     let (mut selection, restore_only) = match incremental {
         Some(plan) => {
             let started = PartClock::start();
@@ -6023,10 +6648,8 @@ fn dump_table_rows_streamed(
                 && selection.full_reason.is_none()
                 && selection.changed.is_empty();
             if unchanged_sync {
-                if missing_root.is_none() {
-                    let mut report = native_inventory_table_report(timings);
-                    report.incremental = Some(plan.summary(0, Vec::new(), &selection));
-                    return Ok(report);
+                if let Some(names) = &names {
+                    skipped_warnings = inventory.skipped_sync_warnings(&current, &names.rows);
                 }
             } else if plan.sync && !current.tail.is_empty() && selection.full_reason.is_none() {
                 // A tail may contain an entire object with no previous
@@ -6060,6 +6683,25 @@ fn dump_table_rows_streamed(
                     },
                     |ids| fetch_binary_rows(sql, database, table, ids, false),
                 )?;
+            }
+            // Supplier lists were already read for the index. An unchanged
+            // list can still name a missing body when other rows changed.
+            if plan.sync {
+                for id in &parent_list_ids {
+                    if (unchanged_sync || selection.unchanged.contains(id))
+                        && let Some(SourceAssetKind::UnresolvedParentList(detail)) =
+                            source_assets.get(id).map(|asset| &asset.kind)
+                    {
+                        skipped_warnings
+                            .push(format!("{UNRESOLVED_PARENT_LIST}: {detail} [id={id}]"));
+                    }
+                }
+            }
+            if unchanged_sync && missing_root.is_none() {
+                let mut report = native_inventory_table_report(timings);
+                report.skipped_warnings = skipped_warnings;
+                report.incremental = Some(plan.summary(0, Vec::new(), &selection));
+                return Ok(report);
             }
             // A missing file is not a changed reference target. Comparing
             // it with the previous descriptor would force a full rewrite.
@@ -6100,6 +6742,7 @@ fn dump_table_rows_streamed(
         convert_file_names.remove(configuration_rows::ROOT);
         convert_file_names.remove(configuration_rows::VERSION);
     }
+    let fail_on_model_fallback = model_writer_enabled && model_export::fail_on_fallback();
     if model_writer_enabled && let Some(model) = &mut model {
         if inventory_scope == RootMetadataInventoryScope::Scoped && extension::active().is_none() {
             model.validate_references_with(&convert_file_names, |error| {
@@ -6111,13 +6754,20 @@ fn dump_table_rows_streamed(
             model.validate_reference_publication(&convert_file_names)?;
         }
         validate_selected_fields(model, &field_rows, &convert_file_names)?;
-        model
-            .prepare_configuration(
-                &convert_file_names,
-                &metadata_rows,
-                &metadata_texts_by_file_name,
-            )
-            .context(CONFIGURATION_NOT_WRITTEN)?;
+        if let Err(error) = model.prepare_configuration(
+            &convert_file_names,
+            &metadata_rows,
+            &metadata_texts_by_file_name,
+        ) {
+            let error = error.context(CONFIGURATION_NOT_WRITTEN);
+            if fail_on_model_fallback
+                && let Err(refusal) =
+                    model_export::check_fallbacks(model.invalid_values(&convert_file_names))
+            {
+                return Err(error.context(refusal));
+            }
+            return Err(error);
+        }
     }
     let publication = incremental
         .zip(selection.as_ref())
@@ -6160,7 +6810,7 @@ fn dump_table_rows_streamed(
     let context = DumpRowContext {
         asset_names: &asset_names,
         output: &output,
-        fail_on_model_fallback: model_writer_enabled && model_export::fail_on_fallback(),
+        fail_on_model_fallback,
         model_export: model.as_ref().filter(|_| model_writer_enabled),
         eds_export: eds_export.as_ref(),
         output_dir,
@@ -6271,7 +6921,9 @@ fn dump_table_rows_streamed(
     let mut checked = BTreeMap::new();
     for batch in build_dump_file_name_batches(&headers, &asset_files) {
         for row in read_batch(&batch, false, &mut timings)? {
-            context.validate_asset_references(&row.file_name, &row.binary, false)?;
+            context
+                .validate_asset_references(&row.file_name, &row.binary, false)
+                .with_context(|| context.row_error_context(&row.file_name))?;
             let name = row.file_name.clone();
             if checked.insert(name.clone(), row).is_some() {
                 bail!("duplicate source asset row {name}");
@@ -6327,7 +6979,17 @@ fn dump_table_rows_streamed(
                 // slower.
                 let dumped_rows = parallel::install(|| {
                     rows.par_iter()
-                        .map(|row| dump_table_binary_row(context, row))
+                        .map(|row| {
+                            let result = dump_table_binary_row(context, row);
+                            if generate_config_dump_info
+                                || replace_output
+                                || inventory_plan.role() == MssqlConfigurationTableRole::Saved
+                            {
+                                result.with_context(|| context.row_error_context(&row.file_name))
+                            } else {
+                                result
+                            }
+                        })
                         .collect::<Vec<_>>()
                 });
                 (dumped_rows, elapsed_ms(process_started), process_cpu)
@@ -6341,7 +7003,16 @@ fn dump_table_rows_streamed(
             timings.process_rows_wall_ms += process_wall_ms;
             cpu_add(&mut timings, "process_rows", process_cpu);
             for dumped in dumped_rows? {
-                let dumped = dumped?;
+                let mut dumped = dumped?;
+                if generate_config_dump_info {
+                    context.account_source_row(
+                        &mut dumped,
+                        SourceOrigin::FullInfobase,
+                        &template_refs,
+                        &source_asset_diagnostics,
+                        &source_asset_discovery_misses,
+                    );
+                }
                 binary_bytes += dumped.binary_bytes;
                 inflated_rows += dumped.inflated_rows;
                 module_text_rows += dumped.module_text_rows;
@@ -6374,17 +7045,7 @@ fn dump_table_rows_streamed(
         }
         Ok(())
     })?;
-    if !model_fallbacks.is_empty() {
-        let failures = model_fallbacks
-            .into_iter()
-            .map(|(name, reason)| format!("{name}: {reason}"))
-            .collect::<Vec<_>>();
-        bail!(
-            "metadata model refused {} descriptor rows:\n{}",
-            failures.len(),
-            failures.join("\n")
-        );
-    }
+    model_export::check_fallbacks(model_fallbacks)?;
     // Check this writer's receipt before advancing ConfigDumpInfo or pruning
     // the tree. An unchanged root or an index-only dependency is not an output.
     if let Some(id) = context
@@ -6497,9 +7158,55 @@ fn dump_table_rows_streamed(
             + metadata_discovery_misses.len(),
     );
 
+    let metadata_root_inventory = if extract_metadata_xml {
+        let indexed_roots =
+            configuration_root_metadata_file_names_from_texts(&index_metadata_texts);
+        let (candidates, candidate_set_complete) = selected_root_metadata_candidates(
+            &selected_metadata_audit,
+            &metadata_file_names,
+            inventory_scope,
+            indexed_roots.as_ref(),
+        );
+        audit_root_metadata_inventory(
+            &candidates,
+            &selected_metadata_audit,
+            &manifests,
+            &metadata_extraction_diagnostics,
+            inventory_scope,
+            candidate_set_complete,
+        )
+    } else {
+        RootMetadataInventoryReport::default()
+    };
+    let mut failed_rows = Vec::new();
+    if generate_config_dump_info {
+        // The root audit also sees unchanged descriptors in an incremental
+        // run. Only converted rows can have failed to write this time.
+        let notes = export_entry_notes(&metadata_root_inventory, &source_asset_completeness);
+        for row in &manifests {
+            let note = notes
+                .get(&row.file_name)
+                .and_then(|entries| export_entry_note(Some(entries), &row.source_outputs()));
+            if let Some(message) = row.source_failure(note.as_deref()) {
+                failed_rows.push(FailedDumpRow {
+                    file_name: row.file_name.clone(),
+                    message,
+                });
+            }
+        }
+    }
+    if !failed_rows.is_empty() && (!collect_all_source_asset_diagnostics || incremental.is_some()) {
+        let messages = failed_rows
+            .iter()
+            .map(|row| row.message.as_str())
+            .collect::<Vec<_>>();
+        bail!("{}", messages.join("\n"));
+    }
     drop(context);
     output.drain()?;
-    if generate_config_dump_info {
+    // Keep the candidate diagnostics, but never checkpoint or publish a
+    // partial tree while the caller is still assembling the manifest.
+    if generate_config_dump_info && failed_rows.is_empty() {
         let started = Instant::now();
         let mut emitted_source_asset_paths = BTreeMap::<String, PathBuf>::new();
         for manifest in &manifests {
@@ -6553,26 +7260,6 @@ fn dump_table_rows_streamed(
         timings.source_asset_config_dump_info_cpu_ms += elapsed_ms(started);
     }
 
-    let metadata_root_inventory = if extract_metadata_xml {
-        let indexed_roots =
-            configuration_root_metadata_file_names_from_texts(&index_metadata_texts);
-        let (candidates, candidate_set_complete) = selected_root_metadata_candidates(
-            &selected_metadata_audit,
-            &metadata_file_names,
-            inventory_scope,
-            indexed_roots.as_ref(),
-        );
-        audit_root_metadata_inventory(
-            &candidates,
-            &selected_metadata_audit,
-            &manifests,
-            &metadata_extraction_diagnostics,
-            inventory_scope,
-            candidate_set_complete,
-        )
-    } else {
-        RootMetadataInventoryReport::default()
-    };
     let removed_files = publication
         .map(|publication| output.publish(publication))
         .transpose()?
@@ -6583,8 +7270,10 @@ fn dump_table_rows_streamed(
         .zip(selection.as_ref())
         .map(|(plan, selection)| plan.summary(written.files as usize, removed_files, selection));
     Ok(DumpedTable {
+        skipped_warnings,
         rows: manifests,
-        failed_rows: Vec::new(),
+        failed_rows,
+        configuration_id: None,
         binary_bytes,
         inflated_rows,
         module_text_rows,
@@ -7527,6 +8216,7 @@ fn dump_table_row_bytes(
 
     let mut source_asset_rows = 0;
     let mut emitted_help = false;
+    let mut no_file_kind = None;
     let mut source_assets = SourceAssetCompletenessReport::default();
     let source_asset_relative = if metadata_xml_relative.is_none() {
         let started = Instant::now();
@@ -7555,7 +8245,8 @@ fn dump_table_row_bytes(
                     &mut timings,
                 )?;
                 let (emitted, primary_path, form_diagnostics, typed_rejection) = match written {
-                    WrittenSourceAsset::NativeOmission => {
+                    WrittenSourceAsset::NativeOmission(kind) => {
+                        no_file_kind = Some(kind);
                         source_assets.native_omitted += 1;
                         (None, asset.primary_path.clone(), Vec::new(), None)
                     }
@@ -7652,6 +8343,11 @@ fn dump_table_row_bytes(
                 emitted.then_some(asset_path)
             }
             None => {
+                // Streamed discovery has only headers. Only the actual
+                // payload can prove the native empty-aggregate omission.
+                if empty_aggregate_body(context, file_name, bytes) {
+                    no_file_kind = Some("EmptyAggregates");
+                }
                 timings.source_asset_cpu_ms += elapsed_ms(started);
                 None
             }
@@ -7744,6 +8440,10 @@ fn dump_table_row_bytes(
         None
     };
 
+    let warning_detail = static_source_asset.and_then(|asset| match &asset.kind {
+        SourceAssetKind::UnresolvedParentList(detail) => Some(detail.clone()),
+        _ => None,
+    });
     Ok(DumpedRow {
         manifest: MssqlDumpRowManifest {
             file_name: file_name.to_string(),
@@ -7756,7 +8456,11 @@ fn dump_table_row_bytes(
             metadata_xml_path: metadata_xml_relative,
             source_asset_path: source_asset_relative,
             emitted_help,
-            native_source_asset_omitted: source_assets.native_omitted != 0,
+            no_file_kind,
+            omission_identity: None,
+            omission_failure: None,
+            warning: warning_detail.as_ref().map(|_| UNRESOLVED_PARENT_LIST),
+            warning_detail,
         },
         binary_bytes: bytes.len(),
         inflated_rows,
@@ -10956,19 +11660,6 @@ enum MetadataChildFillValue {
     },
 }
 
-#[derive(Clone)]
-struct GeneratedTypeEntry {
-    name: String,
-    type_id: String,
-}
-
-impl From<owner_graph::DecodedGeneratedType> for GeneratedTypeEntry {
-    fn from(value: owner_graph::DecodedGeneratedType) -> Self {
-        let (name, _category, type_id, _value_id) = value.into_parts();
-        Self { name, type_id }
-    }
-}
-
 #[derive(Debug, Clone, Eq, PartialEq)]
 struct HttpServiceUrlTemplateProperties {
     header: MetadataHeader,
@@ -11240,117 +11931,12 @@ fn parse_indexed_generated_types_from_text(
     row: &MetadataTextRow,
 ) -> Option<Vec<IndexedGeneratedType>> {
     let text = row.text.as_str();
-    let object_code = row.object_code?;
     let header = row.header.as_ref()?;
     let root_fields = split_1c_braced_fields(text, 0)?;
     let object_text = *root_fields.get(1)?;
     let fields = split_1c_braced_fields(object_text, 0)?;
-    let mut entries = Vec::new();
-    let header_index = metadata_header_field_index(&fields, &row.file_name);
-
-    // Historical owners keep their generated type pairs. The header position
-    // distinguishes shared revisions, e.g. Document and ExchangePlan at 37.
-    use ibcmd_format_schema::{
-        SlotAccounting, basic_db_object, basic_register, catalog,
-        chart_of_characteristic_types as chart, defined_type, document, enum_object, exchange_plan,
-    };
-    use ibcmd_schema::metadata_kind::{CATALOG_KIND, DOCUMENT_KIND};
-    let owner = header_index.and_then(|index| {
-        basic_db_object::owner_kind_and_folder_with_header(object_code, fields.len(), Some(index))
-    });
-    let schema_code = match owner {
-        Some((CATALOG_KIND, _)) => catalog::BASE.revision.revision_tag.parse().ok()?,
-        Some((DOCUMENT_KIND, _)) => document::BASE.revision.revision_tag.parse().ok()?,
-        Some((exchange_plan::KIND, _)) => exchange_plan::BASE.revision.revision_tag.parse().ok()?,
-        Some((chart::KIND, _)) => chart::BASE.revision.revision_tag.parse().ok()?,
-        Some((enum_object::KIND, _)) => enum_object::BASE.revision.revision_tag.parse().ok()?,
-        _ => basic_register::generated_type_code(object_code, fields.len(), header_index),
-    };
-    let defined_code = defined_type::BASE.revision.revision_tag.parse::<u32>().ok();
-    if Some(schema_code) == defined_code {
-        push_indexed_generated_type(
-            &mut entries,
-            &fields,
-            defined_type_slot(SlotAccounting::GeneratedTypeId(defined_type::KIND))?,
-            defined_type::KIND,
-            &header.name,
-            generated_type_dcs_policy(Some(defined_type::KIND)),
-        );
-    }
-    for schema in raw_generated_type_schemas() {
-        if schema.matches(schema_code, header_index, &fields) {
-            push_indexed_generated_type_slots(
-                &mut entries,
-                &fields,
-                schema.slots,
-                schema_code,
-                &header.name,
-            );
-        }
-    }
-
-    // Accounting revision 20 shares the type prefix of 21 but the numeric
-    // code of modern Enum and Report. Only the register header disambiguates it.
-    if object_code == 20
-        && matches!(
-            basic_register::owner_kind_and_folder(object_code, fields.len(), header_index),
-            Some((ibcmd_schema::metadata_kind::ACCOUNTING_REGISTER_KIND, _))
-        )
-    {
-        let start_index = ibcmd_format_schema::accounting_register::REV_21_SLOTS
-            .iter()
-            .position(|slot| {
-                matches!(
-                    slot,
-                    ibcmd_format_schema::SlotAccounting::GeneratedTypeId(_)
-                )
-            })?;
-        push_indexed_accounting_register_generated_type_entries(
-            &mut entries,
-            &fields,
-            start_index,
-            &header.name,
-        );
-    }
-    if object_code == 21 {
-        let register_kind = if is_code21_accounting_register_fields(&fields, &row.file_name) {
-            "AccountingRegister"
-        } else {
-            "CalculationRegister"
-        };
-        let start_index =
-            register_generated_type_start_index(register_kind, &fields, &row.file_name)?;
-        if register_kind == "AccountingRegister" {
-            push_indexed_accounting_register_generated_type_entries(
-                &mut entries,
-                &fields,
-                start_index,
-                &header.name,
-            );
-        } else {
-            match parse_exact_calculation_register_generated_types(&fields, header) {
-                Some(Some(generated_types)) => {
-                    entries.extend(indexed_generated_types_from_entries(&generated_types));
-                }
-                Some(None) => push_indexed_register_generated_type_entries(
-                    &mut entries,
-                    &fields,
-                    start_index,
-                    register_kind,
-                    &header.name,
-                ),
-                None => return Some(Vec::new()),
-            }
-        }
-    }
-    if object_code == 22 && header_index != Some(1) && field_is_unsigned_integer(fields.get(1)) {
-        push_indexed_accounting_register_generated_type_entries(
-            &mut entries,
-            &fields,
-            2,
-            &header.name,
-        );
-    }
+    let mut entries =
+        generated_types::index_owner(row, &root_fields, &fields, header).unwrap_or_default();
     push_indexed_tabular_section_generated_types(&mut entries, text, &header.name);
 
     Some(entries)
@@ -11496,495 +12082,116 @@ fn parse_indexed_recalculation_generated_types_from_text(
     (entries.len() == 3).then_some(entries)
 }
 
-#[derive(Clone, Copy)]
-struct RawGeneratedTypeSlot {
-    field_index: usize,
-    generated_type: &'static str,
-}
+mod generated_types {
+    //! The revision number belongs to an owner family. Only a matching layout
+    //! can give a type UUID its Designer name.
+    use super::{
+        IndexedGeneratedType, MetadataHeader, MetadataTextRow, generated_type_dcs_policy,
+        metadata_header_field_index, parse_information_register_non_zero_uuid, parse_uuid_field,
+        parse_wrapped_register_owner_header, push_indexed_generated_type,
+    };
+    use ibcmd_format_schema::{ObjectKind, SlotAccounting, generated_types as schema};
+    use std::collections::BTreeSet;
 
-#[derive(Clone, Copy)]
-enum RawGeneratedTypeCondition {
-    HeaderIndex(usize),
-    FieldCount(usize),
-    FieldPrefix(usize, &'static str),
-    FieldUuid(usize),
-    FieldUuidRange(usize, usize),
-}
-
-#[derive(Clone, Copy)]
-struct RawGeneratedTypeSchema {
-    object_codes: &'static [u32],
-    conditions: &'static [RawGeneratedTypeCondition],
-    slots: &'static [RawGeneratedTypeSlot],
-}
-
-impl RawGeneratedTypeSchema {
-    fn matches(self, object_code: u32, header_index: Option<usize>, fields: &[&str]) -> bool {
-        self.object_codes.contains(&object_code)
-            && self.conditions.iter().all(|condition| match *condition {
-                RawGeneratedTypeCondition::HeaderIndex(expected) => header_index == Some(expected),
-                RawGeneratedTypeCondition::FieldCount(expected) => fields.len() == expected,
-                RawGeneratedTypeCondition::FieldPrefix(index, prefix) => {
-                    field_starts_with(fields.get(index), prefix)
+    fn valid_pairs(
+        kind: ObjectKind,
+        slots: &[SlotAccounting],
+        fields: &[&str],
+        expected: &MetadataHeader,
+    ) -> bool {
+        use ObjectKind::*;
+        use SlotAccounting::*;
+        if kind == CalculationRegister {
+            let mut ids = BTreeSet::new();
+            for (slot, raw) in slots.iter().zip(fields) {
+                match slot {
+                    WrappedHeader => {
+                        let parsed = parse_wrapped_register_owner_header(raw);
+                        if parsed.as_ref() != Some(expected) {
+                            return false;
+                        }
+                    }
+                    GeneratedTypeId(_) | GeneratedValueId(_) => {
+                        let Some(id) = parse_information_register_non_zero_uuid(raw) else {
+                            return false;
+                        };
+                        if !ids.insert(id.to_ascii_lowercase()) {
+                            return false;
+                        }
+                    }
+                    _ if metadata_header_field_index(&[*raw], &expected.uuid).is_some() => {
+                        return false;
+                    }
+                    _ => {}
                 }
-                RawGeneratedTypeCondition::FieldUuid(index) => fields
-                    .get(index)
-                    .copied()
-                    .and_then(parse_uuid_field)
-                    .is_some(),
-                RawGeneratedTypeCondition::FieldUuidRange(start, count) => start
-                    .checked_add(count)
-                    .and_then(|end| fields.get(start..end))
-                    .is_some_and(|fields| {
-                        fields.iter().all(|field| parse_uuid_field(field).is_some())
-                    }),
-            })
-    }
-}
-
-const RAW_GENERATED_TYPE_SCHEMAS: &[RawGeneratedTypeSchema] = &[
-    RawGeneratedTypeSchema {
-        object_codes: &[6],
-        conditions: &[
-            RawGeneratedTypeCondition::HeaderIndex(7),
-            RawGeneratedTypeCondition::FieldUuidRange(1, 6),
-        ],
-        slots: &[
-            RawGeneratedTypeSlot {
-                field_index: 1,
-                generated_type: "SequenceRecord",
-            },
-            RawGeneratedTypeSlot {
-                field_index: 3,
-                generated_type: "SequenceManager",
-            },
-            RawGeneratedTypeSlot {
-                field_index: 5,
-                generated_type: "SequenceRecordSet",
-            },
-        ],
-    },
-    RawGeneratedTypeSchema {
-        object_codes: &[16],
-        conditions: &[],
-        slots: &[
-            RawGeneratedTypeSlot {
-                field_index: 2,
-                generated_type: "ConstantManager",
-            },
-            RawGeneratedTypeSlot {
-                field_index: 4,
-                generated_type: "ConstantValueManager",
-            },
-            RawGeneratedTypeSlot {
-                field_index: 13,
-                generated_type: "ConstantValueKey",
-            },
-        ],
-    },
-    RawGeneratedTypeSchema {
-        object_codes: &[30],
-        conditions: &[],
-        slots: &[
-            RawGeneratedTypeSlot {
-                field_index: 3,
-                generated_type: "BusinessProcessObject",
-            },
-            RawGeneratedTypeSlot {
-                field_index: 5,
-                generated_type: "BusinessProcessRef",
-            },
-            RawGeneratedTypeSlot {
-                field_index: 7,
-                generated_type: "BusinessProcessSelection",
-            },
-            RawGeneratedTypeSlot {
-                field_index: 9,
-                generated_type: "BusinessProcessList",
-            },
-            RawGeneratedTypeSlot {
-                field_index: 11,
-                generated_type: "BusinessProcessManager",
-            },
-            RawGeneratedTypeSlot {
-                field_index: 13,
-                generated_type: "BusinessProcessRoutePointRef",
-            },
-        ],
-    },
-    RawGeneratedTypeSchema {
-        object_codes: &[36, 37],
-        conditions: &[],
-        slots: &[
-            RawGeneratedTypeSlot {
-                field_index: 1,
-                generated_type: "ExchangePlanObject",
-            },
-            RawGeneratedTypeSlot {
-                field_index: 3,
-                generated_type: "ExchangePlanRef",
-            },
-            RawGeneratedTypeSlot {
-                field_index: 5,
-                generated_type: "ExchangePlanSelection",
-            },
-            RawGeneratedTypeSlot {
-                field_index: 7,
-                generated_type: "ExchangePlanList",
-            },
-            RawGeneratedTypeSlot {
-                field_index: 9,
-                generated_type: "ExchangePlanManager",
-            },
-        ],
-    },
-    RawGeneratedTypeSchema {
-        object_codes: &[40],
-        conditions: &[],
-        slots: &[
-            RawGeneratedTypeSlot {
-                field_index: 1,
-                generated_type: "DocumentObject",
-            },
-            RawGeneratedTypeSlot {
-                field_index: 3,
-                generated_type: "DocumentRef",
-            },
-            RawGeneratedTypeSlot {
-                field_index: 26,
-                generated_type: "DocumentManager",
-            },
-        ],
-    },
-    RawGeneratedTypeSchema {
-        object_codes: &[17],
-        conditions: &[],
-        slots: &[
-            RawGeneratedTypeSlot {
-                field_index: 1,
-                generated_type: "DataProcessorObject",
-            },
-            RawGeneratedTypeSlot {
-                field_index: 7,
-                generated_type: "DataProcessorManager",
-            },
-        ],
-    },
-    // Revision 16 shares its discriminator with Constant. The schema owns
-    // both its complete shape and the generated type pair positions.
-    RawGeneratedTypeSchema {
-        object_codes: &[DataProcessorRevision16Layout::OBJECT_CODE],
-        conditions: &[
-            RawGeneratedTypeCondition::HeaderIndex(DataProcessorRevision16Layout::HEADER_INDEX),
-            RawGeneratedTypeCondition::FieldCount(DataProcessorRevision16Layout::FIELD_COUNT),
-        ],
-        slots: &[
-            RawGeneratedTypeSlot {
-                field_index: DataProcessorRevision16Layout::OBJECT_TYPE_ID,
-                generated_type: "DataProcessorObject",
-            },
-            RawGeneratedTypeSlot {
-                field_index: DataProcessorRevision16Layout::MANAGER_TYPE_ID,
-                generated_type: "DataProcessorManager",
-            },
-        ],
-    },
-    RawGeneratedTypeSchema {
-        object_codes: &[19],
-        conditions: &[],
-        slots: &[
-            RawGeneratedTypeSlot {
-                field_index: 1,
-                generated_type: "ReportObject",
-            },
-            RawGeneratedTypeSlot {
-                field_index: 12,
-                generated_type: "ReportManager",
-            },
-        ],
-    },
-    RawGeneratedTypeSchema {
-        object_codes: &[2],
-        conditions: &[
-            RawGeneratedTypeCondition::HeaderIndex(1),
-            RawGeneratedTypeCondition::FieldPrefix(1, "{0,"),
-        ],
-        slots: &[RawGeneratedTypeSlot {
-            field_index: 2,
-            generated_type: "SettingsStorageManager",
-        }],
-    },
-    RawGeneratedTypeSchema {
-        object_codes: &[56, 57],
-        conditions: &[],
-        slots: &[
-            RawGeneratedTypeSlot {
-                field_index: 1,
-                generated_type: "CatalogObject",
-            },
-            RawGeneratedTypeSlot {
-                field_index: 3,
-                generated_type: "CatalogRef",
-            },
-            RawGeneratedTypeSlot {
-                field_index: 5,
-                generated_type: "CatalogSelection",
-            },
-            RawGeneratedTypeSlot {
-                field_index: 7,
-                generated_type: "CatalogList",
-            },
-            RawGeneratedTypeSlot {
-                field_index: 34,
-                generated_type: "CatalogManager",
-            },
-        ],
-    },
-    RawGeneratedTypeSchema {
-        object_codes: &[20],
-        conditions: &[RawGeneratedTypeCondition::HeaderIndex(5)],
-        slots: &[RawGeneratedTypeSlot {
-            field_index: 1,
-            generated_type: "EnumRef",
-        }],
-    },
-    // The 8.5 report record: `20` with its header at index 3, the 8.3.27
-    // `19` record plus one appended member (`<AuxiliaryVariantForm>`), whose
-    // generated types sit where `19` puts them. An enum `20` keeps its header
-    // at index 5, which is what tells the two apart (`metadata_source_for_
-    // object_fields` reads the same distinction).
-    RawGeneratedTypeSchema {
-        object_codes: &[20],
-        conditions: &[RawGeneratedTypeCondition::HeaderIndex(3)],
-        slots: &[
-            RawGeneratedTypeSlot {
-                field_index: 1,
-                generated_type: "ReportObject",
-            },
-            RawGeneratedTypeSlot {
-                field_index: 12,
-                generated_type: "ReportManager",
-            },
-        ],
-    },
-    RawGeneratedTypeSchema {
-        object_codes: &[28],
-        conditions: &[],
-        slots: &[RawGeneratedTypeSlot {
-            field_index: 9,
-            generated_type: "AccumulationRegisterRecordSet",
-        }],
-    },
-    RawGeneratedTypeSchema {
-        object_codes: &[33],
-        conditions: &[
-            RawGeneratedTypeCondition::FieldUuid(1),
-            RawGeneratedTypeCondition::HeaderIndex(
-                ibcmd_format_schema::basic_register::INFORMATION_REGISTER_HEADER_INDEX,
-            ),
-        ],
-        slots: &[
-            RawGeneratedTypeSlot {
-                field_index: 1,
-                generated_type: "InformationRegisterRecord",
-            },
-            RawGeneratedTypeSlot {
-                field_index: 3,
-                generated_type: "InformationRegisterManager",
-            },
-            RawGeneratedTypeSlot {
-                field_index: 5,
-                generated_type: "InformationRegisterSelection",
-            },
-            RawGeneratedTypeSlot {
-                field_index: 7,
-                generated_type: "InformationRegisterList",
-            },
-            RawGeneratedTypeSlot {
-                field_index: 9,
-                generated_type: "InformationRegisterRecordSet",
-            },
-            RawGeneratedTypeSlot {
-                field_index: 11,
-                generated_type: "InformationRegisterRecordKey",
-            },
-            RawGeneratedTypeSlot {
-                field_index: 13,
-                generated_type: "InformationRegisterRecordManager",
-            },
-        ],
-    },
-    RawGeneratedTypeSchema {
-        object_codes: &[33],
-        conditions: &[RawGeneratedTypeCondition::HeaderIndex(1)],
-        slots: &[
-            RawGeneratedTypeSlot {
-                field_index: 3,
-                generated_type: "TaskObject",
-            },
-            RawGeneratedTypeSlot {
-                field_index: 5,
-                generated_type: "TaskRef",
-            },
-            RawGeneratedTypeSlot {
-                field_index: 7,
-                generated_type: "TaskSelection",
-            },
-            RawGeneratedTypeSlot {
-                field_index: 9,
-                generated_type: "TaskList",
-            },
-            RawGeneratedTypeSlot {
-                field_index: 11,
-                generated_type: "TaskManager",
-            },
-        ],
-    },
-    RawGeneratedTypeSchema {
-        object_codes: &[34],
-        conditions: &[
-            RawGeneratedTypeCondition::HeaderIndex(13),
-            RawGeneratedTypeCondition::FieldUuidRange(1, 12),
-        ],
-        slots: &[
-            RawGeneratedTypeSlot {
-                field_index: 1,
-                generated_type: "ChartOfCharacteristicTypesObject",
-            },
-            RawGeneratedTypeSlot {
-                field_index: 3,
-                generated_type: "ChartOfCharacteristicTypesRef",
-            },
-            RawGeneratedTypeSlot {
-                field_index: 5,
-                generated_type: "ChartOfCharacteristicTypesSelection",
-            },
-            RawGeneratedTypeSlot {
-                field_index: 7,
-                generated_type: "ChartOfCharacteristicTypesList",
-            },
-            RawGeneratedTypeSlot {
-                field_index: 9,
-                generated_type: "Characteristic",
-            },
-            RawGeneratedTypeSlot {
-                field_index: 11,
-                generated_type: "ChartOfCharacteristicTypesManager",
-            },
-        ],
-    },
-    RawGeneratedTypeSchema {
-        object_codes: &[35],
-        conditions: &[
-            RawGeneratedTypeCondition::HeaderIndex(1),
-            RawGeneratedTypeCondition::FieldUuidRange(2, 22),
-        ],
-        slots: &[
-            RawGeneratedTypeSlot {
-                field_index: 2,
-                generated_type: "ChartOfCalculationTypesObject",
-            },
-            RawGeneratedTypeSlot {
-                field_index: 4,
-                generated_type: "ChartOfCalculationTypesRef",
-            },
-            RawGeneratedTypeSlot {
-                field_index: 6,
-                generated_type: "ChartOfCalculationTypesSelection",
-            },
-            RawGeneratedTypeSlot {
-                field_index: 8,
-                generated_type: "ChartOfCalculationTypesList",
-            },
-            RawGeneratedTypeSlot {
-                field_index: 10,
-                generated_type: "ChartOfCalculationTypesManager",
-            },
-            RawGeneratedTypeSlot {
-                field_index: 12,
-                generated_type: "DisplacingCalculationTypes",
-            },
-            RawGeneratedTypeSlot {
-                field_index: 14,
-                generated_type: "DisplacingCalculationTypesRow",
-            },
-            RawGeneratedTypeSlot {
-                field_index: 16,
-                generated_type: "BaseCalculationTypes",
-            },
-            RawGeneratedTypeSlot {
-                field_index: 18,
-                generated_type: "BaseCalculationTypesRow",
-            },
-            RawGeneratedTypeSlot {
-                field_index: 20,
-                generated_type: "LeadingCalculationTypes",
-            },
-            RawGeneratedTypeSlot {
-                field_index: 22,
-                generated_type: "LeadingCalculationTypesRow",
-            },
-        ],
-    },
-    RawGeneratedTypeSchema {
-        object_codes: &[32],
-        conditions: &[
-            RawGeneratedTypeCondition::HeaderIndex(15),
-            RawGeneratedTypeCondition::FieldUuidRange(1, 14),
-        ],
-        slots: &[
-            RawGeneratedTypeSlot {
-                field_index: 1,
-                generated_type: "ChartOfAccountsObject",
-            },
-            RawGeneratedTypeSlot {
-                field_index: 3,
-                generated_type: "ChartOfAccountsRef",
-            },
-            RawGeneratedTypeSlot {
-                field_index: 5,
-                generated_type: "ChartOfAccountsSelection",
-            },
-            RawGeneratedTypeSlot {
-                field_index: 7,
-                generated_type: "ChartOfAccountsList",
-            },
-            RawGeneratedTypeSlot {
-                field_index: 9,
-                generated_type: "ChartOfAccountsManager",
-            },
-            RawGeneratedTypeSlot {
-                field_index: 11,
-                generated_type: "ChartOfAccountsExtDimensionTypes",
-            },
-            RawGeneratedTypeSlot {
-                field_index: 13,
-                generated_type: "ChartOfAccountsExtDimensionTypesRow",
-            },
-        ],
-    },
-];
-
-fn raw_generated_type_schemas() -> &'static [RawGeneratedTypeSchema] {
-    RAW_GENERATED_TYPE_SCHEMAS
-}
-
-fn push_indexed_generated_type_slots(
-    entries: &mut Vec<IndexedGeneratedType>,
-    fields: &[&str],
-    slots: &[RawGeneratedTypeSlot],
-    object_code: u32,
-    name: &str,
-) {
-    for slot in slots {
-        push_indexed_generated_type(
-            entries,
-            fields,
-            slot.field_index,
-            slot.generated_type,
-            name,
-            raw_generated_type_dcs_policy(object_code, slot.field_index),
+            }
+        }
+        let check_all = matches!(
+            kind,
+            Sequence | ChartOfAccounts | ChartOfCalculationTypes | ChartOfCharacteristicTypes
         );
+        slots.iter().zip(fields).all(|(slot, raw)| match slot {
+            GeneratedTypeId(_) | GeneratedValueId(_) if check_all => {
+                parse_uuid_field(raw).is_some()
+            }
+            GeneratedTypeId("Record") if kind == InformationRegister => {
+                parse_uuid_field(raw).is_some()
+            }
+            ConstDefault(value) if kind == AccountingRegister => raw.trim() == *value,
+            WrappedHeader if kind == SettingsStorage => {
+                parse_wrapped_register_owner_header(raw).as_ref() == Some(expected)
+            }
+            _ => true,
+        })
+    }
+
+    pub(super) fn index_owner(
+        row: &MetadataTextRow,
+        root: &[&str],
+        fields: &[&str],
+        header: &MetadataHeader,
+    ) -> Option<Vec<IndexedGeneratedType>> {
+        let code = row.object_code?;
+        let position = metadata_header_field_index(fields, &row.file_name);
+        let mut entries = Vec::new();
+        let tag = fields.first()?.trim();
+        let (owner, slots) = if let Some(index) = position {
+            if tag.parse::<u32>().ok()? != code {
+                return None;
+            }
+            schema::layout(tag, fields.len(), index).or_else(|| {
+                schema::partial_layout(
+                    row.kind.as_deref()?,
+                    tag,
+                    fields.len(),
+                    index,
+                    matches!(root, [_, _]),
+                )
+            })?
+        } else {
+            schema::detached_processor(row.kind.as_deref()?, root.first()?.trim(), code, fields)?
+        };
+        if !valid_pairs(owner.kind, slots, fields, header) {
+            return None;
+        }
+        for (index, slot) in slots.iter().enumerate() {
+            let SlotAccounting::GeneratedTypeId(category) = *slot else {
+                continue;
+            };
+            if !owner.indexes(category) {
+                continue;
+            }
+            let produced = owner.types.iter().find(|p| p.category == category)?;
+            push_indexed_generated_type(
+                &mut entries,
+                fields,
+                index,
+                produced.designer_type_prefix,
+                &header.name,
+                generated_type_dcs_policy(Some(category)),
+            );
+        }
+        Some(entries)
     }
 }
 
@@ -12141,13 +12348,6 @@ fn generated_type_dcs_policy(category: Option<&str>) -> GeneratedTypeDcsPolicy {
     }
 }
 
-fn raw_generated_type_dcs_policy(object_code: u32, field_index: usize) -> GeneratedTypeDcsPolicy {
-    match (object_code, field_index) {
-        (34, 9) => GeneratedTypeDcsPolicy::TypeSet,
-        _ => GeneratedTypeDcsPolicy::Type,
-    }
-}
-
 fn xml_attribute_value_ns(
     reader: &NsReader<&[u8]>,
     event: &quick_xml::events::BytesStart<'_>,
@@ -12182,56 +12382,6 @@ fn push_indexed_generated_type(
             reference: format!("cfg:{generated_type}.{name}"),
             dcs_policy,
         });
-    }
-}
-
-fn push_indexed_register_generated_type_entries(
-    entries: &mut Vec<IndexedGeneratedType>,
-    fields: &[&str],
-    start_index: usize,
-    type_prefix: &str,
-    name: &str,
-) {
-    for (offset, suffix) in register_generated_type_suffixes() {
-        push_indexed_generated_type(
-            entries,
-            fields,
-            start_index + offset,
-            &format!("{type_prefix}{suffix}"),
-            name,
-            GeneratedTypeDcsPolicy::Type,
-        );
-    }
-}
-
-fn indexed_generated_types_from_entries(
-    entries: &[GeneratedTypeEntry],
-) -> Vec<IndexedGeneratedType> {
-    entries
-        .iter()
-        .map(|entry| IndexedGeneratedType {
-            type_id: entry.type_id.clone(),
-            reference: format!("cfg:{}", entry.name),
-            dcs_policy: GeneratedTypeDcsPolicy::Type,
-        })
-        .collect()
-}
-
-fn push_indexed_accounting_register_generated_type_entries(
-    entries: &mut Vec<IndexedGeneratedType>,
-    fields: &[&str],
-    start_index: usize,
-    name: &str,
-) {
-    for (offset, suffix, _) in accounting_register_generated_type_slots() {
-        push_indexed_generated_type(
-            entries,
-            fields,
-            start_index + offset,
-            &format!("AccountingRegister{suffix}"),
-            name,
-            GeneratedTypeDcsPolicy::Type,
-        );
     }
 }
 
@@ -12316,15 +12466,16 @@ fn template_fields(fields: &[&str], uuid: &str) -> Option<TemplateDeclaration> {
     use ibcmd_format_schema::{basic_template, common_template};
 
     let tag = fields.first()?.trim();
-    let common = tag != basic_template::BASE.revision.revision_tag;
-    let revision = if common {
-        common_template::record_revision(tag)?
+    let (common, revision) = if let Some(owned) = basic_template::record_revision(tag) {
+        (false, owned)
     } else {
-        &basic_template::BASE.revision
+        (true, common_template::record_revision(tag)?)
     };
-    // The owned index also sees rows with a trailing zero inside the
+    // The revision 2 index also sees rows with a trailing zero inside the
     // payload. The full IR decoder validates the enclosing record on export.
-    if fields.len() < revision.arity || (common && fields.len() != revision.arity) {
+    if fields.len() < revision.arity
+        || (revision != &basic_template::BASE.revision && fields.len() != revision.arity)
+    {
         return None;
     }
     let header_index = metadata_header_field_index(fields, uuid)?;
@@ -12493,12 +12644,6 @@ fn enclosing_counted_block_start(text: &str, content_start: usize) -> Option<usi
 fn field_starts_with(field: Option<&&str>, prefix: &str) -> bool {
     field
         .map(|value| value.trim_start().starts_with(prefix))
-        .unwrap_or(false)
-}
-
-fn field_is_unsigned_integer(field: Option<&&str>) -> bool {
-    field
-        .map(|value| value.trim().chars().all(|ch| ch.is_ascii_digit()))
         .unwrap_or(false)
 }
 
@@ -13237,37 +13382,6 @@ fn parse_wrapped_register_owner_header(value: &str) -> Option<MetadataHeader> {
     parse_information_register_owner_header(wrapper.get(1)?)
 }
 
-fn validate_exact_wrapped_register_owner_layout(
-    fields: &[&str],
-    expected_header: &MetadataHeader,
-    expected_code: &str,
-    expected_field_count: usize,
-    expected_header_index: usize,
-) -> Option<bool> {
-    if fields.first().map(|field| field.trim()) != Some(expected_code)
-        || fields.len() != expected_field_count
-    {
-        return Some(false);
-    }
-
-    let parsed_header = parse_wrapped_register_owner_header(fields.get(expected_header_index)?)?;
-    let mut matching_header_indexes = fields.iter().enumerate().filter_map(|(index, field)| {
-        (metadata_header_field_index(&[*field], &expected_header.uuid) == Some(0)).then_some(index)
-    });
-    if matching_header_indexes.next() != Some(expected_header_index)
-        || matching_header_indexes.next().is_some()
-        || !parsed_header
-            .uuid
-            .eq_ignore_ascii_case(&expected_header.uuid)
-        || parsed_header.name != expected_header.name
-        || parsed_header.synonyms != expected_header.synonyms
-        || parsed_header.comment != expected_header.comment
-    {
-        return None;
-    }
-    Some(true)
-}
-
 fn unique_case_insensitive_object_reference<'a>(
     uuid: &str,
     object_refs: &'a BTreeMap<String, String>,
@@ -13277,73 +13391,6 @@ fn unique_case_insensitive_object_reference<'a>(
         .filter(|(candidate, _)| candidate.eq_ignore_ascii_case(uuid));
     let (_, reference) = matches.next()?;
     matches.next().is_none().then_some(reference.as_str())
-}
-
-const CALCULATION_REGISTER_GENERATED_TYPE_SLOTS: &[(usize, usize, &str, &str)] = &[
-    (1, 2, "CalculationRegisterRecord", "Record"),
-    (3, 4, "CalculationRegisterManager", "Manager"),
-    (5, 6, "CalculationRegisterSelection", "Selection"),
-    (7, 8, "CalculationRegisterList", "List"),
-    (9, 10, "CalculationRegisterRecordSet", "RecordSet"),
-    (11, 12, "CalculationRegisterRecordKey", "RecordKey"),
-    (13, 14, "RecalculationsManager", "Recalcs"),
-];
-
-fn parse_exact_calculation_register_generated_types(
-    fields: &[&str],
-    expected_header: &MetadataHeader,
-) -> Option<Option<Vec<GeneratedTypeEntry>>> {
-    if !validate_exact_wrapped_register_owner_layout(fields, expected_header, "21", 33, 15)? {
-        return Some(None);
-    }
-
-    let mut ids = BTreeSet::new();
-    let mut entries = Vec::with_capacity(CALCULATION_REGISTER_GENERATED_TYPE_SLOTS.len());
-    for (type_index, value_index, name, _category) in CALCULATION_REGISTER_GENERATED_TYPE_SLOTS {
-        let type_id = parse_information_register_non_zero_uuid(fields.get(*type_index)?)?;
-        let value_id = parse_information_register_non_zero_uuid(fields.get(*value_index)?)?;
-        if !ids.insert(type_id.to_ascii_lowercase()) || !ids.insert(value_id.to_ascii_lowercase()) {
-            return None;
-        }
-        entries.push(GeneratedTypeEntry {
-            name: format!("{name}.{}", expected_header.name),
-            type_id,
-        });
-    }
-
-    Some(Some(entries))
-}
-
-fn register_generated_type_start_index(kind: &str, fields: &[&str], uuid: &str) -> Option<usize> {
-    match kind {
-        "AccountingRegister" if is_code21_accounting_register_fields(fields, uuid) => Some(1),
-        "AccountingRegister" => Some(2),
-        "AccumulationRegister" | "CalculationRegister" => Some(1),
-        _ => None,
-    }
-}
-
-fn register_generated_type_suffixes() -> &'static [(usize, &'static str)] {
-    &[
-        (0, "Object"),
-        (2, "Manager"),
-        (4, "Selection"),
-        (6, "List"),
-        (8, "RecordSet"),
-        (10, "RecordKey"),
-    ]
-}
-
-fn accounting_register_generated_type_slots() -> &'static [(usize, &'static str, &'static str)] {
-    &[
-        (0, "Record", "Record"),
-        (2, "ExtDimensions", "ExtDimensions"),
-        (4, "RecordSet", "RecordSet"),
-        (6, "RecordKey", "RecordKey"),
-        (8, "Selection", "Selection"),
-        (10, "List", "List"),
-        (12, "Manager", "Manager"),
-    ]
 }
 
 fn register_child_object_tag(kind: &str, text: &str, marker_start: usize) -> Option<&'static str> {
@@ -15967,13 +16014,15 @@ const MODULE_BODY_SUFFIXES: &[&str] = &["0", "1", "2", "3", "5", "6", "7", "8", 
 fn prepare_dump_output(
     output_dir: &Path,
     table: &str,
-    replace_output: bool,
+    require_empty: bool,
     write_binary_rows: bool,
     inflate: bool,
     extract_module_text: bool,
 ) -> Result<()> {
-    if replace_output {
-        prepare_output_dir(output_dir, true)?;
+    if require_empty {
+        // A streamed overwrite now targets an empty stage or a fresh
+        // destination. Never clear files that appeared during preflight.
+        prepare_output_dir(output_dir, false)?;
     }
     let table_dir = output_dir.join(table);
     if write_binary_rows {
