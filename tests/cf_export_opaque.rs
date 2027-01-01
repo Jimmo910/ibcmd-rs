@@ -752,7 +752,7 @@ fn uncounted_rows_cannot_claim_the_root_interfaces() {
     }
 }
 
-fn interface_archive(id: &str, body: &str, stamp: &str) -> Vec<u8> {
+fn root_body_archive(id: &str, body: &str, stamp: &str) -> Vec<u8> {
     let mut entries = canonical_configuration_entries("Demo");
     entries.push(packed(id, body));
     entries.push(packed(
@@ -760,6 +760,105 @@ fn interface_archive(id: &str, body: &str, stamp: &str) -> Vec<u8> {
         &format!(r#"{{1,3,"",{stamp},"{CONFIG}",{FIRST_VERSION},"{id}",{stamp}}}"#),
     ));
     write_format15_to_vec(&Format15Document::new(7, entries)).unwrap()
+}
+
+#[test]
+fn empty_help_removes_the_indexed_help_on_update_overwrite_and_sync() {
+    use crate::export_base_sync::{rows_of, run_dump};
+
+    let temp = TempDirectory::new();
+    let id = format!("{GROUP}.3");
+    let old = temp.0.join("old.cf");
+    let new = temp.0.join("new.cf");
+    let page = r#"{5,1,"ru",{#base64:PGgxPkZvcm08L2gxPg==},1,"shot.png",1,{#base64:iVBORw0KGgo=}}"#;
+    fs::write(&old, root_body_archive(&id, page, FIRST_VERSION)).unwrap();
+    fs::write(
+        &new,
+        root_body_archive(&id, "\u{feff}{5,0,0}", NEXT_VERSION),
+    )
+    .unwrap();
+    let check = |tree: &Path| {
+        assert!(!tree.join("Ext/Help.xml").exists());
+        assert!(!tree.join("Ext/Help/ru.html").exists());
+        let info = fs::read_to_string(tree.join("ConfigDumpInfo.xml")).unwrap();
+        assert!(info.contains(&id) && info.contains(".Help"), "{info}");
+    };
+    for flag in ["--update", "--overwrite"] {
+        let tree = temp.0.join(flag);
+        success(run(&old, &tree, "2.20", &["--index"]));
+        assert!(tree.join("Ext/Help.xml").is_file());
+        assert!(tree.join("Ext/Help/ru.html").is_file());
+        let attachment = tree.join("Ext/Help/_files/shot.png");
+        assert!(attachment.is_file());
+        let report = success(run(&new, &tree, "2.20", &[flag]));
+        assert!(!attachment.exists());
+        if flag == "--update" {
+            assert_eq!(report["update"]["mode"], "incremental", "{report}");
+        }
+        let entry = report["export"]["storage"]["entries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["logical_name"] == id)
+            .unwrap();
+        assert_eq!(entry["disposition"], "supported");
+        assert_eq!(entry["outputs"], serde_json::json!([]));
+        assert_eq!(entry["no_file_kind"], "EmptyHelp");
+        assert!(entry["message"].as_str().unwrap().contains("no pages"));
+        check(&tree);
+    }
+
+    let rows = temp.0.join("rows");
+    let tree = temp.0.join("streamed");
+    rows_of(&old, &rows);
+    let first = run_dump(&rows, &tree, &[]);
+    assert!(first.status.success(), "{first:?}");
+    assert!(tree.join("Ext/Help.xml").is_file());
+    rows_of(&new, &rows);
+    let base = tree.join("ConfigDumpInfo.xml");
+    let sync = run_dump(
+        &rows,
+        &tree,
+        &["--base".as_ref(), base.as_os_str(), "--sync".as_ref()],
+    );
+    assert!(sync.status.success(), "{sync:?}");
+    check(&tree);
+}
+
+#[test]
+fn strict_export_accepts_only_the_exact_empty_help_record() {
+    let temp = TempDirectory::new();
+    let input = temp.0.join("help.cf");
+    let id = format!("{GROUP}.3");
+    for (i, body) in [
+        "\u{feff}{5,0,0}",
+        "{5,0,0}",
+        "\u{feff}",
+        "\u{feff}{5,0,1}",
+        "\u{feff}{5,0,0} ",
+        "\u{feff}{5,0,0,0}",
+    ]
+    .iter()
+    .enumerate()
+    {
+        let entries = vec![configuration("Demo"), packed(&id, body)];
+        fs::write(
+            &input,
+            write_format15_to_vec(&Format15Document::new(7, entries)).unwrap(),
+        )
+        .unwrap();
+        let tree = temp.0.join(i.to_string());
+        let output = run(&input, &tree, "2.20", &["--fail-on-opaque"]);
+        if i == 0 {
+            let report = success(output);
+            assert_eq!(report["export"]["storage"]["known_no_file"], 1);
+            assert!(!tree.join("Ext/Help.xml").exists());
+        } else {
+            assert_eq!(output.status.code(), Some(2), "{body}");
+            let report: Value = serde_json::from_slice(&output.stderr).unwrap();
+            assert_eq!(report["export"]["storage"]["failed"], 1, "{report}");
+        }
+    }
 }
 
 #[test]
@@ -773,7 +872,7 @@ fn root_interface_fixture_accepts_a_role_visibility_override() {
     let body = INTERFACE.replace(r#"{"B",1},0"#, &format!(r#"{{"B",1}},1,{role},{{"B",0}}"#));
     fs::write(
         &input,
-        interface_archive(&format!("{GROUP}.a"), &body, FIRST_VERSION),
+        root_body_archive(&format!("{GROUP}.a"), &body, FIRST_VERSION),
     )
     .unwrap();
     success(run(&input, &tree, "2.20", &[]));
@@ -799,11 +898,11 @@ fn unreadable_root_interfaces_preserve_the_index_and_the_existing_file() {
     ] {
         let id = format!("{group}.{suffix}");
         let tree = temp.0.join(&id);
-        fs::write(&input, interface_archive(&id, INTERFACE, FIRST_VERSION)).unwrap();
+        fs::write(&input, root_body_archive(&id, INTERFACE, FIRST_VERSION)).unwrap();
         success(run(&input, &tree, "2.20", &["--index"]));
         assert!(tree.join(format!("Ext/{file}.xml")).is_file());
         let before = common::files(&tree);
-        fs::write(&input, interface_archive(&id, "{8,0}", NEXT_VERSION)).unwrap();
+        fs::write(&input, root_body_archive(&id, "{8,0}", NEXT_VERSION)).unwrap();
         for flag in ["--overwrite", "--update"] {
             let output = run(&input, &tree, "2.20", &[flag]);
             assert!(!output.status.success());
@@ -819,7 +918,7 @@ fn unreadable_root_interfaces_preserve_the_index_and_the_existing_file() {
         }
         fs::write(
             &input,
-            interface_archive(&id, "{7,0,0,0,0,0,0}", NEXT_VERSION),
+            root_body_archive(&id, "{7,0,0,0,0,0,0}", NEXT_VERSION),
         )
         .unwrap();
         let updated = success(run(&input, &tree, "2.20", &["--update"]));
@@ -1555,6 +1654,54 @@ fn overwrite_keeps_the_directory_link_and_replaces_its_contents() {
     assert!(!tree.join("stale").exists());
 }
 
+fn assert_root_recovery(output: &Output, code: &str, cause: &str) {
+    let report: Value = serde_json::from_slice(&output.stderr).unwrap();
+    let error = &report["errors"][0];
+    assert_eq!(error["code"], code, "{report}");
+    let message = error["message"].as_str().unwrap();
+    assert!(message.contains(cause), "{message}");
+    assert!(message.contains("previous export was kept"), "{message}");
+    assert!(message.contains("partial result"), "{message}");
+    assert!(message.contains("empty directory"), "{message}");
+}
+
+#[test]
+fn missing_extension_root_preserves_the_tree_and_explains_recovery() {
+    let temp = common::Scratch::new("missing-extension-root");
+    let source = fs::read(common::fixture("test_extension/input.cfe")).unwrap();
+    let archive = ibcmd_cf::archive::decode_packed_archive(
+        std::io::Cursor::new(&source),
+        ResourceLimits::for_input_bytes(source.len() as u64),
+        ibcmd_core::artifact::StorageProfileId::parse("storage:cf-cli").unwrap(),
+    )
+    .unwrap();
+    let manifest = archive
+        .entries()
+        .iter()
+        .find(|entry| entry.name() == "configinfo")
+        .unwrap();
+    let entries = vec![Format15Element::named(
+        "configinfo",
+        Some(manifest.payload().to_vec()),
+    )];
+    let input = temp.join("missing.cfe");
+    fs::write(
+        &input,
+        write_format15_to_vec(&Format15Document::new(7, entries)).unwrap(),
+    )
+    .unwrap();
+    let tree = temp.join("tree");
+    let empty = common::export(&input, &tree);
+    assert_eq!(empty.status.code(), Some(2));
+    assert!(!String::from_utf8_lossy(&empty.stderr).contains("previous export was kept"));
+    fs::write(tree.join("Configuration.xml"), b"previous").unwrap();
+    let before = common::files(&tree);
+    let output = common::export(&input, &tree);
+    assert_eq!(output.status.code(), Some(2));
+    assert_root_recovery(&output, "export_failed", "configuration root");
+    assert_eq!(common::files(&tree), before);
+}
+
 #[test]
 fn missing_root_reports_the_decoder_error_even_after_other_opaque_entries() {
     use ibcmd_rs::metadata_model::brace::{Brace, parse_row, serialize_row};
@@ -1593,6 +1740,7 @@ fn missing_root_reports_the_decoder_error_even_after_other_opaque_entries() {
     let before = common::files(&existing);
     let output = run(&input, &existing, "2.20", &["--overwrite", "--index"]);
     assert_eq!(output.status.code(), Some(2));
+    assert_root_recovery(&output, "missing_root_descriptor", "field 40");
     assert_eq!(common::files(&existing), before);
     success(run(&base, &existing, "2.20", &["--overwrite", "--index"]));
     assert!(existing.join(".ibcmd/index.tsv").is_file());
