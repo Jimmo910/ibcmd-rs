@@ -4762,7 +4762,8 @@ pub fn extract_form_item_assets_from_text(text: &str) -> Vec<FormItemAsset> {
     dedup_form_item_assets(assets)
 }
 
-pub(super) fn is_form_item_picture_content(bytes: &[u8]) -> bool {
+#[doc(hidden)]
+pub fn is_form_item_picture_content(bytes: &[u8]) -> bool {
     bytes.starts_with(b"\x89PNG\r\n\x1a\n")
         || bytes.starts_with(b"GIF87a")
         || bytes.starts_with(b"GIF89a")
@@ -12334,7 +12335,8 @@ fn form_attribute_is_exact_settings_composer(attribute: &FormAttribute) -> bool 
     )
 }
 
-fn parse_exact_form_attribute_binding_id(field: &str) -> Option<String> {
+#[doc(hidden)]
+pub fn parse_exact_form_attribute_binding_id(field: &str) -> Option<String> {
     let fields = split_1c_braced_fields(field.trim(), 0)?;
     if fields.len() != 2 || fields.first().map(|field| field.trim()) != Some("1") {
         return None;
@@ -23433,7 +23435,9 @@ fn form_item_record_canonical_revision(
         // refuses anything under 99 members, and the short revision carries one
         // fewer. Observed `54` lengths run 99..170, so the floor never excludes
         // a real record.
-        "54" if field_count >= 98 => Some(("55", 1)),
+        rev if FormTableSchema::is_revision_54(rev, field_count) => {
+            Some((FormTableSchema::REVISION, 1))
+        }
         // The field class's arity invariant, measured over all 122 058 of its
         // records: `field_count - wrapper` is 22 with the name at slot 6 and 23
         // with the conditional `UserVisible`-common tuple at slot 5 pushing it
@@ -23634,7 +23638,8 @@ fn form_button_record_is_full_length_30(fields: &[&str]) -> bool {
 /// Rewrite a short item-record revision into its canonical one, or `None` when
 /// the record already declares the canonical revision (the overwhelmingly
 /// common case, which stays allocation-free).
-pub(super) fn normalize_form_item_record_revision<'a>(fields: &[&'a str]) -> Option<Vec<&'a str>> {
+#[doc(hidden)]
+pub fn normalize_form_item_record_revision<'a>(fields: &[&'a str]) -> Option<Vec<&'a str>> {
     let wrapper = fields.first()?.trim();
     let (canonical, dropped_trailing) = if form_button_record_is_full_length_30(fields) {
         ("31", 0)
@@ -23751,7 +23756,8 @@ pub(super) fn parse_form_special_field_layout<'a>(
     Some((schema, options))
 }
 
-pub(super) fn parse_form_child_item_name(wrapper: &str, fields: &[&str]) -> Option<String> {
+#[doc(hidden)]
+pub fn parse_form_child_item_name(wrapper: &str, fields: &[&str]) -> Option<String> {
     if wrapper == "22" {
         let index = 6 + form_conditional_group_schema(wrapper, fields)
             .map(|_| 1)
@@ -25239,25 +25245,10 @@ pub(super) fn parse_form_child_item_event_pair(
 /// The event identifiers of a form item, read against whether the item is in
 /// a position to name them at all.
 ///
-/// A table's row-editing events belong to the extension its *data* brings, so a
-/// table that declares no data path cannot name one and the platform writes the
-/// identifier itself. Census of every `<Events>` block in the eight stand
-/// corpora: 12 731 `Table` elements declare a `<DataPath>` and not one of them
-/// carries a raw identifier; the five that declare none -- ERP УХ 3.2.12.6
-/// `Documents/УстановкаСоответствийМеждуВидамиБюджетов` (`СтатьиБюджетаПриемник`,
-/// five events), `Documents/ОтзывАккредитации` (`ОбщиеТребования`,
-/// `НоменклатураПоставщика`), `Documents/КонсолидационныеПоправки`
-/// (`ИзменениеЧистыхАктивов`, `Элиминация`) -- write all ten of their events as
-/// raw identifiers and name none. The same names the platform declines there
-/// (`OnStartEdit`, `BeforeEditEnd`, `BeforeRowChange`, `BeforeAddRow`,
-/// `BeforeDeleteRow`, `AfterDeleteRow`, `OnEditEnd`) it spells freely on the
-/// tables that do declare a data path, so it is the data path and not the name
-/// that decides.
-///
-/// Every other item kind names its events with no data path at all --
-/// `LabelDecoration` 13 801 times, `Pages` 654, `PictureDecoration` 641,
-/// `ExtendedTooltip` 256 -- so the rule belongs to the table and is stated by
-/// the caller rather than guessed here.
+/// Row-editing events require a table data extension. Without a data path
+/// the platform keeps their UUIDs, but still names the control's OnChange
+/// (8.5.1.1529, corpus-unbound-table-events). Other item kinds use the
+/// ordinary event mapping regardless of their data path.
 pub(super) fn parse_form_child_item_event_identifier(
     field: &str,
     names_events: bool,
@@ -25268,6 +25259,11 @@ pub(super) fn parse_form_child_item_event_identifier(
         .unwrap_or_else(|| field.to_string());
     let identifier = identifier.trim();
     if !names_events && is_uuid_text(identifier) {
+        if identifier
+            .eq_ignore_ascii_case(ibcmd_format_schema::form_events::FIELD_ON_CHANGE_EVENT_UUID)
+        {
+            return Some("OnChange".to_string());
+        }
         return Some(identifier.to_string());
     }
     if let Some(name) =
@@ -29698,6 +29694,107 @@ fn resolve_form_table_row_picture_member(
             &owner_scoped_bindings.undeclared_root_standard_attributes,
         )
     })
+}
+
+/// Stored bindings available to a form overlay without a configuration index.
+#[doc(hidden)]
+pub struct OverlayTableBindings {
+    indexes: FormChildItemIndexes,
+    owners: BTreeMap<String, FormAttributeMetadataOwner>,
+}
+
+impl OverlayTableBindings {
+    pub fn from_body(body: &ParsedFormBodyBlob, names_by_id: &BTreeMap<&str, &str>) -> Self {
+        let mut attributes = extract_form_body_attributes_with_dcs_type_index(
+            &body.trailing,
+            &BTreeMap::new(),
+            &DcsTypeIndex::new(),
+            &BTreeMap::new(),
+            None,
+            None,
+            None,
+            false,
+            false,
+        );
+        for attribute in &mut attributes {
+            if let Some(&name) = names_by_id.get(attribute.id.as_str()) {
+                attribute.name = name.to_owned();
+            }
+        }
+        // An empty item list keeps declared columns and built-in members
+        // without inferring section or column names from the controls.
+        Self {
+            indexes: collect_form_child_item_indexes(&[], &attributes),
+            owners: form_attribute_metadata_owners_by_id(&attributes),
+        }
+    }
+
+    pub fn has_list_defaults(&self, fields: &[&str]) -> bool {
+        fields
+            .get(FormTableSchema.data_path_slot())
+            .and_then(|binding| parse_exact_form_attribute_binding_id(binding))
+            .is_some_and(|id| {
+                self.indexes
+                    .owner_scoped_bindings
+                    .list_ids_with_defaults
+                    .contains(&id)
+            })
+    }
+
+    pub fn root_default(&self, fields: &[&str], key: TableRootBagKey) -> Option<bool> {
+        if !self.has_list_defaults(fields) {
+            return None;
+        }
+        let mut item = FormChildItem::default();
+        apply_dynamic_list_defaults(&mut item, fields);
+        match key {
+            TableRootBagKey::RestoreCurrentRow => item.restore_current_row,
+            TableRootBagKey::ShowRoot => item.show_root,
+            TableRootBagKey::AllowRootChoice => item.allow_root_choice,
+            TableRootBagKey::TopLevelParent => item.top_level_parent_nil,
+        }
+    }
+
+    pub fn has_period_default(fields: &[&str]) -> bool {
+        let mut item = FormChildItem::default();
+        apply_dynamic_list_defaults(&mut item, fields);
+        item.period.is_some()
+    }
+
+    pub fn attribute_root(binding: &str) -> Option<&str> {
+        let segments = parse_form_bound_chain_segments(binding)?;
+        let &[id] = segments.first()?.as_slice() else {
+            return None;
+        };
+        Some(id.trim())
+    }
+
+    pub fn data_path(&self, fields: &[&str]) -> Option<String> {
+        let binding = fields.get(FormTableSchema.data_path_slot())?;
+        if let Some(id) = parse_exact_form_attribute_binding_id(binding) {
+            return self.owners.get(&id).map(|owner| owner.name.clone());
+        }
+        resolve_form_bound_chain_member_path(
+            binding,
+            &self.owners,
+            &self.indexes.owner_scoped_bindings,
+            &BTreeMap::new(),
+            false,
+        )
+    }
+
+    pub fn row_picture_path(&self, fields: &[&str], table: &str) -> Option<String> {
+        parse_form_table_row_picture_data_path(
+            FormTableSchema,
+            fields,
+            Some(table),
+            &self.indexes.table_name_by_id,
+            &self.indexes.table_column_names_by_id,
+            &self.owners,
+            &self.indexes.owner_scoped_bindings,
+            &BTreeMap::new(),
+        )
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
