@@ -9,6 +9,8 @@
 //! depends on none of them, so it builds once and in parallel with the root
 //! crate.
 
+mod overlay_defaults;
+pub use overlay_defaults::form_overlay_default;
 mod historical;
 pub use historical::HistoricalForm;
 mod control_kind;
@@ -8890,7 +8892,8 @@ pub enum FormTableXmlProperty {
     AllowGettingCurrentRowURL,
 }
 
-// Native table-head measurements, member 8. Auto is omitted on export.
+// Table head member 8 (table-head-20260921). The native omission probe
+// confirms Auto's code, None and Top. Bottom comes from the head model.
 const TABLE_COMMAND_BAR_LOCATIONS: [(&str, &str); 4] =
     [("None", "0"), ("Auto", "1"), ("Top", "2"), ("Bottom", "3")];
 
@@ -9636,13 +9639,37 @@ impl FormTableSchema {
         Some(Self)
     }
 
+    pub const CHANGE_ROW_ORDER: &str = "ChangeRowOrder";
+    pub const SHOW_ROOT: &str = "ShowRoot";
+    pub const ALLOW_ROOT_CHOICE: &str = "AllowRootChoice";
+
+    pub const fn representation_slot(self) -> usize {
+        3
+    }
+
+    pub const fn title_slot(self) -> usize {
+        9
+    }
+
+    pub const fn height_in_table_rows_slot(self) -> usize {
+        21
+    }
+
+    pub const fn default_item_slot(self) -> usize {
+        FormTableSlot::DefaultItem.index()
+    }
+
+    pub const fn use_alternation_row_color_slot(self) -> usize {
+        FormTableSlot::UseAlternationRowColor.index()
+    }
+
     pub fn representation(self, value: &str) -> Option<(usize, &'static str)> {
         let code = match value {
             "List" => "0",
             "Tree" => "2",
             _ => return None,
         };
-        Some((3, code))
+        Some((self.representation_slot(), code))
     }
 
     pub fn command_bar_location_slot(self, fields: &[&str]) -> Option<usize> {
@@ -9654,9 +9681,45 @@ impl FormTableSchema {
             .then_some(SLOT)
     }
 
+    pub const fn enable_start_drag_slot(self) -> usize {
+        FormTableSlot::EnableStartDrag.index()
+    }
+
+    pub const fn enable_drag_slot(self) -> usize {
+        FormTableSlot::EnableDrag.index()
+    }
+
+    pub const fn row_selection_mode_slot(self) -> usize {
+        FormTableSlot::RowSelectionMode.index()
+    }
+
+    pub fn row_selection_mode_code(self, value: Option<&str>) -> Option<&'static str> {
+        match value {
+            None | Some("Cell") => Some("0"),
+            Some("Row") => Some("1"),
+            _ => None,
+        }
+    }
+
+    pub fn skip_on_input_slot(self, fields: &[&str]) -> Option<usize> {
+        let slot = fields
+            .len()
+            .checked_sub(Self::SKIP_ON_INPUT_REVERSE_OFFSET)?;
+        FormTableSkipOnInput::from_raw(fields.get(slot)?)?;
+        Some(slot)
+    }
+
     pub const fn change_row_order_slot(self) -> usize {
         FormTableSlot::ChangeRowOrder.index()
     }
+
+    // The short synthetic wrapper has its own vocabulary. These offsets
+    // must never be applied to a native table, including a truncated one.
+    pub const COMPACT_SKIP_ON_INPUT: usize = 12;
+    pub const COMPACT_ROW_SELECTION_MODE: usize = 24;
+    pub const COMPACT_ENABLE_START_DRAG: usize = 26;
+    pub const COMPACT_ENABLE_DRAG: usize = 29;
+    pub const COMPACT_FILE_DRAG_MODE: usize = 30;
 
     /// Only the short synthetic wrapper uses this member for Representation.
     pub fn compact_representation_slot(wrapper: &str, field_count: usize) -> Option<usize> {
@@ -9665,6 +9728,11 @@ impl FormTableSchema {
 
     pub const fn counted_property_bag_pair_count_slot(self) -> usize {
         Self::COUNTED_PROPERTY_BAG_PAIR_COUNT_SLOT
+    }
+
+    pub fn bag_fits_before_tail(self, fields: &[&str], end: usize) -> bool {
+        let fixed = Self::BASE_FIELD_COUNT - Self::COUNTED_PROPERTY_BAG_PAIR_COUNT_SLOT - 1;
+        fields.len().saturating_sub(end) >= fixed
     }
 
     pub fn counted_property_bag_bounds(self, fields: &[&str]) -> Option<(usize, usize)> {
@@ -10126,6 +10194,7 @@ impl FormTableSchema {
     pub fn file_drag_mode_raw_code(self, value: &str) -> Option<&'static str> {
         match value {
             "AsFile" => Some("0"),
+            "AsFileRef" => Some("1"),
             _ => None,
         }
     }
