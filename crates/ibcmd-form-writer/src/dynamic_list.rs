@@ -13,6 +13,9 @@ use anyhow::{Result, anyhow};
 use ibcmd_1c_text::{format_1c_string as quoted, platform_base64, platform_base64_token};
 use ibcmd_metadata_source::MetadataSource;
 
+#[cfg(test)]
+mod automatic_tests;
+
 const CORE: &str = "http://v8.1c.ru/8.1/data/core";
 const SCHEMA: &str = "http://v8.1c.ru/8.1/data-composition-system/schema";
 const UI: &str = "http://v8.1c.ru/8.1/data/ui";
@@ -323,7 +326,7 @@ impl FieldMap {
     }
 
     /// The field-map block of the bag.
-    pub(crate) fn pairs(&self, required: &[String]) -> Vec<(String, String)> {
+    pub(crate) fn pairs(&self, required: &[String], fresh: bool) -> Vec<(String, String)> {
         let mut pairs = Vec::new();
         for (index, entry) in self.entries.iter().enumerate() {
             pairs.push((
@@ -351,7 +354,7 @@ impl FieldMap {
         }
         pairs.push((
             "FieldsMapSecondaryNamesLoaded".to_string(),
-            "{\"B\",1}".to_string(),
+            format!("{{\"B\",{}}}", u8::from(!fresh || !self.entries.is_empty())),
         ));
         let mut required = required.to_vec();
         required.sort_by_key(|id| id.parse::<i64>().unwrap_or(i64::MAX));
@@ -1059,6 +1062,349 @@ fn scalar(children: &XmlChildren, name: &str) -> Option<String> {
     element(children, name).map(text_of)
 }
 
+pub(crate) mod automatic {
+    //! The searchable fields of a fresh list. Only bindings become
+    //! entries, but each search also visits unbound names, including sections.
+
+    use std::collections::{BTreeMap, BTreeSet};
+
+    use ibcmd_form_body::MetadataTableStandardAttributes;
+    use ibcmd_form_body::form_body::{
+        FormDynamicListQuerySelection, form_dynamic_list_std_attribute_pairs,
+        parse_form_dynamic_list_query_selection_diagnostic,
+    };
+    use ibcmd_form_schema::automatic_list as schema;
+    use ibcmd_metadata_source::{FormConfiguration, MetadataSource};
+    use std::sync::Arc;
+
+    use super::{
+        CATALOG, DELETION_MARK, DOCUMENT, FOLDER_HIERARCHY, XmlChildren, direct_children, element,
+        inner_of, scalar, settings_inner, text_of,
+    };
+
+    fn children(parent: &XmlChildren, tag: &str) -> Option<Vec<(String, String)>> {
+        let raw = element(parent, tag)?;
+        direct_children(inner_of(raw).unwrap_or_default()).ok()
+    }
+
+    fn object(xml: &str, kind: &str) -> Option<Vec<(String, String)>> {
+        let root = direct_children(xml).ok()?;
+        children(&children(&root, "MetaDataObject")?, kind)
+    }
+
+    fn identifier(name: &str) -> bool {
+        !name.is_empty() && name.chars().all(|c| c == '_' || c.is_alphanumeric())
+    }
+
+    pub(super) fn common_fields(
+        xml: &str,
+        name: &str,
+        fields: &mut BTreeMap<String, Vec<String>>,
+    ) -> Option<()> {
+        let attr = object(xml, schema::COMMON_ATTRIBUTE)?;
+        let props = children(&attr, "Properties")?;
+        if scalar(&props, "Name")? != name {
+            return None;
+        }
+        if schema::automatic_separator(
+            &scalar(&props, "AutoUse")?,
+            &scalar(&props, "DataSeparation")?,
+            &scalar(&props, "SeparatedDataUse")?,
+        )? {
+            return Some(());
+        }
+        for (tag, raw) in children(&props, "Content")? {
+            if tag != schema::CONTENT_ITEM {
+                return None;
+            }
+            let item = direct_children(inner_of(&raw)?).ok()?;
+            if schema::explicit_use(&scalar(&item, "xr:Use")?)? {
+                fields
+                    .entry(scalar(&item, "xr:Metadata")?)
+                    .or_default()
+                    .push(name.to_owned());
+            }
+        }
+        Some(())
+    }
+
+    fn read_configuration(source: &dyn MetadataSource) -> Option<Arc<FormConfiguration>> {
+        let xml = source.configuration_xml().ok()?;
+        let configuration = object(std::str::from_utf8(&xml).ok()?, "Configuration")?;
+        let props = children(&configuration, "Properties")?;
+        // An extension's UUID cannot stand in for the base UUID in form URNs.
+        if element(&props, "ConfigurationExtensionPurpose").is_some()
+            || element(&props, "ObjectBelonging").is_some()
+        {
+            return None;
+        }
+        let script_variant = scalar(&props, "ScriptVariant")?;
+        let common_attributes = children(&configuration, "ChildObjects").map(|items| {
+            items
+                .into_iter()
+                .filter(|(tag, _)| tag == schema::COMMON_ATTRIBUTE)
+                .map(|(_, raw)| text_of(&raw))
+                .collect()
+        });
+        Some(Arc::new(FormConfiguration {
+            script_variant,
+            common_attributes,
+        }))
+    }
+
+    pub(crate) fn configuration(source: &dyn MetadataSource) -> Option<Arc<FormConfiguration>> {
+        let memo = source
+            .interface_memo()
+            .lock()
+            .ok()?
+            .form_configuration
+            .clone();
+        memo.get_or_init(|| read_configuration(source)).clone()
+    }
+
+    fn read_common_fields(source: &dyn MetadataSource) -> Option<BTreeMap<String, Vec<String>>> {
+        let root = source.source_root();
+        let config = configuration(source)?;
+        if config.script_variant != schema::RUSSIAN_SCRIPT {
+            return None;
+        }
+        let mut fields = BTreeMap::new();
+        for name in config.common_attributes.as_ref()? {
+            if !identifier(name) {
+                return None;
+            }
+            let path = root.join("CommonAttributes").join(format!("{name}.xml"));
+            let xml = source.read_source(&path).ok()?;
+            common_fields(std::str::from_utf8(&xml).ok()?, name, &mut fields)?;
+        }
+        Some(fields)
+    }
+
+    fn extend_common_fields(
+        source: &dyn MetadataSource,
+        table: &str,
+        fields: &mut BTreeSet<String>,
+    ) -> Option<()> {
+        // Release the shared memo lock before reading metadata. Concurrent
+        // writers await the same initialization, including a refusal.
+        let memo = source
+            .interface_memo()
+            .lock()
+            .ok()?
+            .list_common_fields
+            .clone();
+        let index = memo.get_or_init(|| read_common_fields(source)).as_ref()?;
+        if let Some(names) = index.get(table) {
+            fields.extend(names.iter().cloned());
+        }
+        Some(())
+    }
+
+    pub(crate) fn table_fields(xml: &str, kind: &str, name: &str) -> Option<BTreeSet<String>> {
+        let table = object(xml, kind)?;
+        let props = children(&table, "Properties")?;
+        if scalar(&props, "Name")? != name {
+            return None;
+        }
+        let mut declared = MetadataTableStandardAttributes::default();
+        let standard: &[&str] = match kind {
+            CATALOG => {
+                declared.code_length = Some(scalar(&props, "CodeLength")?.parse().ok()?);
+                declared.description_length =
+                    Some(scalar(&props, "DescriptionLength")?.parse().ok()?);
+                declared.owned = Some(!children(&props, "Owners")?.is_empty());
+                declared.hierarchical = Some(scalar(&props, "Hierarchical")?.parse().ok()?);
+                declared.folder_hierarchy =
+                    Some(scalar(&props, "HierarchyType")? == FOLDER_HIERARCHY);
+                &[
+                    "Code",
+                    DELETION_MARK,
+                    "Description",
+                    schema::IS_FOLDER,
+                    schema::OWNER,
+                    schema::PARENT,
+                    "Predefined",
+                    "PredefinedDataName",
+                    "Ref",
+                ]
+            }
+            DOCUMENT if scalar(&props, "NumberLength")?.parse::<u32>().ok()? > 0 => &[
+                "Date",
+                DELETION_MARK,
+                "Number",
+                "PointInTime",
+                "Posted",
+                "Ref",
+            ],
+            schema::REGISTER if scalar(&props, "WriteMode")? == schema::INDEPENDENT => {
+                let period = scalar(&props, "InformationRegisterPeriodicity")?;
+                declared.periodical = Some(schema::register_period(&period)?);
+                &["Period"]
+            }
+            _ => return None,
+        };
+        let mut fields = standard
+            .iter()
+            .copied()
+            .filter(|field| declared.declares(field))
+            .map(str::to_owned)
+            .collect::<BTreeSet<_>>();
+        for (tag, raw) in children(&table, "ChildObjects")? {
+            if !schema::table_member(&tag) {
+                continue;
+            }
+            let member = direct_children(inner_of(&raw)?).ok()?;
+            let props = children(&member, "Properties")?;
+            if let Some(password) = scalar(&props, "PasswordMode")
+                && password.parse::<bool>().ok()?
+            {
+                continue;
+            }
+            if !fields.insert(scalar(&props, "Name")?) {
+                return None;
+            }
+        }
+        Some(fields)
+    }
+
+    /// Use result names verbatim, including implicit document paths that
+    /// bind by their localized name. Require the key projections so
+    /// that an implicit field cannot change the ranks.
+    pub(super) fn projected_fields(
+        query: &FormDynamicListQuerySelection,
+        reference: &str,
+        xml: &str,
+    ) -> Option<BTreeSet<String>> {
+        let (kind, name) = reference.split_once('.')?;
+        let [(Some(source), Some(alias))] = query.sources().as_slice() else {
+            return None;
+        };
+        if source != reference || !query.complete_projection(kind == DOCUMENT, true) {
+            return None;
+        }
+        let fields = query.aliases();
+        let pairs = form_dynamic_list_std_attribute_pairs(kind)?;
+        if pairs.iter().any(|(_, english)| fields.contains(*english)) {
+            return None;
+        }
+        let mut projected = BTreeSet::new();
+        let alias = alias.to_lowercase();
+        for (owner, field, _) in query.plain_path_occurrences() {
+            if owner.to_lowercase() != alias {
+                return None;
+            }
+            if let Some((_, canonical)) = pairs.iter().find(|(local, english)| {
+                field.to_lowercase() == local.to_lowercase() || field.eq_ignore_ascii_case(english)
+            }) && !projected.insert(*canonical)
+            {
+                return None;
+            }
+        }
+        let table = object(xml, kind)?;
+        let props = children(&table, "Properties")?;
+        if scalar(&props, "Name")? != name {
+            return None;
+        }
+        let required: &[&str] = match kind {
+            CATALOG => {
+                if scalar(&props, "Hierarchical")?.parse::<bool>().ok()?
+                    && !(projected.contains(schema::PARENT)
+                        && projected.contains(schema::IS_FOLDER))
+                {
+                    return None;
+                }
+                if !children(&props, "Owners")?.is_empty() && !projected.contains(schema::OWNER) {
+                    return None;
+                }
+                &["Ref", DELETION_MARK]
+            }
+            DOCUMENT => &["Ref", DELETION_MARK, "Date", "Posted", "Number"],
+            schema::REGISTER if scalar(&props, "WriteMode")? == schema::INDEPENDENT => {
+                for (tag, raw) in children(&table, "ChildObjects")? {
+                    if tag == schema::DIMENSION {
+                        let dimension = direct_children(inner_of(&raw)?).ok()?;
+                        let name = scalar(&children(&dimension, "Properties")?, "Name")?;
+                        if !fields.contains(&name) {
+                            return None;
+                        }
+                    }
+                }
+                let period = scalar(&props, "InformationRegisterPeriodicity")?;
+                if schema::register_period(&period)? {
+                    &["Period"]
+                } else {
+                    &[]
+                }
+            }
+            _ => return None,
+        };
+        required
+            .iter()
+            .all(|name| projected.contains(*name))
+            .then(|| fields.clone())
+    }
+
+    pub(crate) fn fields(
+        form: &str,
+        attribute: &str,
+        source: &dyn MetadataSource,
+    ) -> Option<BTreeSet<String>> {
+        let settings = direct_children(settings_inner(form, attribute).ok()?).ok()?;
+        if scalar(&settings, "AutoFillAvailableFields")
+            .map(|flag| flag.parse::<bool>())
+            .transpose()
+            .ok()?
+            == Some(false)
+            || element(&settings, "CalculatedField").is_some()
+        {
+            return None;
+        }
+        let manual = scalar(&settings, "ManualQuery")?.parse::<bool>().ok()?;
+        let table = scalar(&settings, "MainTable").unwrap_or_default();
+        let query = if manual {
+            if configuration(source)?.script_variant != schema::RUSSIAN_SCRIPT {
+                return None;
+            }
+            let text = scalar(&settings, "QueryText")?;
+            let query = parse_form_dynamic_list_query_selection_diagnostic(&text)?;
+            if query.sources().len() != 1 {
+                return None;
+            }
+            if table.is_empty() {
+                if !query.complete_projection(false, false) {
+                    return None;
+                }
+                // Without a main table there is no standard-field owner.
+                // Avoid names for which the fallback could supply a twin.
+                return query
+                    .aliases()
+                    .iter()
+                    .all(|name| !name.is_ascii())
+                    .then(|| query.aliases().clone());
+            }
+            Some(query)
+        } else {
+            None
+        };
+        let (kind, name) = table.split_once('.')?;
+        if !matches!(kind, CATALOG | DOCUMENT | schema::REGISTER) || !identifier(name) {
+            return None;
+        }
+        let path = source
+            .source_root()
+            .join(format!("{kind}s"))
+            .join(format!("{name}.xml"));
+        let xml = source.read_source(&path).ok()?;
+        let xml = std::str::from_utf8(&xml).ok()?;
+        if let Some(query) = query {
+            return projected_fields(&query, &table, xml);
+        }
+        let mut fields = table_fields(xml, kind, name)?;
+        extend_common_fields(source, &table, &mut fields)?;
+        Some(fields)
+    }
+}
+
 pub(crate) fn native_query_fields(
     form: &str,
     attribute: &str,
@@ -1417,6 +1763,7 @@ pub(crate) fn dynamic_list_bag(
     attribute: &str,
     map: &FieldMap,
     required: &[String],
+    fresh: bool,
     configuration: &ListConfiguration<'_>,
 ) -> Result<String> {
     let inner = settings_inner(form, attribute)?;
@@ -1469,7 +1816,7 @@ pub(crate) fn dynamic_list_bag(
     let manual_query =
         scalar("ManualQuery").ok_or_else(|| anyhow!("a dynamic list names no <ManualQuery>"))?;
     pairs.push(("ManualQuery".into(), boolean(manual_query == "true")));
-    pairs.extend(map.pairs(required));
+    pairs.extend(map.pairs(required, fresh));
     pairs.push((
         "AutoSaveUserSettings".into(),
         boolean(scalar("AutoSaveUserSettings").as_deref() != Some("false")),
@@ -1828,10 +2175,17 @@ mod tests {
     </Settings>
 </Attribute>"#;
         assert!(
-            dynamic_list_bag(form, "List", &FieldMap::default(), &[], &configuration)
-                .unwrap_err()
-                .to_string()
-                .contains("UnsupportedKey")
+            dynamic_list_bag(
+                form,
+                "List",
+                &FieldMap::default(),
+                &[],
+                false,
+                &configuration,
+            )
+            .unwrap_err()
+            .to_string()
+            .contains("UnsupportedKey")
         );
         let mut settings = crate::FormXmlDynamicListSettings {
             main_table: Some("Catalog.Sample".into()),
@@ -1930,7 +2284,7 @@ mod tests {
         assert_eq!(twin_of(&map, "Ref"), None);
         assert_eq!(twin_of(&map, "DeletionMark"), None);
         assert_eq!(twin_of(&map, "Code"), Some("Код"));
-        let pairs = map.pairs(&[]);
+        let pairs = map.pairs(&[], true);
         let secondary = pairs
             .iter()
             .filter(|(key, _)| key.starts_with("FieldsMapItemSecondaryName"))

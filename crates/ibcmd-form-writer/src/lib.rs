@@ -721,6 +721,7 @@ use ibcmd_form_schema::{
     form_tooltip_representation_supports_xml_tag, normalize_form_table_command_bar_location_xml,
 };
 use ibcmd_schema::form_source_defaults::{FormBinaryDataQualifier, FormBinaryDataType};
+use ibcmd_schema::metadata_record_upgrades::ConfigurationScriptVariant;
 use ibcmd_schema::{
     FormTextDocumentContextMenuMultiplicity, bundled_dcs_conditional_appearance_policy,
     bundled_dcs_filter_policy, bundled_dcs_form_attributes_conditional_appearance_policy,
@@ -1030,6 +1031,7 @@ pub struct FormXmlAttribute {
 /// the one grammar in `format_form_type_spec_pattern`.
 #[derive(Debug, Clone, Default, Eq, PartialEq)]
 struct FormXmlTypeSpec {
+    any_ref_set: bool,
     types: Vec<String>,
     string_length: Option<String>,
     string_allowed_length: Option<String>,
@@ -1076,6 +1078,7 @@ struct FormXmlAdditionalColumns {
 #[derive(Debug, Clone, Default, Eq, PartialEq)]
 struct FormXmlParameter {
     name: String,
+    any_ref_set: bool,
     types: Vec<String>,
     string_length: Option<String>,
     string_allowed_length: Option<String>,
@@ -2517,13 +2520,21 @@ fn native_data_path_form(
     form
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ListReferenceOrder {
+    Reverse,
+    Document,
+    Bindings,
+}
+
 /// Every `Form.xml` string that walks into one dynamic list.
 fn native_dynamic_list_references(
     properties: &FormXmlBodyProperties,
     list: &str,
-    document_order: bool,
+    order: ListReferenceOrder,
 ) -> Vec<(bool, crate::dynamic_list::ListPath)> {
     use crate::dynamic_list::parse_list_path;
+    let document_order = order != ListReferenceOrder::Reverse;
     let mut tables = Vec::new();
     let mut stack = properties
         .child_items
@@ -2587,10 +2598,12 @@ fn native_dynamic_list_references(
             push(path, &tables);
         }
     }
-    // The form's conditional appearance: every leaf text that is a path.
-    if let Some(subtree) = properties
-        .attributes_conditional_appearance_source
-        .as_deref()
+    // Filter operands have their own bindings after the attributes. They
+    // do not claim a field ahead of UseAlways on a fresh automatic list.
+    if order != ListReferenceOrder::Bindings
+        && let Some(subtree) = properties
+            .attributes_conditional_appearance_source
+            .as_deref()
     {
         let mut rest = subtree;
         while let Some(at) = rest.find('>') {
@@ -2653,6 +2666,7 @@ fn native_dynamic_list_bag(
     attribute: &str,
     map: &crate::dynamic_list::FieldMap,
     required: &[String],
+    fresh: bool,
     source: Option<&dyn MetadataSource>,
 ) -> Result<String> {
     use crate::dynamic_list::{ListConfiguration, dynamic_list_bag};
@@ -2678,6 +2692,7 @@ fn native_dynamic_list_bag(
         attribute,
         map,
         required,
+        fresh,
         &ListConfiguration {
             type_id: &type_id,
             style_item: &style_item,
@@ -2690,22 +2705,36 @@ fn native_dynamic_list_field_maps(
     form_text: Option<&str>,
     properties: &FormXmlBodyProperties,
     source: Option<&dyn MetadataSource>,
+    fresh: bool,
 ) -> Result<BTreeMap<String, (crate::dynamic_list::FieldMap, Vec<String>)>> {
-    use crate::dynamic_list::{FieldMap, native_query_fields};
+    use crate::dynamic_list::{FieldMap, automatic, native_query_fields};
     let mut maps = BTreeMap::new();
     for attribute in &properties.attributes {
         if attribute.types.first().map(|value| value.trim()) != Some("cfg:DynamicList") {
             continue;
         }
-        let ordered = form_text
-            .and_then(|text| native_query_fields(text, &attribute.name, source))
-            .and_then(|fields| {
-                let references = native_dynamic_list_references(properties, &attribute.name, true);
-                let map = FieldMap::from_query_fields(fields, &references)?;
-                Some((references, map))
-            });
+        let ranked = |fields, order| {
+            let references = native_dynamic_list_references(properties, &attribute.name, order);
+            let map = FieldMap::from_query_fields(fields, &references)?;
+            Some((references, map))
+        };
+        let ordered = form_text.and_then(|text| {
+            if fresh
+                && let Some(source) = source
+                && let Some(fields) = automatic::fields(text, &attribute.name, source)
+                && let Some(result) = ranked(fields, ListReferenceOrder::Bindings)
+            {
+                return Some(result);
+            }
+            let fields = native_query_fields(text, &attribute.name, source)?;
+            ranked(fields, ListReferenceOrder::Document)
+        });
         let (references, mut map) = ordered.unwrap_or_else(|| {
-            let references = native_dynamic_list_references(properties, &attribute.name, false);
+            let references = native_dynamic_list_references(
+                properties,
+                &attribute.name,
+                ListReferenceOrder::Reverse,
+            );
             let automatic = attribute.settings.as_ref().is_some_and(|settings| {
                 settings.manual_query != Some(true) && settings.main_table.is_some()
             });
@@ -4326,7 +4355,7 @@ pub(crate) fn commands_keep_one_slot(form_xml: &[u8], adopted: bool) -> bool {
 /// the stored bag. A catalog's optional storage keys are recovered separately.
 #[derive(Default)]
 pub(crate) struct RootPatchDefaults {
-    new_2_20: bool,
+    fresh_ordinary: bool,
     adopted_form: bool,
     one_slot_commands: bool,
     anonymous_skeleton_services: bool,
@@ -4375,9 +4404,51 @@ impl RootPatchDefaults {
     // derives missing members from handlers, exclusions and standard commands.
     fn for_new_form(form_xml: &[u8]) -> Self {
         Self {
-            new_2_20: form::load_8_5_1::form_root_declares_version(form_xml, "2.20"),
+            fresh_ordinary: form::load_8_5_1::form_root_declares_version(form_xml, "2.20")
+                || form::load_8_5_1::is_xml_2_21_form(form_xml)
+                || form::load_8_5_1::is_xml_2_22_form(form_xml),
             ..Self::default()
         }
+    }
+
+    // Native imports also initialize an active report's own Settings form.
+    // The 8.5 fallback for previously stored forms has a different rule.
+    fn initialize_report(
+        &mut self,
+        properties: &FormXmlBodyProperties,
+        configuration: &str,
+        script: ConfigurationScriptVariant,
+    ) {
+        if !self.fresh_ordinary
+            || properties.report_form_type.is_none()
+            || (properties.events.is_empty() && properties.command_set_excluded_commands.is_empty())
+        {
+            return;
+        }
+        let Some(main) = properties
+            .attributes
+            .iter()
+            .find(|attr| attr.main_attribute == Some(true))
+        else {
+            return;
+        };
+        let [ty] = main.types.as_slice() else {
+            return;
+        };
+        let report = if ty == FormRootPropertyBagSchema::REPORT_OBJECT_TYPE {
+            String::new()
+        } else if let Some((FormRootPropertyBagSchema::REPORT_OBJECT_TYPE, name)) =
+            ty.split_once('.')
+        {
+            match script {
+                ConfigurationScriptVariant::Russian => format!("Отчет.{name}"),
+                ConfigurationScriptVariant::English => format!("Report.{name}"),
+            }
+        } else {
+            return;
+        };
+        self.report_values =
+            form::load_8_5_1::report_state_values(&report, configuration, script).collect();
     }
 
     fn for_adopted_form() -> Self {
@@ -4610,6 +4681,28 @@ const CATALOG_STORAGE_DEFAULTS: [(&str, &str); 3] = [
     ),
 ];
 
+// The parser keeps the closed items in a flat list, except for the
+// immediate children of the form's automatic command bar.
+fn has_child_action(properties: &FormXmlBodyProperties) -> bool {
+    properties
+        .child_items
+        .iter()
+        .chain(
+            properties
+                .auto_command_bar
+                .iter()
+                .flat_map(|bar| bar.child_items.iter()),
+        )
+        .any(|item| {
+            !item.events.is_empty()
+                || (ibcmd_form_schema::FormButtonCommonSchema::is_item_tag(&item.tag)
+                    && item
+                        .command_name
+                        .as_deref()
+                        .is_some_and(|path| !path.is_empty()))
+        })
+}
+
 fn native_root_property_bag(
     properties: &FormXmlBodyProperties,
     report_attributes: &[FormXmlAttribute],
@@ -4646,9 +4739,15 @@ fn native_root_property_bag(
     let mut bag: Vec<(&'static str, String)> = Vec::new();
     const CATALOG_OBJECT: &str = "cfg:CatalogObject";
     const CHARACTERISTIC_TYPE_OBJECT: &str = "cfg:ChartOfCharacteristicTypesObject";
-    let write_defaults = defaults.new_2_20
+    let write_defaults = defaults.fresh_ordinary
         && !main_attribute_class.is_empty()
-        && (!properties.events.is_empty() || !properties.command_set_excluded_commands.is_empty());
+        && (!properties.events.is_empty()
+            || !properties.command_set_excluded_commands.is_empty()
+            || (matches!(
+                main_attribute_class,
+                CATALOG_OBJECT | ibcmd_form_schema::DYNAMIC_LIST_FORM_ATTRIBUTE_TYPE
+            ) && properties.group_list.is_none()
+                && has_child_action(properties)));
     let main_attribute_class = effective_form_attribute_class(properties, main_attribute_class);
     defaults.validate_native_destination(properties, main_attribute_class)?;
     match main_attribute_class {
@@ -4737,10 +4836,9 @@ fn native_root_property_bag(
                 ));
             }
         }
-        // A report form's bag carries stored keys nothing in Form.xml decides
-        // -- the default forms, the variant name, a settings value, the
-        // report's name -- and the export reads none of them back. The eight
-        // it does read are written from the root's own elements:
+        // Preserve stored variant state on patches. A new report's default
+        // forms and variant require the configuration and main report type.
+        // The eight properties the export reads come from the root elements:
         // `ReportResult` 5, `DetailsData` 6 and `VariantAppearance` 20 as a
         // reference to a form attribute, `ReportFormType` 7, `AutoShowState`
         // 21, `CustomSettingsFolder` 23 as an item id, `ReportResultViewMode`
@@ -5137,6 +5235,34 @@ fn form_slots_for_table_bag(item: &FormXmlChildItem) -> impl Iterator<Item = Str
     })
 }
 
+fn directly_bound_record_set(item: &FormXmlChildItem, attributes: &[FormXmlAttribute]) -> bool {
+    use ibcmd_schema::{
+        GeneratedMetadataOwnerFamily as Family, GeneratedMetadataOwnerRole as Role,
+    };
+
+    let Some(path) = item.data_path.as_deref() else {
+        return false;
+    };
+    let mut matches = attributes.iter().filter(|attr| attr.name == path.trim());
+    let Some(attr) = matches.next() else {
+        return false;
+    };
+    let [ty] = attr.types.as_slice() else {
+        return false;
+    };
+    matches.next().is_none()
+        && attr.type_sets.is_empty()
+        && ibcmd_schema::parse_generated_metadata_owner(ty).is_some_and(|owner| {
+            owner.role() == Role::RecordSet
+                && matches!(
+                    owner.family(),
+                    Family::InformationRegister
+                        | Family::AccountingRegister
+                        | Family::AccumulationRegister
+                )
+        })
+}
+
 /// The keyed property bag of a `{55,…}` table record.
 ///
 /// Measured over all 10 738 tables of ERP УХ that split: every key that is not
@@ -5369,7 +5495,10 @@ fn native_table_property_bag(
                 || scalar("SettingsNamedItemDetailedRepresentation").is_some();
             let omit_picture = match table_defaults {
                 Some(true) => {
-                    settings && item.data_path.as_deref().is_some_and(|p| p.contains('.'))
+                    (settings && item.data_path.as_deref().is_some_and(|p| p.contains('.')))
+                        || (item.row_filter_nil == Some(true)
+                            && bag.len() == 1
+                            && directly_bound_record_set(item, attributes))
                 }
                 Some(false) => {
                     settings
@@ -5699,7 +5828,7 @@ fn native_button_command(
 struct NativeItemTarget {
     tag: String,
     id: String,
-    /// Only a fresh 2.20 table derives storage defaults from its handlers,
+    /// Only a fresh ordinary table derives storage defaults from its handlers,
     /// excluded commands and buttons that run a standard command on it.
     fresh_table_defaults: Option<bool>,
     /// Whether the item is bound to an attribute of type `cfg:DynamicList`,
@@ -6409,9 +6538,12 @@ fn native_field_payload(
                 choice_list: &native_choice_list(item, source)?,
                 choice_parameters: &native_choice_parameters(item, source)?,
                 available_types: &match item.available_types.as_ref() {
-                    Some(spec) => {
-                        format_form_type_spec_pattern("InputField AvailableTypes", spec, source)?
-                    }
+                    Some(spec) => format_form_type_spec_pattern(
+                        "InputField AvailableTypes",
+                        spec,
+                        source,
+                        false,
+                    )?,
                     None => "{\"Pattern\"}".to_string(),
                 },
                 text_input_tail: native_text_input_tail(item)?,
@@ -8358,26 +8490,127 @@ fn native_conditional_appearance_settings(
     ))
 }
 
-/// A layout without attribute descriptors cannot resolve filter field types.
+// Resolve xsi:type in the element's own scope. An unknown value may
+// itself refer to a field, so decline the whole section.
+fn appearance_field_type(
+    reader: &quick_xml::NsReader<&[u8]>,
+    element: &quick_xml::events::BytesStart<'_>,
+) -> Option<bool> {
+    use ibcmd_form_schema::appearance::{NIL, TYPE, XSI_NS, field_type};
+    use quick_xml::name::ResolveResult;
+
+    let mut nil = false;
+    for attribute in element.attributes() {
+        let attribute = attribute.ok()?;
+        let (ns, name) = reader.resolve_attribute(attribute.key);
+        if !matches!(ns, ResolveResult::Bound(uri) if uri.as_ref() == XSI_NS) {
+            continue;
+        }
+        let value = attribute.decode_and_unescape_value(reader.decoder()).ok()?;
+        match name.as_ref() {
+            NIL => nil = value.parse().ok()?,
+            TYPE => {
+                let (ns, ty) = reader.resolve_element(quick_xml::name::QName(value.as_bytes()));
+                let ResolveResult::Bound(uri) = ns else {
+                    return None;
+                };
+                return field_type(uri.as_ref(), ty.as_ref());
+            }
+            _ => {}
+        }
+    }
+    nil.then_some(false)
+}
+
+/// First-use order of the form-wide filter and appearance fields. Read
+/// from the form so the root's namespace bindings are still in scope.
+fn form_appearance_fields(form: &str) -> Option<Vec<String>> {
+    use ibcmd_form_schema::appearance::{
+        DCS_CORE_NS, DCS_SETTINGS_NS, FILTER_NAME, FORM_NS, LEFT, RIGHT, SECTION_NAME, VALUE_NAME,
+    };
+    use quick_xml::name::ResolveResult;
+
+    let mut reader = quick_xml::NsReader::from_str(form);
+    reader.config_mut().expand_empty_elements = true;
+    let mut inside = false;
+    let mut filters = 0usize;
+    let mut fields = Vec::new();
+    loop {
+        match reader.read_event().ok()? {
+            Event::Start(element) => {
+                let (ns, local) = reader.resolve_element(element.name());
+                let ResolveResult::Bound(uri) = ns else {
+                    if inside {
+                        return None;
+                    }
+                    continue;
+                };
+                if !inside {
+                    inside = uri.as_ref() == FORM_NS && local.as_ref() == SECTION_NAME;
+                    continue;
+                }
+                match (uri.as_ref(), local.as_ref()) {
+                    (DCS_SETTINGS_NS, FILTER_NAME) => {
+                        filters += 1;
+                        continue;
+                    }
+                    (DCS_SETTINGS_NS, LEFT | RIGHT) if filters > 0 => {}
+                    (DCS_CORE_NS, VALUE_NAME) => {}
+                    (_, VALUE_NAME | LEFT | RIGHT | FILTER_NAME) => return None,
+                    _ => continue,
+                }
+                if !appearance_field_type(&reader, &element)? {
+                    continue;
+                }
+                let Event::Text(text) = reader.read_event().ok()? else {
+                    return None;
+                };
+                let field = text.decode().ok()?.trim().to_owned();
+                if field.is_empty() || !matches!(reader.read_event().ok()?, Event::End(_)) {
+                    return None;
+                }
+                if !fields.contains(&field) {
+                    fields.push(field);
+                }
+            }
+            Event::End(element) if inside => {
+                let (ns, local) = reader.resolve_element(element.name());
+                let ResolveResult::Bound(uri) = ns else {
+                    return None;
+                };
+                match (uri.as_ref(), local.as_ref()) {
+                    (FORM_NS, SECTION_NAME) => return Some(fields),
+                    (DCS_SETTINGS_NS, FILTER_NAME) => filters = filters.checked_sub(1)?,
+                    _ => {}
+                }
+            }
+            Event::Eof => return None,
+            _ => {}
+        }
+    }
+}
+
 fn unresolved_conditional_appearance_bindings(subtree: &str) -> Result<String> {
+    use ibcmd_form_schema::appearance;
+
     let mut reader = quick_xml::Reader::from_str(subtree);
     let mut filter_depth = 0usize;
     let mut fields = Vec::new();
 
     loop {
         match reader.read_event()? {
-            Event::Start(element) if element.name().as_ref() == b"dcsset:filter" => {
+            Event::Start(element) if element.name().as_ref() == appearance::FILTER => {
                 filter_depth += 1;
             }
-            Event::End(element) if element.name().as_ref() == b"dcsset:filter" => {
+            Event::End(element) if element.name().as_ref() == appearance::FILTER => {
                 filter_depth -= 1;
             }
             Event::Start(element)
                 if filter_depth != 0
-                    && matches!(element.name().as_ref(), b"dcsset:left" | b"dcsset:right")
+                    && appearance::filter_operand(element.name().as_ref())
                     && element
                         .try_get_attribute("xsi:type")?
-                        .is_some_and(|attribute| attribute.value.as_ref() == b"dcscor:Field") =>
+                        .is_some_and(|attribute| attribute.value.as_ref() == appearance::FIELD) =>
             {
                 let value = reader.read_text(element.name())?;
                 let field = quick_xml::escape::unescape(&value)?.trim().to_owned();
@@ -8394,6 +8627,123 @@ fn unresolved_conditional_appearance_bindings(subtree: &str) -> Result<String> {
         bindings.push_str(&format!(",{},\"\",{{0}},{{0}}", format_1c_string(&field)));
     }
     Ok(bindings)
+}
+
+/// A metadata field binds its UUID. A section column also stores its
+/// parent path, whereas a direct object attribute has no table parent.
+fn object_appearance_binding(
+    objects: Option<&dyn ConfigurationObjects>,
+    ty: &str,
+    id: &str,
+    rest: &str,
+) -> Option<String> {
+    use ibcmd_form_schema::appearance::{ATTRIBUTE, SECTION};
+    use ibcmd_schema::{
+        GeneratedMetadataOwnerFamily as Family, GeneratedMetadataOwnerRole as Role,
+    };
+
+    let owner = ibcmd_schema::parse_generated_metadata_owner(ty)?;
+    if owner.role() != Role::Object
+        || !matches!(
+            owner.family(),
+            Family::Document | Family::Catalog | Family::DataProcessor
+        )
+    {
+        return None;
+    }
+    let object = objects?.object(&owner.owner_reference())?;
+    let (name, child) = rest.split_once('.').unwrap_or((rest, ""));
+    let [field] = object.fields.get(name)?.as_slice() else {
+        return None;
+    };
+    if !is_uuid_like_ascii(field.uuid.as_bytes()) {
+        return None;
+    }
+    let segment = format!("{{0,{}}}", field.uuid);
+    if child.is_empty() {
+        return (field.tag == ATTRIBUTE).then(|| format!("{{2,{{{id}}},{segment}}},{{0}}"));
+    }
+    let [column] = object.sections.get(name)?.get(child)?.as_slice() else {
+        return None;
+    };
+    if field.tag != SECTION
+        || column.tag != ATTRIBUTE
+        || !is_uuid_like_ascii(column.uuid.as_bytes())
+    {
+        return None;
+    }
+    let column = format!("{{0,{}}}", column.uuid);
+    Some(format!(
+        "{{3,{{{id}}},{segment},{column}}},{{2,{{{id}}},{segment}}}"
+    ))
+}
+
+/// Leave the whole section to the existing writer when any path goes
+/// beyond the measured declaration shapes.
+fn declared_appearance_bindings(
+    form: &str,
+    attributes: &[FormXmlAttribute],
+    objects: Option<&dyn ConfigurationObjects>,
+) -> Option<String> {
+    let fields = form_appearance_fields(form)?;
+    let mut bindings = fields.len().to_string();
+    for field in fields {
+        if !field.split('.').all(|part| {
+            let mut chars = part.chars();
+            chars.next().is_some_and(|c| c == '_' || c.is_alphabetic())
+                && chars.all(|c| c == '_' || c.is_alphanumeric())
+        }) {
+            return None;
+        }
+        let (head, rest) = field.split_once('.').unwrap_or((&field, ""));
+        let path = format_1c_string(&field);
+        if let Some(attribute) = attributes.iter().find(|attr| attr.name == head) {
+            let id = &attribute.id;
+            if rest.is_empty() {
+                bindings.push_str(&format!(",{path},{path},{{1,{{{id}}}}},{{0}}"));
+                continue;
+            }
+            let [ty] = attribute.types.as_slice() else {
+                return None;
+            };
+            if !attribute.type_sets.is_empty() {
+                return None;
+            }
+            if !ibcmd_form_schema::is_declared_form_column_collection_type(ty) {
+                let binding = object_appearance_binding(objects, ty, id, rest)?;
+                bindings.push_str(&format!(",{path},{path},{binding}"));
+                continue;
+            }
+            if rest.contains('.') {
+                return None;
+            }
+            if let Some(column) = attribute.columns.iter().find(|c| c.name == rest) {
+                bindings.push_str(&format!(
+                    ",{path},{path},{{2,{{{id}}},{{{}}}}},{{1,{{{id}}}}}",
+                    column.id
+                ));
+                continue;
+            }
+            let folded = rest.to_lowercase();
+            if attribute
+                .columns
+                .iter()
+                .any(|c| c.name.to_lowercase() == folded)
+            {
+                return None;
+            }
+        } else {
+            let folded = head.to_lowercase();
+            if attributes
+                .iter()
+                .any(|attr| attr.name.to_lowercase() == folded)
+            {
+                return None;
+            }
+        }
+        bindings.push_str(&format!(",{path},\"\",{{0}},{{0}}"));
+    }
+    Some(bindings)
 }
 
 fn format_native_form_body(
@@ -8527,12 +8877,13 @@ fn format_native_form_body_with_bindings(
     } else {
         form_text
     };
-    let dynamic_lists = native_dynamic_list_field_maps(query_source, properties, source)?;
+    let dynamic_lists =
+        native_dynamic_list_field_maps(query_source, properties, source, defaults.fresh_ordinary)?;
     let inherited_dynamic_lists;
     let binding_lists = if std::ptr::eq(properties, bindings) {
         &dynamic_lists
     } else {
-        inherited_dynamic_lists = native_dynamic_list_field_maps(None, bindings, None)?;
+        inherited_dynamic_lists = native_dynamic_list_field_maps(None, bindings, None, false)?;
         &inherited_dynamic_lists
     };
     let data_paths = NativeDataPaths {
@@ -8580,7 +8931,7 @@ fn format_native_form_body_with_bindings(
         )
         .collect::<Vec<_>>();
     while let Some(item) = stack.pop() {
-        if defaults.new_2_20
+        if defaults.fresh_ordinary
             && ibcmd_form_schema::FormButtonCommonSchema::is_item_tag(&item.tag)
             && let Some(path) = item.command_name.as_deref()
         {
@@ -8610,7 +8961,8 @@ fn format_native_form_body_with_bindings(
             NativeItemTarget {
                 tag: item.tag.clone(),
                 id: item.id.clone(),
-                fresh_table_defaults: (defaults.new_2_20 && item.tag == FormTableSchema::XML_TAG)
+                fresh_table_defaults: (defaults.fresh_ordinary
+                    && item.tag == FormTableSchema::XML_TAG)
                     .then_some(!item.events.is_empty() || !item.excluded_commands.is_empty()),
                 dynamic_list: list.is_some(),
                 main_table_kind,
@@ -8619,7 +8971,7 @@ fn format_native_form_body_with_bindings(
         );
         stack.extend(item.child_items.iter());
     }
-    if defaults.new_2_20 {
+    if defaults.fresh_ordinary {
         defaults.empty_group_list = resolve_new_table_defaults(
             &mut items,
             bindings,
@@ -8775,8 +9127,18 @@ fn format_native_form_body_with_bindings(
         .map(|(uuid, record)| (*uuid, record.clone()))
         .collect::<Vec<_>>();
 
+    let fresh_layout = defaults.fresh_ordinary;
     let projected_from_xml_2_22 = defaults.projected_from_xml_2_22;
     let one_slot_commands = defaults.one_slot_commands;
+    if defaults.fresh_ordinary
+        && properties.report_form_type.is_some()
+        && let Some(source) = source
+        && let Some(config) = dynamic_list::automatic::configuration(source)
+        && let Some(script) = ConfigurationScriptVariant::from_metadata_name(&config.script_variant)
+        && let Some(configuration) = source.configuration_uuid()
+    {
+        defaults.initialize_report(properties, &configuration, script);
+    }
     let root_bag = native_root_property_bag(
         properties,
         &bindings.attributes,
@@ -8846,8 +9208,12 @@ fn format_native_form_body_with_bindings(
         let mut columns = Vec::with_capacity(attribute.columns.len());
         for column in &attribute.columns {
             let column_title = format_form_title_value(&column.title);
-            let column_pattern =
-                format_form_type_spec_pattern("Form Attribute Column", &column.spec, source)?;
+            let column_pattern = format_form_type_spec_pattern(
+                "Form Attribute Column",
+                &column.spec,
+                source,
+                fresh_layout,
+            )?;
             let column_options = functional_options(&column.functional_options)?;
             let (column_view, column_edit) = native_column_rights(column, source)?;
             columns.push(ibcmd_form_native::format_form_attribute_column(
@@ -8868,8 +9234,12 @@ fn format_native_form_body_with_bindings(
             let mut records = String::new();
             for column in &block.columns {
                 let column_title = format_form_title_value(&column.title);
-                let column_pattern =
-                    format_form_type_spec_pattern("Form Additional Column", &column.spec, source)?;
+                let column_pattern = format_form_type_spec_pattern(
+                    "Form Additional Column",
+                    &column.spec,
+                    source,
+                    false,
+                )?;
                 let column_options = functional_options(&column.functional_options)?;
                 let (column_view, column_edit) = native_column_rights(column, source)?;
                 records.push(',');
@@ -8899,7 +9269,7 @@ fn format_native_form_body_with_bindings(
             .element_type
             .as_ref()
             .map(|spec| {
-                format_form_type_spec_pattern("Form Attribute ElementType", spec, source)
+                format_form_type_spec_pattern("Form Attribute ElementType", spec, source, false)
                     .map(|pattern| ibcmd_form_native::format_form_value_list_element_type(&pattern))
             })
             .transpose()?;
@@ -8950,6 +9320,7 @@ fn format_native_form_body_with_bindings(
                     &attribute.name,
                     map,
                     required,
+                    fresh_layout,
                     source,
                 )?)
             }
@@ -8996,7 +9367,7 @@ fn format_native_form_body_with_bindings(
     // section of its own.
     let mut parameters = String::new();
     for parameter in &properties.parameters {
-        let pattern = format_form_parameter_type_pattern(parameter, source)?;
+        let pattern = format_form_parameter_type_pattern(parameter, source, fresh_layout)?;
         parameters.push(',');
         parameters.push_str(&ibcmd_form_native::format_form_parameter(
             &parameter.name,
@@ -9122,10 +9493,24 @@ fn format_native_form_body_with_bindings(
             .attributes_conditional_appearance_source
             .as_deref()
         {
-            Some(subtree) if properties.attributes.is_empty() && sub_table_count == 0 => {
-                unresolved_conditional_appearance_bindings(subtree)?
+            Some(subtree) => {
+                let objects = source.map(SourceConfigurationObjects);
+                if fresh_layout
+                    && let Some(form) = form_text
+                    && let Some(section) = declared_appearance_bindings(
+                        form,
+                        &properties.attributes,
+                        objects.as_ref().map(|o| o as &dyn ConfigurationObjects),
+                    )
+                {
+                    section
+                } else if properties.attributes.is_empty() && sub_table_count == 0 {
+                    unresolved_conditional_appearance_bindings(subtree)?
+                } else {
+                    "0".to_owned()
+                }
             }
-            _ => "0".to_owned(),
+            None => "0".to_owned(),
         },
         settings = match properties
             .attributes_conditional_appearance_source
@@ -9280,7 +9665,7 @@ pub fn inherited_form_binding_records(
 ) -> Result<ibcmd_form_body::form_body::InheritedFormBindingRecords> {
     let properties = parse_inherited_form(form_xml, Some(source))?;
     let form_text = std::str::from_utf8(form_xml)?;
-    let lists = native_dynamic_list_field_maps(None, &properties, None).unwrap_or_default();
+    let lists = native_dynamic_list_field_maps(None, &properties, None, false).unwrap_or_default();
     let declarations = properties
         .attributes
         .iter()
@@ -9473,8 +9858,12 @@ fn inherited_attribute_record(
         .columns
         .iter()
         .map(|column| {
-            let pattern =
-                format_form_type_spec_pattern("inherited form column", &column.spec, Some(source))?;
+            let pattern = format_form_type_spec_pattern(
+                "inherited form column",
+                &column.spec,
+                Some(source),
+                false,
+            )?;
             Ok(ibcmd_form_native::format_form_attribute_column(
                 &ibcmd_form_native::NativeFormAttributeColumn {
                     id: &column.id,
@@ -9491,7 +9880,7 @@ fn inherited_attribute_record(
     let settings = lists
         .get(&attribute.name)
         .and_then(|(map, required)| {
-            native_dynamic_list_bag(form_text, &attribute.name, map, required, Some(source)).ok()
+            native_dynamic_list_bag(form_text, &attribute.name, map, required, false, Some(source)).ok()
         })
         .or_else(|| {
             if !matches!(attribute.types.as_slice(), [kind] if kind == ibcmd_form_schema::DYNAMIC_LIST_FORM_ATTRIBUTE_TYPE)
@@ -13128,6 +13517,7 @@ fn parse_form_properties(xml: &[u8], mode: FormReadMode) -> Result<FormXmlBodyPr
                             let value = text_value.trim();
                             if local == "TypeSet" {
                                 if !value.is_empty() {
+                                    parameter.any_ref_set |= value == ibcmd_form_schema::ANY_IB_REF;
                                     parameter.types.push(value.to_string());
                                 }
                             } else {
@@ -19822,7 +20212,7 @@ fn patch_form_layout_child_items(
     // fails, the full record still refuses an unresolved fixed binding.
     if target == LayoutTarget::Template
         && needs_binding(&items)
-        && let Ok(lists) = native_dynamic_list_field_maps(None, properties, source)
+        && let Ok(lists) = native_dynamic_list_field_maps(None, properties, source, false)
     {
         let paths = NativeDataPaths {
             attributes,
@@ -25141,7 +25531,7 @@ fn patch_form_body_parameter_entry(
     if !parameter.types.is_empty()
         && let Some(type_range) = fields.get(2)
     {
-        let type_pattern = format_form_parameter_type_pattern(parameter, source)?;
+        let type_pattern = format_form_parameter_type_pattern(parameter, source, false)?;
         if !one_c_values_equal_ignoring_ws(&text[type_range.clone()], &type_pattern) {
             replacements.push((type_range.clone(), type_pattern));
         }
@@ -25197,7 +25587,7 @@ fn format_form_body_new_parameter(
     Ok(format!(
         "{{0,{},{},{}}}",
         format_1c_string(&parameter.name),
-        format_form_parameter_type_pattern(parameter, source)?,
+        format_form_parameter_type_pattern(parameter, source, false)?,
         if parameter.key_parameter == Some(true) {
             "1"
         } else {
@@ -25206,13 +25596,26 @@ fn format_form_body_new_parameter(
     ))
 }
 
+fn ordered_pattern_types(types: &[String], any_ref_set: bool) -> std::borrow::Cow<'_, [String]> {
+    if any_ref_set
+        && let Some(position) = ibcmd_form_schema::any_ref_position(types)
+        && position > 0
+    {
+        let mut ordered = types.to_vec();
+        ordered[..=position].rotate_right(1);
+        return std::borrow::Cow::Owned(ordered);
+    }
+    std::borrow::Cow::Borrowed(types)
+}
+
 fn format_form_parameter_type_pattern(
     parameter: &FormXmlParameter,
     source: Option<&dyn MetadataSource>,
+    fresh: bool,
 ) -> Result<String> {
     let value_types = parse_metadata_type_pattern_elements(
         "Form Parameter",
-        &parameter.types,
+        &ordered_pattern_types(&parameter.types, fresh && parameter.any_ref_set),
         parameter.string_length.clone(),
         parameter.string_allowed_length.clone(),
         parameter.number_digits.clone(),
@@ -25615,10 +26018,11 @@ fn format_form_type_spec_pattern(
     kind: &str,
     spec: &FormXmlTypeSpec,
     source: Option<&dyn MetadataSource>,
+    fresh: bool,
 ) -> Result<String> {
     let value_types = parse_metadata_type_pattern_elements(
         kind,
-        &spec.types,
+        &ordered_pattern_types(&spec.types, fresh && spec.any_ref_set),
         spec.string_length.clone(),
         spec.string_allowed_length.clone(),
         spec.number_digits.clone(),
@@ -27434,9 +27838,9 @@ fn path_ends_with_for_form_type_text(path: &[String]) -> bool {
 /// One text node of a `<Type>` block, stored where it belongs.
 fn apply_form_type_spec_part(spec: &mut FormXmlTypeSpec, part: &str, value: &str) {
     match part {
-        // A type set is one entry of the pattern like any other, and pushing
-        // it here is what keeps the list in XML order.
+        // Preserve XML order for data paths and edits to existing forms.
         "Type" | "TypeSet" if !value.is_empty() => {
+            spec.any_ref_set |= ibcmd_form_schema::is_any_ref_set(part, value);
             spec.types.push(value.to_string());
         }
         "TypeId" if !value.is_empty() => spec.types.push(format!("{RAW_TYPE_ID_PREFIX}{value}")),
@@ -28209,6 +28613,40 @@ mod tests {
         )
         .unwrap_err();
         assert!(refusal.to_string().contains("ResultSheet"));
+        Ok(())
+    }
+
+    #[test]
+    fn reference_set_precedes_builtins_only_in_measured_patterns() -> anyhow::Result<()> {
+        let types = "<Type><v8:Type>xs:string</v8:Type><v8:Type>xs:decimal</v8:Type>\
+                     <v8:TypeSet>cfg:AnyIBRef</v8:TypeSet></Type>";
+        let xml = format!(
+            "{FORM_XML_HEAD}<Attributes><Attribute name='Rows' id='1'>\
+             <Type><v8:Type>v8:ValueTable</v8:Type></Type><Columns>\
+             <Column name='Value' id='2'>{types}</Column></Columns></Attribute></Attributes>\
+             <Parameters><Parameter name='Value'>{types}</Parameter></Parameters></Form>"
+        );
+        let props = super::parse_form_xml_body_properties(xml.as_bytes())?;
+        let spec = &props.attributes[0].columns[0].spec;
+        let param = &props.parameters[0];
+        for (types, set) in [
+            (&spec.types, spec.any_ref_set),
+            (&param.types, param.any_ref_set),
+        ] {
+            assert_eq!(
+                super::ordered_pattern_types(types, set).as_ref(),
+                ["cfg:AnyIBRef", "xs:string", "xs:decimal"]
+            );
+            assert_eq!(
+                super::ordered_pattern_types(types, false).as_ref(),
+                types.as_slice()
+            );
+        }
+        let mixed = ["cfg:CatalogRef.Probe", "cfg:AnyIBRef"].map(String::from);
+        assert_eq!(
+            super::ordered_pattern_types(&mixed, true).as_ref(),
+            mixed.as_slice()
+        );
         Ok(())
     }
 
@@ -28998,6 +29436,42 @@ mod tests {
     }
 
     #[test]
+    fn active_register_table_retains_only_its_row_filter() -> anyhow::Result<()> {
+        for (ty, picture) in [
+            ("cfg:InformationRegisterRecordSet.Probe", false),
+            ("cfg:AccumulationRegisterRecordSet.Probe", false),
+            ("cfg:AccountingRegisterRecordSet.Probe", false),
+            ("v8:ValueTable", true),
+        ] {
+            let xml = format!(
+                r#"{FORM_XML_HEAD}<ChildItems><Table name="View" id="1">
+                <DataPath>Rows</DataPath><RowFilter xsi:nil="true"/>
+                <Events><Event name="Selection">Choose</Event></Events>
+                </Table></ChildItems><Attributes><Attribute name="Rows" id="2">
+                <Type><v8:Type>{ty}</v8:Type></Type></Attribute></Attributes></Form>"#
+            );
+            let props = super::parse_form_xml_body_properties(xml.as_bytes())?;
+            let item = &props.child_items[0];
+            let target = super::NativeItemTarget {
+                tag: item.tag.clone(),
+                id: item.id.clone(),
+                fresh_table_defaults: Some(!item.events.is_empty()),
+                dynamic_list: false,
+                main_table_kind: None,
+                data_path: item.data_path.clone(),
+            };
+            let items = std::collections::BTreeMap::from([(item.name.clone(), target)]);
+            let bag = super::native_table_property_bag(item, &items, &props.attributes)?;
+            assert!(bag.contains(&("13", r#"{"U"}"#.to_owned())));
+            assert_eq!(bag.iter().any(|(key, _)| *key == "19"), picture);
+            let patch =
+                super::native_table_property_bag(item, &Default::default(), &props.attributes)?;
+            assert!(patch.iter().any(|(key, _)| *key == "19"));
+        }
+        Ok(())
+    }
+
+    #[test]
     fn table_undefined_properties_accept_only_a_single_nil_child() -> anyhow::Result<()> {
         for (name, key) in [("TopLevelParent", "10"), ("RowFilter", "13")] {
             for (body, valid) in [
@@ -29052,6 +29526,123 @@ mod tests {
                 super::FORM_STANDARD_PERIOD_UUID,
             )
         )));
+        Ok(())
+    }
+
+    #[test]
+    fn object_appearance_uses_section_and_field_uuids() {
+        use ibcmd_form_native::{ConfigurationField, ConfigurationObject, ConfigurationObjects};
+        use std::collections::BTreeMap;
+        use std::sync::Arc;
+
+        struct Source(ConfigurationObject);
+        impl ConfigurationObjects for Source {
+            fn object(&self, key: &str) -> Option<Arc<ConfigurationObject>> {
+                (key == "Document.Probe").then(|| Arc::new(self.0.clone()))
+            }
+        }
+        let section = "11111111-1111-1111-1111-111111111111";
+        let value = "22222222-2222-2222-2222-222222222222";
+        let field = |tag: &str, uuid: &str| {
+            vec![ConfigurationField {
+                tag: tag.to_owned(),
+                uuid: uuid.to_owned(),
+                ..Default::default()
+            }]
+        };
+        let source = Source(ConfigurationObject {
+            fields: BTreeMap::from([
+                ("Lines".to_owned(), field("TabularSection", section)),
+                ("Total".to_owned(), field("Attribute", value)),
+            ]),
+            sections: BTreeMap::from([(
+                "Lines".to_owned(),
+                BTreeMap::from([("Cost".to_owned(), field("Attribute", value))]),
+            )]),
+            ..Default::default()
+        });
+        let bind = |path| {
+            super::object_appearance_binding(Some(&source), "cfg:DocumentObject.Probe", "7", path)
+        };
+        assert_eq!(
+            bind("Lines.Cost"),
+            Some(format!(
+                "{{3,{{7}},{{0,{section}}},{{0,{value}}}}},{{2,{{7}},{{0,{section}}}}}"
+            ))
+        );
+        assert_eq!(
+            bind("Total"),
+            Some(format!("{{2,{{7}},{{0,{value}}}}},{{0}}"))
+        );
+        assert_eq!(bind("Lines.Missing"), None);
+        assert_eq!(bind("Lines"), None);
+    }
+
+    #[test]
+    fn appearance_bindings_keep_column_parents_and_first_use() -> anyhow::Result<()> {
+        let xml = format!(
+            "{FORM_XML_HEAD}<Attributes><Attribute name='Rows' id='8'>\
+             <Type><v8:Type>v8:ValueTree</v8:Type></Type><Columns>\
+             <Column name='Cost' id='3'><Type><v8:Type>xs:decimal</v8:Type></Type></Column>\
+             </Columns></Attribute></Attributes></Form>"
+        );
+        let properties = super::parse_form_xml_body_properties(xml.as_bytes())?;
+        let section = r#"<Form xmlns="http://v8.1c.ru/8.3/xcf/logform"
+            xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+            xmlns:xs="http://www.w3.org/2001/XMLSchema"
+            xmlns:dcsset="http://v8.1c.ru/8.1/data-composition-system/settings"
+            xmlns:dcscor="http://v8.1c.ru/8.1/data-composition-system/core">
+            <Attributes><ConditionalAppearance><dcsset:item>
+                <dcsset:filter><dcsset:item xsi:type="dcsset:FilterItemComparison">
+                    <dcsset:left xsi:type="dcscor:Field">Rows.Cost</dcsset:left>
+                    <dcsset:right xsi:type="dcscor:Field">Rows.Missing</dcsset:right>
+                </dcsset:item></dcsset:filter>
+                <dcsset:appearance>
+                    <dcscor:item xsi:type="dcsset:SettingsParameterValue">
+                        <dcscor:parameter>Text</dcscor:parameter>
+                        <dcscor:value xsi:type="dcscor:Field">Rows</dcscor:value>
+                    </dcscor:item>
+                    <dcscor:item xsi:type="dcsset:SettingsParameterValue">
+                        <dcscor:parameter>Text</dcscor:parameter>
+                        <dcscor:value xsi:type="dcscor:Field">Rows.Cost</dcscor:value>
+                    </dcscor:item>
+                </dcsset:appearance>
+            </dcsset:item></ConditionalAppearance></Attributes></Form>"#;
+        let bind = |section: &str| {
+            super::declared_appearance_bindings(section, &properties.attributes, None)
+        };
+        let expected = r#"3,"Rows.Cost","Rows.Cost",{2,{8},{3}},{1,{8}},"Rows.Missing","",{0},{0},"Rows","Rows",{1,{8}},{0}"#;
+        assert_eq!(bind(section).as_deref(), Some(expected));
+        let only_values = section.replace(
+            &section[section.find("<dcsset:filter>").unwrap()
+                ..section.find("<dcsset:appearance>").unwrap()],
+            "",
+        );
+        assert_eq!(
+            bind(&only_values).as_deref(),
+            Some(r#"2,"Rows","Rows",{1,{8}},{0},"Rows.Cost","Rows.Cost",{2,{8},{3}},{1,{8}}"#)
+        );
+        let aliases = section
+            .replace("dcscor", "core")
+            .replace("dcsset", "settings")
+            .replace("xsi", "instance");
+        assert_eq!(bind(&aliases).as_deref(), Some(expected));
+        assert_eq!(bind(&section.replace("Rows.Cost", "Rows.Cost.Code")), None);
+        for mismatched in ["rows.Cost", "Rows.cost"] {
+            assert_eq!(bind(&section.replace("Rows.Cost", mismatched)), None);
+        }
+        for kind in ["dcscor:Unknown", "xs:Field", "other:Field"] {
+            assert_eq!(
+                bind(&section.replace("dcscor:Field\">Rows<", &format!("{kind}\">Rows<"))),
+                None
+            );
+        }
+        assert_eq!(bind(&section.replace("dcscor:value", "dcsset:value")), None);
+        let literal = section.replace("dcscor:Field\">Rows<", "xs:string\">Rows<");
+        assert_eq!(
+            bind(&literal).as_deref(),
+            Some(r#"2,"Rows.Cost","Rows.Cost",{2,{8},{3}},{1,{8}},"Rows.Missing","",{0},{0}"#)
+        );
         Ok(())
     }
 
@@ -30457,6 +31048,111 @@ mod tests {
     }
 
     #[test]
+    fn fresh_root_defaults_follow_the_source_dialect_before_conversion() -> anyhow::Result<()> {
+        for version in ["2.20", "2.21", "2.22"] {
+            let head = FORM_XML_HEAD.replace("2.20", version);
+            let xml = format!(
+                "{head}<Events><Event name='OnOpen'>Start</Event></Events>\
+                 <Attributes><Attribute name='Rows' id='1'>\
+                 <Type><v8:Type>cfg:DynamicList</v8:Type></Type>\
+                 <MainAttribute>true</MainAttribute></Attribute></Attributes></Form>"
+            );
+            let props = super::parse_form_xml_body_properties(xml.as_bytes())?;
+            let bag = |defaults| {
+                super::native_root_property_bag(
+                    &props,
+                    &props.attributes,
+                    &Default::default(),
+                    "cfg:DynamicList",
+                    defaults,
+                )
+            };
+            let fresh = super::RootPatchDefaults::for_new_form(xml.as_bytes());
+            assert_eq!(bag(fresh)?, [("1", super::EMPTY_GROUP_LIST.to_owned())]);
+            assert!(bag(super::RootPatchDefaults::default())?.is_empty());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn child_actions_activate_fresh_list_and_catalog_roots() -> anyhow::Result<()> {
+        for (control, active) in [
+            ("<Button name='Run' id='1'/>", false),
+            (
+                "<Button name='Run' id='1'><CommandName>Form.Command.Run</CommandName></Button>",
+                true,
+            ),
+            (
+                "<InputField name='Text' id='1'><Events><Event name='OnChange'>Change</Event></Events></InputField>",
+                true,
+            ),
+        ] {
+            let xml = format!("{FORM_XML_HEAD}<ChildItems>{control}</ChildItems></Form>");
+            let props = super::parse_form_xml_body_properties(xml.as_bytes())?;
+            let bag = |class, defaults| {
+                super::native_root_property_bag(&props, &[], &Default::default(), class, defaults)
+            };
+            let fresh = || super::RootPatchDefaults::for_new_form(xml.as_bytes());
+            let list = bag("cfg:DynamicList", fresh())?;
+            let catalog = bag("cfg:CatalogObject", fresh())?;
+            if active {
+                assert_eq!(list, [("1", super::EMPTY_GROUP_LIST.to_owned())]);
+                assert_eq!(
+                    catalog,
+                    super::CATALOG_STORAGE_DEFAULTS.map(|(key, value)| (key, value.to_owned()))
+                );
+            } else {
+                assert!(list.is_empty() && catalog.is_empty());
+            }
+            assert!(bag("cfg:CatalogObject", Default::default())?.is_empty());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn fresh_report_state_uses_the_main_attribute_and_configuration() -> anyhow::Result<()> {
+        let xml = format!(
+            "{FORM_XML_HEAD}<ReportFormType>Main</ReportFormType>\
+             <Events><Event name=\"OnOpen\">Start</Event></Events>\
+             <Attributes><Attribute name=\"Output\" id=\"1\">\
+             <Type><v8:Type>cfg:ReportObject.Probe</v8:Type></Type>\
+             <MainAttribute>true</MainAttribute></Attribute></Attributes></Form>"
+        );
+        let properties = super::parse_form_xml_body_properties(xml.as_bytes())?;
+        let configuration = "11111111-2222-3333-4444-555555555555";
+        let mut defaults = super::RootPatchDefaults::for_new_form(xml.as_bytes());
+        defaults.initialize_report(
+            &properties,
+            configuration,
+            super::ConfigurationScriptVariant::Russian,
+        );
+        let bag = super::native_root_property_bag(
+            &properties,
+            &properties.attributes,
+            &Default::default(),
+            "cfg:ReportObject",
+            defaults,
+        )?;
+        let values = bag
+            .into_iter()
+            .collect::<std::collections::BTreeMap<_, _>>();
+        assert_eq!(
+            values["8"],
+            format!(r#"{{"S","urn:form:md:14:{configuration}"}}"#)
+        );
+        assert_eq!(values["12"], r#"{"S","Отчет.Probe"}"#);
+        assert!(values["17"].contains(r#"{"S","Основной"}"#));
+        let mut patch = super::RootPatchDefaults::default();
+        patch.initialize_report(
+            &properties,
+            configuration,
+            super::ConfigurationScriptVariant::Russian,
+        );
+        assert!(patch.report_values.is_empty());
+        Ok(())
+    }
+
+    #[test]
     fn report_patch_keeps_stored_state_beside_changed_xml_properties() -> anyhow::Result<()> {
         use super::RootPatchDefaults;
 
@@ -30536,7 +31232,7 @@ mod tests {
         // order measured on the native catalog control.
         let xml = xml.replace("HasFiles", "ЕстьФайлы");
         let properties = super::parse_form_xml_body_properties(xml.as_bytes())?;
-        let lists = super::native_dynamic_list_field_maps(Some(&xml), &properties, None)?;
+        let lists = super::native_dynamic_list_field_maps(Some(&xml), &properties, None, true)?;
         let (map, required) = &lists["Rows"];
         let entries = map
             .entries
@@ -30553,6 +31249,54 @@ mod tests {
             ]
         );
         assert_eq!(required, &["12"]);
+        Ok(())
+    }
+
+    #[test]
+    fn automatic_bindings_share_sparse_ids_with_paths_and_required_fields() -> anyhow::Result<()> {
+        use super::dynamic_list::{FieldMap, automatic};
+
+        let form = r#"<Form xmlns="http://v8.1c.ru/8.3/xcf/logform" xmlns:cfg="http://v8.1c.ru/8.1/data/enterprise/current-config" xmlns:v8="http://v8.1c.ru/8.1/data/core" version="2.20">
+    <ChildItems><Table name="Grid" id="7"><DataPath>Rows</DataPath><ChildItems>
+        <LabelField name="Key" id="2"><DataPath>Rows.SortKey</DataPath></LabelField>
+        <LabelField name="Name" id="3"><DataPath>Rows.Description</DataPath></LabelField>
+        <LabelField name="Code" id="4"><DataPath>Rows.Code</DataPath></LabelField>
+        <LabelField name="Again" id="5"><DataPath>Rows.SortKey</DataPath></LabelField>
+    </ChildItems></Table></ChildItems>
+    <Attributes><Attribute name="Rows" id="1">
+        <Type><v8:Type>cfg:DynamicList</v8:Type></Type>
+        <UseAlways><Field>Rows.Ref</Field><Field>Rows.Code</Field></UseAlways>
+    </Attribute></Attributes>
+</Form>"#;
+        let meta = r#"<MetaDataObject><Catalog><Properties>
+<Name>Probe</Name><CodeLength>9</CodeLength><DescriptionLength>100</DescriptionLength>
+<Hierarchical>false</Hierarchical><HierarchyType>HierarchyFoldersAndItems</HierarchyType><Owners/>
+</Properties><ChildObjects><Attribute><Properties><Name>SortKey</Name></Properties></Attribute>
+</ChildObjects></Catalog></MetaDataObject>"#;
+        let properties = super::parse_form_xml_body_properties(form.as_bytes())?;
+        let references = super::native_dynamic_list_references(
+            &properties,
+            "Rows",
+            super::ListReferenceOrder::Bindings,
+        );
+        let fields = automatic::table_fields(meta, "Catalog", "Probe").unwrap();
+        let map = FieldMap::from_query_fields(fields, &references).unwrap();
+        let ids = map.entries.iter().map(|e| e.id).collect::<Vec<_>>();
+        assert_eq!(ids, [7, 10, 11, 15]);
+        let required = references
+            .iter()
+            .filter(|(required, _)| *required)
+            .map(|(_, path)| map.required_id(path).unwrap())
+            .collect::<Vec<_>>();
+        let pairs = map.pairs(&required, true);
+        assert!(pairs.contains(&("ReqMapFieldId0".into(), r#"{"N",11}"#.into())));
+        assert!(pairs.contains(&("ReqMapFieldId1".into(), r#"{"N",15}"#.into())));
+        let lists = [("Rows".to_owned(), (map, required))].into_iter().collect();
+        let paths = super::native_data_path_form(&properties, &lists);
+        assert_eq!(
+            ibcmd_form_native::resolve_form_data_path(&paths, None, "Rows.SortKey").as_deref(),
+            Some("{2,{1},{7}}")
+        );
         Ok(())
     }
 

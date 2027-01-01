@@ -43,6 +43,7 @@ use ibcmd_format_schema::form_v85_rules::{
 use ibcmd_format_schema::form_v85_slots as sweep;
 use ibcmd_metadata_source::MetadataSource;
 use ibcmd_schema::form_slots;
+use ibcmd_schema::metadata_record_upgrades::ConfigurationScriptVariant;
 
 const FORM_ITEM_CLASS_UUID: &str = form_schema::FORM_ITEM_CLASS_UUID;
 const FORM_COMMAND_CLASS_UUID: &str = form_schema::FORM_COMMAND_CLASS_UUID;
@@ -277,6 +278,8 @@ struct ReportState {
     report: String,
     /// `Configuration.xml`'s uuid, which the default report form URNs name.
     configuration: String,
+    /// A report's own main form with no commands, controls or handlers.
+    quiet_main: bool,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -824,9 +827,19 @@ fn report_state_of(
     let Some(configuration) = source.and_then(MetadataSource::configuration_uuid) else {
         return Ok(None);
     };
+    let quiet_main = !common
+        && form_type == ibcmd_form_schema::FormRootPropertyBagSchema::MAIN_REPORT_FORM
+        && ["Events", "CommandSet", "Commands", "ChildItems"]
+            .iter()
+            .all(|tag| edits.direct_children(root, tag).is_empty())
+        && edits
+            .direct_children(root, "AutoCommandBar")
+            .iter()
+            .all(|&bar| edits.elements[bar].children.is_empty());
     Ok(Some(ReportState {
         report,
         configuration,
+        quiet_main,
     }))
 }
 
@@ -2308,6 +2321,48 @@ impl UpConversion<'_> {
     }
 }
 
+/// The state common to freshly initialized report bags in both layouts.
+pub(crate) fn report_state_values(
+    report: &str,
+    configuration: &str,
+    script: ConfigurationScriptVariant,
+) -> impl Iterator<Item = (&'static str, String)> {
+    // The stored value follows the script. The display text in keys 17
+    // and 18 stayed the same for both scripts and both language codes.
+    const DISPLAY: &str = "{\"S\",\"Основной\"}";
+    let variant = match script {
+        ConfigurationScriptVariant::Russian => DISPLAY,
+        ConfigurationScriptVariant::English => "{\"S\",\"Default\"}",
+    };
+    let variants = format!(
+        "{{\"#\",{},{{6,{},0,0,\
+{{1,{{{},{{\"Основной\",0,{variant},{{4,0,{{0}},\"\",-1,-1,0,0,\"\"}},0,0,\"\"}}}}}},\
+{{\"Pattern\"}},0,0}}}}",
+        form_commands::FORM_VALUE_LIST_TYPE_UUID,
+        form_commands::FORM_REPORT_VARIANT_LIST_ITEM_UUID,
+        form_commands::FORM_REPORT_VARIANT_LIST_ITEM_UUID,
+    );
+    let urn = |property: u8| format!("{{\"S\",\"urn:form:md:{property}:{configuration}\"}}");
+    let values = [
+        urn(14),
+        urn(13),
+        urn(16),
+        urn(15),
+        format!("{{\"S\",{}}}", quote_1c(report)),
+        variant.to_owned(),
+        "{\"B\",0}".to_owned(),
+        "{\"U\"}".to_owned(),
+        "{\"B\",0}".to_owned(),
+        variants,
+        DISPLAY.to_owned(),
+        "{\"S\",\"\"}".to_owned(),
+        format!("{{\"S\",\"{}\"}}", form_commands::NIL_UUID),
+    ];
+    ibcmd_form_schema::FormRootPropertyBagSchema::REPORT_STORED_STATE_KEYS
+        .into_iter()
+        .zip(values)
+}
+
 /// The report state of a report form's root bag (member 18: a count, then
 /// that many key/value pairs, keys ascending), as the 8.5.1.1150 BSP forms
 /// store it beside the keys the 8.3.27 writer takes from `Form.xml` (5, 6,
@@ -2319,18 +2374,9 @@ impl UpConversion<'_> {
 /// state (ERP УХ: 210 of 212, the other two external-report copies).
 fn add_report_state(members: &mut Vec<Node>, state: &ReportState) -> Result<()> {
     const BAG: usize = 18;
-    const VARIANT: &str = "{\"S\",\"Основной\"}";
     let empty_reference = format!(
         "{{\"#\",{},{{0,\"\"}}}}",
         form_commands::FORM_REPORT_ATTRIBUTE_REF_UUID
-    );
-    let variants = format!(
-        "{{\"#\",{},{{6,{},0,0,\
-{{1,{{{},{{\"Основной\",0,{{\"S\",\"Основной\"}},{{4,0,{{0}},\"\",-1,-1,0,0,\"\"}},0,0,\"\"}}}}}},\
-{{\"Pattern\"}},0,0}}}}",
-        form_commands::FORM_VALUE_LIST_TYPE_UUID,
-        form_commands::FORM_REPORT_VARIANT_LIST_ITEM_UUID,
-        form_commands::FORM_REPORT_VARIANT_LIST_ITEM_UUID,
     );
     let count: usize = members
         .get(BAG)
@@ -2355,32 +2401,21 @@ fn add_report_state(members: &mut Vec<Node>, state: &ReportState) -> Result<()> 
     if !pairs.contains_key(&7) {
         bail!("the report form root bag holds no report form type (key 7)");
     }
-    let urn = |property: u8| {
-        format!(
-            "{{\"S\",\"urn:form:md:{property}:{}\"}}",
-            state.configuration
-        )
-    };
     let defaults = [
         (5, empty_reference.clone()),
         (6, empty_reference.clone()),
-        (8, urn(14)),
-        (9, urn(13)),
-        (10, urn(16)),
-        (11, urn(15)),
-        (12, format!("{{\"S\",{}}}", quote_1c(&state.report))),
-        (13, VARIANT.to_owned()),
-        (14, "{\"B\",0}".to_owned()),
-        (15, "{\"U\"}".to_owned()),
-        (16, "{\"B\",0}".to_owned()),
-        (17, variants),
-        (18, VARIANT.to_owned()),
-        (19, "{\"S\",\"\"}".to_owned()),
         (20, empty_reference),
-        (22, format!("{{\"S\",\"{}\"}}", form_commands::NIL_UUID)),
         (23, "{\"N\",0}".to_owned()),
     ];
-    for (key, value) in defaults {
+    // This older 8.5 path fills vacancies only. Fresh imports already
+    // carry the measured script-specific values when available.
+    let stored = report_state_values(
+        &state.report,
+        &state.configuration,
+        ConfigurationScriptVariant::Russian,
+    )
+    .map(|(key, value)| (key.parse::<u32>().expect("numeric report key"), value));
+    for (key, value) in defaults.into_iter().chain(stored) {
         if let std::collections::btree_map::Entry::Vacant(entry) = pairs.entry(key) {
             entry.insert(node_of(&value)?);
         }
@@ -2487,7 +2522,19 @@ pub(crate) fn compile_form_8_5_with_defaults(
     mut defaults: crate::RootPatchDefaults,
 ) -> Result<String> {
     let xml = std::str::from_utf8(form_xml).context("8.5 Form.xml is not valid UTF-8")?;
-    let (xml20, facts) = down_convert_xml_2_21_form_as(xml, source, items_root, layout)?;
+    let (xml20, mut facts) = down_convert_xml_2_21_form_as(xml, source, items_root, layout)?;
+    // The native 2.21 and 2.22 imports leave this bag empty of variant
+    // state. Do not reintroduce it when promoting a fresh quiet main form.
+    if defaults.fresh_ordinary
+        && facts
+            .report_state
+            .as_ref()
+            .is_some_and(|state| state.quiet_main)
+        && let Some(config) = source.and_then(crate::dynamic_list::automatic::configuration)
+        && ConfigurationScriptVariant::from_metadata_name(&config.script_variant).is_some()
+    {
+        facts.report_state = None;
+    }
     // The projected root says 2.20 even when Gantt settings use 2.22.
     defaults.projected_from_xml_2_22 = is_xml_2_22_form(form_xml);
     defaults.native_8_5_layout = layout == FormLayout::V8_5_1;
@@ -2739,6 +2786,7 @@ mod tests {
         members.push(Node::Leaf("tail".to_owned()));
         let state = ReportState {
             report: "Отчет.Пример".to_owned(),
+            quiet_main: false,
             configuration: "11111111-2222-3333-4444-555555555555".to_owned(),
         };
         add_report_state(&mut members, &state).unwrap();

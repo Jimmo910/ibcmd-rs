@@ -9773,9 +9773,20 @@ pub struct FormDynamicListQuerySelection {
     pub(super) plain_path_occurrences: Vec<(String, String, String)>,
     /// Selection expressions not represented by a plain path or supported star.
     pub(super) unclassified_selection_expression_count: usize,
+    /// A single selection with distinct aliases or plain member paths.
+    named_projection: bool,
+    implicit_paths: bool,
+    conditional: bool,
 }
 
 impl FormDynamicListQuerySelection {
+    #[doc(hidden)]
+    pub fn complete_projection(&self, allow_paths: bool, allow_conditional: bool) -> bool {
+        self.named_projection
+            && (!self.implicit_paths || (allow_paths && !self.conditional))
+            && (allow_conditional || !self.conditional)
+    }
+
     #[doc(hidden)]
     pub fn aliases(&self) -> &BTreeSet<String> {
         &self.aliases
@@ -10352,11 +10363,50 @@ fn parse_form_dynamic_list_query_selection_projected(
         index += 1;
     }
     let mut selection = FormDynamicListQuerySelection {
+        conditional: diagnostic_projection
+            && tokens
+                .iter()
+                .any(|token| ibcmd_form_schema::automatic_list::conditional_token(token)),
+        named_projection: diagnostic_projection
+            && batches.len() == 1
+            && extension.is_none()
+            && tokens
+                .iter()
+                .filter(|token| is_1c_query_keyword(token, Q_SELECT))
+                .count()
+                == 1
+            && !tokens.iter().any(|token| {
+                is_1c_query_keyword(token, Q_INTO)
+                    || is_1c_query_keyword(token, Q_JOIN)
+                    || ibcmd_form_schema::automatic_list::compound_token(token)
+            }),
         extension,
         ..FormDynamicListQuerySelection::default()
     };
     for item in split_1c_query_items(&selection_tokens) {
-        match form_query_selection_item_alias(&item) {
+        let result = form_query_selection_item_alias(&item);
+        if selection.named_projection {
+            let explicit = matches!(
+                item.as_slice(),
+                [_, .., keyword, name]
+                    if is_1c_query_keyword(keyword, Q_AS) && is_1c_query_ident(name)
+            );
+            selection.implicit_paths |= !explicit;
+            selection.named_projection = result.as_ref().is_some_and(|name| {
+                !selection.aliases.contains(name)
+                    && (explicit
+                        || (item.len() % 2 == 1
+                            && item.iter().enumerate().all(|(index, token)| {
+                                if index % 2 == 0 {
+                                    is_1c_query_ident(token)
+                                } else {
+                                    ibcmd_form_schema::FormQueryLexeme::classify(token)
+                                        .is_member_separator()
+                                }
+                            })))
+            });
+        }
+        match result {
             // A tabular-section star `<alias>.<section>.*` selects the section
             // as one nested-table field, not every field of the source: ERP WE
             // 2.5 `Documents/ПроизводствоБезЗаказа/Forms/ФормаСписка` selects

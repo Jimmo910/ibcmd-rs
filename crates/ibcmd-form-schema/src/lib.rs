@@ -70,6 +70,66 @@ pub fn is_form_child_localized_property(name: &str) -> bool {
 /// The managed-form attribute type that gives a table dynamic-list commands.
 pub const DYNAMIC_LIST_FORM_ATTRIBUTE_TYPE: &str = "cfg:DynamicList";
 
+/// A conditional appearance value can itself carry a field binding.
+pub mod appearance {
+    pub const ATTRIBUTE: &str = "Attribute";
+    pub const SECTION: &str = "TabularSection";
+    pub const FILTER: &[u8] = b"dcsset:filter";
+    pub const FIELD: &[u8] = b"dcscor:Field";
+    pub const FORM_NS: &[u8] = b"http://v8.1c.ru/8.3/xcf/logform";
+    pub const DCS_CORE_NS: &[u8] = b"http://v8.1c.ru/8.1/data-composition-system/core";
+    pub const DCS_SETTINGS_NS: &[u8] = b"http://v8.1c.ru/8.1/data-composition-system/settings";
+    pub const DATA_CORE_NS: &[u8] = b"http://v8.1c.ru/8.1/data/core";
+    pub const DATA_UI_NS: &[u8] = b"http://v8.1c.ru/8.1/data/ui";
+    pub const XSI_NS: &[u8] = b"http://www.w3.org/2001/XMLSchema-instance";
+    pub const XS_NS: &[u8] = b"http://www.w3.org/2001/XMLSchema";
+    pub const TYPE: &[u8] = b"type";
+    pub const NIL: &[u8] = b"nil";
+    pub const SECTION_NAME: &[u8] = b"ConditionalAppearance";
+    pub const FILTER_NAME: &[u8] = b"filter";
+    pub const VALUE_NAME: &[u8] = b"value";
+    pub const LEFT: &[u8] = b"left";
+    pub const RIGHT: &[u8] = b"right";
+
+    pub fn field_type(ns: &[u8], local: &[u8]) -> Option<bool> {
+        match (ns, local) {
+            (DCS_CORE_NS, b"Field") => Some(true),
+            (DCS_CORE_NS, b"DesignTimeValue")
+            | (XS_NS, b"boolean" | b"string" | b"decimal")
+            | (DATA_UI_NS, b"Color" | b"Font" | b"HorizontalAlign")
+            | (DATA_CORE_NS, b"LocalStringType" | b"StandardBeginningDate" | b"ValueListType") => {
+                Some(false)
+            }
+            _ => None,
+        }
+    }
+
+    pub fn filter_operand(name: &[u8]) -> bool {
+        matches!(name, b"dcsset:left" | b"dcsset:right")
+    }
+}
+
+/// In a column or parameter, the general reference set precedes these
+/// builtins. Other metadata references do not have this ordering.
+pub const ANY_IB_REF: &str = "cfg:AnyIBRef";
+
+pub fn is_any_ref_set(part: &str, value: &str) -> bool {
+    part == "TypeSet" && value == ANY_IB_REF
+}
+
+pub fn any_ref_position(types: &[String]) -> Option<usize> {
+    let mut position = None;
+    for (index, ty) in types.iter().enumerate() {
+        match ty.as_str() {
+            ANY_IB_REF if position.is_none() => position = Some(index),
+            "xs:boolean" | "xs:string" | "xs:dateTime" | "xs:decimal" | "v8:ValueListType"
+            | "v8:TypeDescription" => {}
+            _ => return None,
+        }
+    }
+    position
+}
+
 /// Whether the authored type declares its own form columns.
 pub fn is_declared_form_column_collection_type(name: &str) -> bool {
     matches!(name, "v8:ValueTable" | "v8:ValueTree")
@@ -7549,6 +7609,7 @@ impl FormRootPropertyBagSchema {
         FormRootItemReferenceSchema::CUSTOM_SETTINGS_FOLDER_KEY,
         "28",
     ];
+    pub const MAIN_REPORT_FORM: &'static str = "Main";
     pub const REPORT_OBJECT_TYPE: &'static str = "cfg:ReportObject";
     pub const REPORT_RESULT_KEY: &'static str = "5";
     pub const REPORT_DETAILS_DATA_KEY: &'static str = "6";
@@ -12827,6 +12888,63 @@ mod vertical_scroll_use_tests {
             }
         }
         assert_eq!(FormRootVerticalScroll::from_xml("unsupported"), None);
+    }
+}
+
+/// Metadata selectors of the measured automatic dynamic-list queries.
+pub mod automatic_list {
+    pub const COMMON_ATTRIBUTE: &str = "CommonAttribute";
+    pub const CONTENT_ITEM: &str = "xr:Item";
+    pub const REGISTER: &str = "InformationRegister";
+    pub const RUSSIAN_SCRIPT: &str = "Russian";
+    pub const INDEPENDENT: &str = "Independent";
+    pub const DIMENSION: &str = "Dimension";
+    pub const OWNER: &str = "Owner";
+    pub const PARENT: &str = "Parent";
+    pub const IS_FOLDER: &str = "IsFolder";
+
+    pub fn compound_token(token: &str) -> bool {
+        matches!(
+            token.to_uppercase().as_str(),
+            "{" | ";" | "ОБЪЕДИНИТЬ" | "UNION"
+        )
+    }
+
+    pub fn conditional_token(token: &str) -> bool {
+        matches!(token.to_uppercase().as_str(), "ВЫБОР" | "CASE")
+    }
+
+    pub fn table_member(kind: &str) -> bool {
+        matches!(
+            kind,
+            "Attribute" | DIMENSION | "Resource" | "TabularSection"
+        )
+    }
+
+    pub fn register_period(value: &str) -> Option<bool> {
+        match value {
+            "Nonperiodical" => Some(false),
+            "Second" | "Day" | "Month" | "Quarter" | "Year" => Some(true),
+            _ => None,
+        }
+    }
+
+    pub fn explicit_use(value: &str) -> Option<bool> {
+        match value {
+            "Use" => Some(true),
+            "DontUse" => Some(false),
+            _ => None,
+        }
+    }
+
+    /// Only the independent automatic separator is absent from the search.
+    pub fn automatic_separator(auto: &str, separation: &str, usage: &str) -> Option<bool> {
+        match (auto, separation, usage) {
+            ("Use", "Separate", "Independently") => Some(true),
+            ("DontUse", "DontUse", "Independently")
+            | ("DontUse", "Separate", "IndependentlyAndSimultaneously") => Some(false),
+            _ => None,
+        }
     }
 }
 
