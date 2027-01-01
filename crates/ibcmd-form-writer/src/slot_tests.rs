@@ -386,9 +386,15 @@ fn full_table_flags_do_not_patch_unrelated_keys_or_the_empty_picture_string() ->
     ]);
     assert!(patch(&short, &item).is_err());
     item.scalars.remove("RefreshRequest");
-    let short = patch(&short, &item)?;
-    assert!(short.ends_with(r#",4,9,{"B",1},11,{"B",1},12,{"B",0},19,{"S","Rows.Icon"}}"#));
-    assert_eq!(at(&short, &[43])?, "{0}");
+    let patched = patch(&short, &item)?;
+    assert!(patched.ends_with(r#",4,9,{"B",1},11,{"B",1},12,{"B",0},19,{"S","Rows.Icon"}}"#));
+    assert_eq!(at(&patched, &[43])?, "{0}");
+    short.push("{1}");
+    assert!(patch(&short, &item).is_err());
+    *short.last_mut().unwrap() = "{0}";
+    assert!(patch(&short, &item)?.ends_with(r#",19,{"S","Rows.Icon"},{0}}"#));
+    short.push("{0}");
+    assert!(patch(&short, &item).is_err());
     Ok(())
 }
 
@@ -673,6 +679,33 @@ fn overlay_field(record: &str, tag: &str, property: &str, nested: bool) -> Resul
     let text = String::from_utf8(inflate_raw(&packed.blob)?)?;
     let child = at(&text, &[1, 3])?;
     Ok(if nested { at(child, &[12])? } else { child }.to_owned())
+}
+
+#[test]
+fn source_checkbox_keeps_its_placeholder_when_patching_the_title_and_header() -> Result<()> {
+    let tag = "CheckBoxField";
+    let item = xml_item(tag, "ShowInHeader", "true")?;
+    let record =
+        format_form_layout_new_checkbox_field_item(&item, "11111111-1111-4111-8111-111111111111");
+    let title =
+        r#"<Title><v8:item><v8:lang>en</v8:lang><v8:content>Active</v8:content></v8:item></Title>"#;
+    let hide = "<ShowInHeader>false</ShowInHeader>";
+    let unknown = record.replacen("{1,0}", "{1,1}", 1);
+    assert!(overlay_field(&unknown, tag, hide, false).is_err());
+    for nested in [false, true] {
+        let edited = overlay_field(&record, tag, &format!("{title}{hide}"), nested)?;
+        assert_eq!(at(&edited, &[9])?, "{1,0}");
+        assert_eq!(at(&edited, &[10])?, r#"{1,"en","Active"}"#);
+        assert_eq!(at(&edited, &[20])?, "{1,0}");
+        assert_eq!(at(&edited, &[21])?, "0");
+        let xml = export_record(&edited)?;
+        assert!(xml.contains("<v8:content>Active</v8:content>"), "{xml}");
+        assert!(xml.contains(hide), "{xml}");
+        let reset = overlay_field(&edited, tag, "<ShowInHeader>true</ShowInHeader>", nested)?;
+        assert_eq!(at(&reset, &[21])?, "1");
+        assert!(!export_record(&reset)?.contains("<ShowInHeader>"));
+    }
+    Ok(())
 }
 
 #[test]
