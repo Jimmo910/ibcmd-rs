@@ -4082,15 +4082,21 @@ impl FormColumnGroupSchema {
     pub const HEADER_PATH: &str = "HeaderDataPath";
     const HEADER_PATH_OPTION_SLOT: usize = 7;
 
-    /// The generated childless group has exactly one bound attribute
-    /// chain here. The other 69 groups with that layout carry {0}.
+    /// The binding is inside the options preceding the counted children.
+    /// The optional tooltip adds one member after those pairs.
     pub fn header_binding<'a>(tag: &str, fields: &[&str], options: &[&'a str]) -> Option<&'a str> {
-        if fields.len() != 30 || fields.get(21)?.trim() != "0" {
+        let children = fields
+            .get(21)?
+            .trim()
+            .parse::<usize>()
+            .ok()?
+            .checked_mul(2)?;
+        let base = fields.len().checked_sub(children)?;
+        if !matches!(base, 29 | 30) {
             return None;
         }
-        Self::from_raw_layout(
+        Self::from_options(
             fields.first()?.trim(),
-            fields.len(),
             tag,
             Some(fields.get(5)?.trim()),
             options,
@@ -4105,9 +4111,19 @@ impl FormColumnGroupSchema {
         direct_discriminator: Option<&str>,
         options: &[&str],
     ) -> Option<Self> {
+        if field_count < 30 || !(field_count - 30).is_multiple_of(2) {
+            return None;
+        }
+        Self::from_options(wrapper, item_tag, direct_discriminator, options)
+    }
+
+    fn from_options(
+        wrapper: &str,
+        item_tag: &str,
+        direct_discriminator: Option<&str>,
+        options: &[&str],
+    ) -> Option<Self> {
         (wrapper == "22"
-            && field_count >= 30
-            && (field_count - 30).is_multiple_of(2)
             && item_tag == "ColumnGroup"
             && direct_discriminator == Some("2")
             && options.len() == 12
@@ -5037,6 +5053,28 @@ impl FormFieldSchema {
             "18" => Some("PeriodField"),
             _ => None,
         }
+    }
+
+    /// Options from older revisions can have the same header but different
+    /// members. Only the exact measured option bag can be edited in place.
+    pub fn overlay_options(fields: &[&str], tag: &str, options: &[&str]) -> bool {
+        let Some(wrapper) = fields.first() else {
+            return false;
+        };
+        let offset = usize::from(fields.get(5).is_some_and(|v| v.trim().starts_with('{')));
+        let discriminator = fields.get(5 + offset).map(|v| v.trim());
+        Self::from_raw_layout(wrapper, fields.len(), tag, offset, discriminator, options).is_some()
+            || FormSpecialFieldSchema::from_raw_layout(
+                wrapper,
+                fields.len(),
+                discriminator,
+                offset,
+                options,
+                fields
+                    .get(FormSpecialFieldSchema::NESTED_ITEM_COUNT_SLOT + offset)
+                    .copied(),
+            )
+            .is_some_and(|schema| schema.xml_tag() == tag && !schema.gantt_short_option_revision())
     }
 
     pub fn supports_item_tag(item_tag: &str) -> bool {
@@ -6396,6 +6434,9 @@ impl FormCommandInterfaceVisibilitySchema {
 }
 
 impl FormConditionalGroupSchema {
+    pub const DISCRIMINATOR_SLOT: usize = 5;
+    pub const SHIFTED_NAME_SLOT: usize = 7;
+
     pub fn from_raw_layout(
         wrapper: &str,
         field_count: usize,
@@ -9713,14 +9754,27 @@ impl FormTableTemplateProperty {
         Some(pairs)
     }
 
+    pub const fn xml_name(self) -> &'static str {
+        match self {
+            Self::UseAlternationRowColor => "UseAlternationRowColor",
+            Self::DefaultItem => "DefaultItem",
+            Self::RestoreCurrentRow => "RestoreCurrentRow",
+            Self::RowPictureDataPath => "RowPictureDataPath",
+        }
+    }
+
     pub fn slot(self, fields: &[&str]) -> Option<usize> {
-        let pairs = Self::pairs(fields)?;
         let key = match self {
             Self::UseAlternationRowColor => "9",
             Self::DefaultItem => "11",
             Self::RestoreCurrentRow => "12",
             Self::RowPictureDataPath => "19",
         };
+        Self::value_slot(fields, key)
+    }
+
+    pub fn value_slot(fields: &[&str], key: &str) -> Option<usize> {
+        let pairs = Self::pairs(fields)?;
         let mut found = pairs
             .chunks_exact(2)
             .enumerate()
@@ -9733,8 +9787,105 @@ impl FormTableTemplateProperty {
     }
 }
 
+/// Container kinds with child pairs after the common group payload.
+pub fn group_child_pairs(wrapper: &str, fields: &[&str]) -> Option<(usize, usize)> {
+    if wrapper != "22" {
+        return None;
+    }
+    let offset = usize::from(fields.get(5)?.trim().starts_with('{'));
+    let kind = fields.get(5 + offset)?.trim();
+    let payload = fields.get(20 + offset)?.trim();
+    (matches!(kind, "2" | "3" | "4" | "5" | "9") && payload.starts_with('{'))
+        .then_some((21 + offset, 22 + offset))
+}
+
+/// The overlay's wrapper 73 stores either child pairs, a direct binding,
+/// or the extended drag settings. Quoted event pairs follow the record.
+/// None of these variants has a counted property bag.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum FormTableTemplate73 {
+    Children,
+    Bound,
+    Extended,
+}
+
+impl FormTableTemplate73 {
+    pub fn supports(self, property: &str, value: &str) -> bool {
+        match property {
+            "Representation" => value == "List",
+            "HeightInTableRows" | "SkipOnInput" => self != Self::Children,
+            "RowSelectionMode" => self == Self::Extended && value == "Cell",
+            "EnableStartDrag" | "EnableDrag" => self == Self::Extended,
+            "FileDragMode" => self == Self::Extended && value == "AsFile",
+            "CommandBarLocation"
+            | "DefaultItem"
+            | "UseAlternationRowColor"
+            | "RowPictureDataPath" => false,
+            _ => true,
+        }
+    }
+
+    pub fn recognize(fields: &[&str]) -> Option<Self> {
+        let events = |start: usize| {
+            fields.get(start..).is_some_and(|tail| {
+                tail.len().is_multiple_of(2)
+                    && tail.iter().all(|value| value.trim().starts_with('"'))
+            })
+        };
+        if fields.first()?.trim() != "73" || !fields.get(5)?.trim().starts_with('"') {
+            return None;
+        }
+        if fields.get(10)?.trim().starts_with('{')
+            && fields.get(11)?.trim().starts_with('{')
+            && fields.get(22)?.trim().starts_with('{')
+            && events(23)
+        {
+            return Some(Self::Bound);
+        }
+        let count = fields.get(10)?.trim().parse::<usize>().ok()?;
+        if count == 0 && fields.get(11)?.trim().starts_with('{') && events(31) {
+            return Some(Self::Extended);
+        }
+        let end = count.checked_mul(2)?.checked_add(11)?;
+        (events(end)
+            && fields.get(11..end)?.chunks_exact(2).all(|pair| {
+                uuid::Uuid::parse_str(pair[0].trim()).is_ok() && pair[1].trim().starts_with('{')
+            }))
+        .then_some(Self::Children)
+    }
+}
+
 impl FormTableSchema {
-    /// Legacy tables must still be identified by name before refusing a patch.
+    /// Revision 54 drops exactly the final member (296 measured records,
+    /// uh-form-item-tree-revision-map-20260825). Pad only the lookup view.
+    /// The writer bounds every returned slot by the original record.
+    pub fn normalize_patch_revision(fields: &mut Vec<&str>) {
+        if fields
+            .first()
+            .is_some_and(|v| Self::is_previous_revision(v.trim()))
+            && fields.len() >= Self::BASE_FIELD_COUNT - 1
+        {
+            fields[0] = "55";
+            fields.push("");
+        }
+    }
+
+    pub fn is_table_wrapper(wrapper: &str) -> bool {
+        matches!(wrapper, "73" | "54" | "55")
+    }
+
+    pub fn name_slots(wrapper: &str) -> &'static [usize] {
+        if wrapper == "73" { &[5] } else { &[5, 6] }
+    }
+
+    pub fn title_slots(wrapper: &str, first_name_slot: &str) -> &'static [usize] {
+        if wrapper != "73" && first_name_slot.trim().starts_with('{') {
+            &[10]
+        } else {
+            &[9]
+        }
+    }
+
     pub fn is_previous_revision(wrapper: &str) -> bool {
         wrapper == "54"
     }
