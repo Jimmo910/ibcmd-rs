@@ -58,9 +58,63 @@ Six earlier entries have no corresponding pair in these sweeps. They are Button.
 UsualGroup.Representation and Table.HorizontalLines, VerticalLines, UseAlternationRowColor and
 RowSelectionMode. The older measured codecs retain their scope. CheckBoxType Auto and InputField
 AutoChoiceIncomplete auto, ChoiceFoldersAndItems Auto and QuickChoice auto are observed omissions.
-The new PictureHeight and MaxCardHeight rules admit the control 0 and the measured numbers 1 and 2.
+Both modern tables have 187 numeric entries across 28 property names. None has enum
+mappings. Only Button.PictureHeight and Table.MaxCardHeight are numeric additions in
+the modern scalar rules. Their probes 1 and 2 establish numeric storage. Use the
+unsigned 32-bit dimension codec in both directions and omit the control value 0.
+The range endpoints are codec checks, outside the two native probes.
 
 The matrix checks 3,369 existing 2.20 cases and 4,611 and 4,619 isolated modern cases plus joint
 and rejection cases. It compares storage and ordered XML siblings, ignoring service identities and
 namespace declarations. Isolated samples do not establish every combination of optional siblings.
 No compilation, test run, corpus validation, bootstrap replay or full parity run is claimed.
+
+## Native sibling census for the two modern builds
+
+Each build contributed 5,360 and 12,376 Form.xml files. Count direct children of the
+form, commands, controls and their services, including tables under Gantt charts.
+Count a directed pair once per owner instance, regardless of intervening siblings.
+Keep the two directions separate. Neither build had a reversed pair or a longer cycle.
+
+| Per build | 2.21 | 2.22 |
+|---|---:|---:|
+| Owner instances | 1,623,101 | 1,623,101 |
+| Observed owner types out of 39 | 35 | 35 |
+| Observed owner/property combinations | 1,006 | 1,004 |
+| Directly observed pairs | 15,858 | 15,803 |
+| Pairs fixed by transitivity alone | 6,260 | 6,227 |
+| Pairs still unordered out of 70,950 table pairs | 48,832 | 48,920 |
+| Inversions in the previous insertion table | 55 | 55 |
+| Missing property ranks in that table | 1 | 1 |
+| Inversions or missing ranks in the revised table model | 0 | 0 |
+
+The scan found 43 inverted pairs involving AutoEditMode across five field types.
+The earlier rank crosses a preceding property on 2,973 fields in 856 forms and
+8,562 fields in 2,269 forms per build. These are native sibling counts across all
+layouts. The separate stored-body replay counted 2,974 fields in 857 forms on the
+smaller tree and covered only 4,701 forms on the larger one. The one-field difference
+is unresolved. InputField alone has 1,934 observations after MarkRequiredComplete,
+701 before CellHyperlinkRepresentation and five before AutoWidthInTable.
+
+The other inversions involve ChildrenAlign on Form, GroupVerticalAlign on Page,
+Height on Popup, BehaviorOnHorizontalCompression on Table, MaxHeight on
+ExtendedTooltip and the nested services on GanttChartField and PDFDocumentField.
+ExtendedTooltip.Border lacked a rank. Only AutoCommandBar, ContextMenu and
+PDFDocumentField have a total order over all their observed children.
+DendrogramField, GeographicalSchemaField, PeriodField and PlannerField have no
+instances. Their isolated probes remain the only evidence here.
+
+The census scripts measure_form_order_85.py and audit_form_order_85.py produce a
+pair ledger per build. Each row names both properties and records both counts.
+Zero in both directions means unmeasured, even if transitivity fixes the order.
+The comparison covers every rank, including services and options absent from both
+trees. Existing tie order is not a native measurement. This is a table comparison,
+without a compiled export or a new parity run.
+
+The combined ordering test uses native_sibling_order.txt. Each section is one owner,
+with * for identical chains on both builds. A line gives a chain of precedence,
+without claiming adjacency. The 1,152 and 1,150 edges in the transitive reductions
+preserve all measured pairs. For the four absent fields only the isolated sample
+envelope is included. The test queues the union of the observed children and the
+build's isolated properties on one element per owner and build. This checks insertion
+order separately from the validity of combinations of values.
