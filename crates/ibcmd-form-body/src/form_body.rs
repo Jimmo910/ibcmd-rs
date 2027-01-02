@@ -9773,9 +9773,65 @@ pub struct FormDynamicListQuerySelection {
     pub(super) plain_path_occurrences: Vec<(String, String, String)>,
     /// Selection expressions not represented by a plain path or supported star.
     pub(super) unclassified_selection_expression_count: usize,
+    /// A single selection with distinct aliases or plain member paths.
+    named_projection: bool,
+    implicit_paths: bool,
+    conditional: bool,
+    // Writer diagnostics only. Require a unique alias or a simple two-part
+    // path for each outer result. Wildcards are checked separately.
+    implicit_results: Option<BTreeSet<String>>,
+    alias_before_extension: Option<String>,
+    has_extensions: bool,
+    has_union: bool,
+    parameter_group: Option<bool>,
+    section_stars: Vec<(String, String)>,
+    star_with_parameter: bool,
 }
 
 impl FormDynamicListQuerySelection {
+    #[doc(hidden)]
+    pub fn alias_before_extension(&self) -> Option<&str> {
+        self.alias_before_extension.as_deref()
+    }
+
+    #[doc(hidden)]
+    pub fn star_with_parameter(&self) -> bool {
+        self.star_with_parameter
+    }
+
+    #[doc(hidden)]
+    pub fn section_stars(&self) -> &[(String, String)] {
+        &self.section_stars
+    }
+
+    /// Whether a failed field search also visits the query parameters.
+    #[doc(hidden)]
+    pub fn parameter_group(&self) -> Option<bool> {
+        self.parameter_group
+    }
+
+    #[doc(hidden)]
+    pub fn implicit_results(&self) -> Option<&BTreeSet<String>> {
+        self.implicit_results.as_ref()
+    }
+
+    #[doc(hidden)]
+    pub fn has_extensions(&self) -> bool {
+        self.has_extensions
+    }
+
+    #[doc(hidden)]
+    pub fn has_union(&self) -> bool {
+        self.has_union
+    }
+
+    #[doc(hidden)]
+    pub fn complete_projection(&self, allow_paths: bool, allow_conditional: bool) -> bool {
+        self.named_projection
+            && (!self.implicit_paths || (allow_paths && !self.conditional))
+            && (allow_conditional || !self.conditional)
+    }
+
     #[doc(hidden)]
     pub fn aliases(&self) -> &BTreeSet<String> {
         &self.aliases
@@ -10253,10 +10309,33 @@ pub fn parse_form_dynamic_list_query_selection_diagnostic(
     parse_form_dynamic_list_query_selection_projected(query_text, true)
 }
 
+fn query_parameter_group(tokens: &[String]) -> Option<bool> {
+    if tokens.iter().any(|token| token.starts_with('&')) {
+        return Some(true);
+    }
+    let mut group = false;
+    for pair in tokens.windows(2) {
+        let [dot, member] = pair else { continue };
+        if !ibcmd_form_schema::FormQueryLexeme::classify(dot).is_member_separator() {
+            continue;
+        }
+        let upper = member.to_uppercase();
+        if let Some((_, table)) = Q_RU_VIRTUAL_TABLES.iter().find(|(key, _)| *key == upper) {
+            if *table != ibcmd_form_schema::automatic_list::SLICE_LAST {
+                return None;
+            }
+            group = true;
+        }
+    }
+    Some(group)
+}
+
 fn parse_form_dynamic_list_query_selection_projected(
     query_text: &str,
     diagnostic_projection: bool,
 ) -> Option<FormDynamicListQuerySelection> {
+    use ibcmd_form_schema::{FormQueryLexeme, automatic_list};
+
     let tokens = tokenize_1c_query(query_text);
     let batches = split_1c_query_batches(&tokens);
     let batch = batches
@@ -10270,10 +10349,12 @@ fn parse_form_dynamic_list_query_selection_projected(
         return None;
     }
     index += 1;
+    let mut leading_number = false;
     while index < batch.len()
         && (is_1c_query_keyword(&batch[index], Q_MODIFIER)
             || batch[index].chars().all(|c| c.is_ascii_digit()))
     {
+        leading_number = batch[index].chars().all(|c| c.is_ascii_digit());
         index += 1;
     }
     let mut selection_tokens = Vec::new();
@@ -10352,11 +10433,123 @@ fn parse_form_dynamic_list_query_selection_projected(
         index += 1;
     }
     let mut selection = FormDynamicListQuerySelection {
+        parameter_group: diagnostic_projection
+            .then(|| query_parameter_group(&tokens))
+            .flatten(),
+        implicit_results: (diagnostic_projection
+            && batches.len() == 1
+            && !tokens.iter().any(|token| {
+                is_1c_query_keyword(token, Q_INTO) || automatic_list::batch_separator(token)
+            }))
+        .then(BTreeSet::new),
+        has_union: diagnostic_projection
+            && tokens
+                .iter()
+                .any(|token| automatic_list::union_token(token)),
+        has_extensions: diagnostic_projection
+            && tokens.iter().any(|token| {
+                matches!(FormQueryLexeme::classify(token), FormQueryLexeme::OpenBrace)
+            }),
+        conditional: diagnostic_projection
+            && tokens
+                .iter()
+                .any(|token| ibcmd_form_schema::automatic_list::conditional_token(token)),
+        named_projection: diagnostic_projection
+            && batches.len() == 1
+            && extension.is_none()
+            && tokens
+                .iter()
+                .filter(|token| is_1c_query_keyword(token, Q_SELECT))
+                .count()
+                == 1
+            && !tokens.iter().any(|token| {
+                is_1c_query_keyword(token, Q_INTO)
+                    || is_1c_query_keyword(token, Q_JOIN)
+                    || ibcmd_form_schema::automatic_list::compound_token(token)
+            }),
         extension,
         ..FormDynamicListQuerySelection::default()
     };
-    for item in split_1c_query_items(&selection_tokens) {
-        match form_query_selection_item_alias(&item) {
+    let items = split_1c_query_items(&selection_tokens);
+    if selection.named_projection
+        && let [star, parameter] = items.as_slice()
+    {
+        selection.star_with_parameter = matches!(
+            star.as_slice(),
+            [owner, dot, last] if is_1c_query_ident(owner)
+                && FormQueryLexeme::classify(dot).is_member_separator()
+                && last == automatic_list::STAR
+        ) && matches!(
+            parameter.as_slice(),
+            [param, keyword, name] if param.starts_with('&')
+                && is_1c_query_keyword(keyword, Q_AS) && is_1c_query_ident(name)
+        );
+    }
+    for (position, item) in items.into_iter().enumerate() {
+        let result = form_query_selection_item_alias(&item);
+        let explicit = matches!(
+            item.as_slice(),
+            [_, .., keyword, name]
+                if is_1c_query_keyword(keyword, Q_AS) && is_1c_query_ident(name)
+        );
+        if let Some(implicit) = &mut selection.implicit_results
+            && result.as_deref() != Some(automatic_list::STAR)
+        {
+            // The modifier scan consumes a leading integer even in
+            // SELECT 1 AS Name. It still has an explicit result name.
+            let numeric = position == 0
+                && leading_number
+                && matches!(
+                    item.as_slice(),
+                    [keyword, name] if is_1c_query_keyword(keyword, Q_AS) && is_1c_query_ident(name)
+                );
+            let plain = matches!(
+                item.as_slice(),
+                [owner, dot, field]
+                    if FormQueryLexeme::classify(dot).is_member_separator()
+                        && is_1c_query_ident(owner) && is_1c_query_ident(field)
+            );
+            let expression = if explicit || numeric {
+                &item[..item.len() - 2]
+            } else {
+                item.as_slice()
+            };
+            let presentation = expression
+                .iter()
+                .any(|word| automatic_list::presentation_token(word));
+            if let Some(name) = &result
+                && !selection.aliases.contains(name)
+                && (explicit || numeric || plain)
+                && (!presentation
+                    || matches!(expression, [owner, dot, field]
+                        if is_1c_query_ident(owner)
+                            && FormQueryLexeme::classify(dot).is_member_separator()
+                            && automatic_list::presentation_field(field)))
+            {
+                if !explicit && !numeric {
+                    implicit.insert(name.clone());
+                }
+            } else {
+                selection.implicit_results = None;
+            }
+        }
+        if selection.named_projection {
+            selection.implicit_paths |= !explicit;
+            selection.named_projection = result.as_ref().is_some_and(|name| {
+                !selection.aliases.contains(name)
+                    && (explicit
+                        || (item.len() % 2 == 1
+                            && item.iter().enumerate().all(|(index, token)| {
+                                if index % 2 == 0 {
+                                    is_1c_query_ident(token)
+                                } else {
+                                    ibcmd_form_schema::FormQueryLexeme::classify(token)
+                                        .is_member_separator()
+                                }
+                            })))
+            });
+        }
+        match result {
             // A tabular-section star `<alias>.<section>.*` selects the section
             // as one nested-table field, not every field of the source: ERP WE
             // 2.5 `Documents/ПроизводствоБезЗаказа/Forms/ФормаСписка` selects
@@ -10371,8 +10564,14 @@ fn parse_form_dynamic_list_query_selection_projected(
                     && is_1c_query_ident(&item[0])
                     && is_1c_query_ident(&item[2]) =>
             {
-                selection.aliases.insert(item[2].clone());
+                let unique = selection.aliases.insert(item[2].clone());
                 if diagnostic_projection {
+                    if !unique {
+                        selection.implicit_results = None;
+                    }
+                    selection
+                        .section_stars
+                        .push((item[0].clone(), item[2].clone()));
                     selection.unclassified_selection_expression_count += 1;
                 }
             }
@@ -10418,6 +10617,19 @@ fn parse_form_dynamic_list_query_selection_projected(
     }
     if index < batch.len() {
         index += 1;
+        // A braced join or filter can follow the alias without starting
+        // another top-level clause. Preserve the reader's source parsing.
+        if diagnostic_projection
+            && let [kind, dot, table, keyword, alias, brace, ..] = &batch[index..]
+            && is_1c_query_ident(kind)
+            && FormQueryLexeme::classify(dot).is_member_separator()
+            && is_1c_query_ident(table)
+            && is_1c_query_keyword(keyword, Q_AS)
+            && is_1c_query_ident(alias)
+            && matches!(FormQueryLexeme::classify(brace), FormQueryLexeme::OpenBrace)
+        {
+            selection.alias_before_extension = Some(alias.clone());
+        }
         let mut clause = Vec::new();
         let mut depth = 0i64;
         while index < batch.len() {
