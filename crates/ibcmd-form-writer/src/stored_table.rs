@@ -173,29 +173,23 @@ pub(super) struct EmptyRestriction {
     pub(super) picture: bool,
 }
 
-/// An unknown scalar can invalidate the layout even when the bag is intact.
-/// The visibility marker shifts the count by one member. Stop at the
-/// braced event block so a damaged count cannot hide a document or include
-/// a child. If the marker itself is damaged, check both possible positions.
-fn unknown_bag_may_contain_restrictions(text: &str, fields: &[Range<usize>]) -> bool {
-    let first = FormTableSchema.counted_property_bag_pair_count_slot() + 1;
-    let has_document = |start: usize| {
-        fields.get(start..).is_some_and(|tail| {
-            let (pairs, _) = tail.as_chunks::<2>();
-            pairs
-                .iter()
-                .take_while(|[key, _]| !text[key.clone()].trim_start().starts_with('{'))
-                .any(|[_, value]| FormTableUseRestrictions::may_be_present(&text[value.clone()]))
-        })
-    };
-    match fields
-        .get(FormConditionalTableSchema::MARKER_SLOT)
-        .map(|marker| text[marker.clone()].trim())
-    {
-        Some("0") => has_document(first),
-        Some("1") => has_document(first + 1),
-        _ => has_document(first) || has_document(first + 1),
-    }
+/// Unknown layouts have no reliable bag offset. Only inspect direct typed
+/// documents here. Nested tables are visited separately by the caller.
+fn unknown_table_has_unverified_restrictions(text: &str, fields: &[Range<usize>]) -> bool {
+    fields.iter().any(|range| {
+        let value = text[range.clone()].trim();
+        value
+            .strip_prefix('{')
+            .and_then(|rest| rest.trim_start().strip_prefix("\"#\""))
+            .is_some_and(|rest| rest.trim_start().starts_with(','))
+            && FormTableUseRestrictions::may_be_present(value)
+            && [
+                FormTableUseRestrictions::Fields,
+                FormTableUseRestrictions::Parameters,
+            ]
+            .into_iter()
+            .all(|kind| !one_c_values_equal_ignoring_ws(value, &empty_table_restrictions(kind).1))
+    })
 }
 
 /// The document UUID alone cannot identify a restriction with a damaged value.
@@ -231,7 +225,7 @@ pub(super) fn empty_restrictions(root: &str) -> Result<BTreeMap<String, EmptyRes
         // A nested identity or count can start with a table revision too.
         let Some(table) = layout(text, &fields) else {
             anyhow::ensure!(
-                !unknown_bag_may_contain_restrictions(text, &fields),
+                !unknown_table_has_unverified_restrictions(text, &fields),
                 StoredFormRootAdmissionError("unsupported stored table layout for restrictions")
             );
             continue;
@@ -339,6 +333,20 @@ pub(super) fn edits(
     };
     let compare = FormTableSchema::is_revision_54(wrapper, fields.len());
     let mut edits = Vec::new();
+    if let Some(prefix) = prefix
+        && let Some(rights) =
+            native_user_visible(item, bindings.source).context("cannot encode Table UserVisible")?
+    {
+        // The prefix itself is absent from the normalized slot map.
+        let raw = fields[prefix.prefix_slot()].clone();
+        if !one_c_values_equal_ignoring_ws(&text[raw.clone()], &rights) {
+            anyhow::ensure!(
+                !compare,
+                "unsupported change to Table UserVisible on revision 54"
+            );
+            edits.push((raw, rights));
+        }
+    }
     let mut put = |property: P, slot: usize, value: &str| -> Result<()> {
         let old = values[slot];
         if old != value && !one_c_values_equal_ignoring_ws(old, value) {
@@ -686,7 +694,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn unknown_table_checks_only_its_own_bag() -> Result<()> {
+    fn unknown_table_checks_only_direct_documents() -> Result<()> {
         let kind = native_child_kind_uuid(FormTableSchema::XML_TAG).unwrap();
         let (_, uuid, xml) = ibcmd_form_schema::FormTableUseRestrictions::Fields.empty_document();
         let value = dynamic_list::document_field(uuid, &xml);
@@ -707,7 +715,13 @@ mod tests {
         assert!(empty_restrictions(&wrap(&prefixed))?.is_empty());
         prefixed[55] = "1";
         prefixed.splice(56..56, ["0", value.as_str()]);
-        assert!(empty_restrictions(&wrap(&prefixed)).is_err());
+        assert!(empty_restrictions(&wrap(&prefixed))?.is_empty());
+        let nonempty = dynamic_list::document_field(uuid, "<Restrictions><Field/></Restrictions>");
+        prefixed[57] = &nonempty;
+        assert!(matches!(
+            empty_restrictions(&wrap(&prefixed)),
+            Err(error) if error.is::<StoredFormRootAdmissionError>()
+        ));
 
         let mut nested = fields.clone();
         nested[1] = "{2,bbbbbbbb-bbbb-4bbb-bbbb-bbbbbbbbbbbb}";
@@ -715,6 +729,19 @@ mod tests {
         nested[23] = "0";
         nested[54] = "1";
         nested.splice(55..55, ["0", value.as_str()]);
+        let mut shorter = nested.clone();
+        shorter.remove(23);
+        let mut longer = nested.clone();
+        longer.insert(23, "0");
+        for (mut shifted, document) in [(shorter, 55), (longer, 57)] {
+            assert!(empty_restrictions(&wrap(&shifted))?.is_empty());
+            shifted[document] = &nonempty;
+            assert!(matches!(
+                empty_restrictions(&wrap(&shifted)),
+                Err(error) if error.is::<StoredFormRootAdmissionError>()
+                    && error.to_string().contains("unsupported stored table layout for restrictions")
+            ));
+        }
         let child = format!("{{{}}}", nested.join(","));
         fields[61] = "1";
         fields.splice(62..62, [kind, child.as_str()]);
@@ -723,11 +750,53 @@ mod tests {
         assert!(found.contains_key("2"));
 
         fields[54] = "1";
-        fields.splice(55..55, ["0", value.as_str()]);
+        fields.splice(55..55, ["0", nonempty.as_str()]);
         assert!(matches!(
             empty_restrictions(&wrap(&fields)),
             Err(error) if error.is::<StoredFormRootAdmissionError>()
         ));
+        Ok(())
+    }
+
+    #[test]
+    fn stored_table_patches_only_changed_role_visibility() -> Result<()> {
+        let role = "aaaaaaaa-aaaa-4aaa-aaaa-aaaaaaaaaaaa";
+        let old = format!(r#"{{0, {{0,{{"B",1}},1,{role},{{"B",0}}}}}}"#);
+        let mut fields = vec!["0"; 99];
+        fields[0] = FormTableSchema::REVISION;
+        fields[1] = "{1,bbbbbbbb-bbbb-4bbb-bbbb-bbbbbbbbbbbb}";
+        fields[4] = "1";
+        fields[5] = r#""Rows""#;
+        fields[55..61].copy_from_slice(&["{0}", "{0}", "1", "{0}", "1", "{0}"]);
+        fields.insert(5, &old);
+        let original = format!("{{{}}}", fields.join(","));
+        let patch = |name: &str, visible: bool| -> Result<String> {
+            let xml = format!(
+                r#"<Form xmlns="http://v8.1c.ru/8.3/xcf/logform" xmlns:xr="http://v8.1c.ru/8.3/xcf/readable" version="2.20">
+                    <ChildItems><Table name="Rows" id="1">
+                        <UserVisible><xr:Common>true</xr:Common><xr:Value name="{name}">{visible}</xr:Value></UserVisible>
+                    </Table></ChildItems>
+                </Form>"#
+            );
+            let properties =
+                adopted_form::parse_template_form_for(xml.as_bytes(), FormReadMode::Stored)?;
+            let attributes = BTreeMap::new();
+            let mut bindings = Bindings::new(&original, &properties, None, &attributes);
+            let mut table = original.clone();
+            assert!(patch_form_layout_table(
+                LayoutTarget::Stored,
+                &mut table,
+                &properties.child_items[0],
+                None,
+                Some(&mut bindings),
+            )?);
+            Ok(table)
+        };
+        assert_eq!(patch(role, false)?, original);
+        let changed = format!(r#"{{0,{{0,{{"B",1}},1,{role},{{"B",1}}}}}}"#);
+        assert_eq!(patch(role, true)?, original.replace(&old, &changed));
+        let error = patch("Role.Missing", true).unwrap_err();
+        assert!(error.to_string().contains("UserVisible"));
         Ok(())
     }
 
