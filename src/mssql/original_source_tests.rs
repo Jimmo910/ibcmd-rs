@@ -248,8 +248,19 @@ fn held_form_resolves_external_roles_and_rejects_unverified_visibility_changes()
     );
     assert_eq!(pack(&named, Some(&source))?.blob, original.blob);
     let resolved = stage(&source)?;
-    assert_ne!(resolved, original.blob);
-    assert_eq!(resolved, pack(&changed, Some(&source))?.blob);
+    // Stored and new tables have different picture path defaults. Compare
+    // both visibility values against the same row, using the role UUID directly.
+    let expected = |xml: &str| {
+        ibcmd_form_writer::pack_native_form_body_blob_for_patch(
+            xml.as_bytes(),
+            None,
+            None,
+            None,
+            Some(&original.blob),
+        )
+    };
+    assert_ne!(resolved, expected(&xml)?.blob);
+    assert_eq!(resolved, expected(&xml.replace(">false<", ">true<"))?.blob);
     Ok(())
 }
 
@@ -285,6 +296,266 @@ fn held_form_bindings_only_fill_absent_descriptors() -> Result<()> {
             .resolve_simple_metadata_uuid("Role.Damaged", "Role", "Roles", "Role.")
             .is_err()
     );
+    Ok(())
+}
+
+const FIELD_DESCRIPTOR: &[u8] = br#"<MetaDataObject version="2.20"><CommonForm uuid="bbbbbbbb-0000-4000-8000-000000000001"><Properties><Name>Item</Name><FormType>Managed</FormType></Properties></CommonForm></MetaDataObject>"#;
+
+fn field_form(version: &str, path: &str, ty: &str, properties: &str) -> String {
+    format!(
+        r#"<Form xmlns="http://v8.1c.ru/8.3/xcf/logform" xmlns:v8="http://v8.1c.ru/8.1/data/core"
+        xmlns:cfg="http://v8.1c.ru/8.1/data/enterprise/current-config" xmlns:xs="http://www.w3.org/2001/XMLSchema"
+        xmlns:xr="http://v8.1c.ru/8.3/xcf/readable" version="{version}">
+        <AutoCommandBar name="Bar" id="-1"/><ChildItems><InputField name="Editor" id="1">
+        <DataPath>{path}</DataPath>{properties}
+        <ContextMenu name="EditorMenu" id="2"/><ExtendedTooltip name="EditorTip" id="3"/>
+        </InputField></ChildItems><Attributes><Attribute name="Object" id="1">
+        <Type><v8:Type>{ty}</v8:Type></Type></Attribute></Attributes></Form>"#
+    )
+}
+
+fn stage_field(
+    fixture: &Fixture,
+    stored: &[u8],
+    source: Option<&MetadataSourceContext>,
+) -> Result<Vec<u8>> {
+    stage_field_with_warnings(fixture, stored, source, None)
+}
+
+fn stage_field_with_warnings(
+    fixture: &Fixture,
+    stored: &[u8],
+    source: Option<&MetadataSourceContext>,
+    forms: Option<&FormImports>,
+) -> Result<Vec<u8>> {
+    let metadata = fixture.0.join("CommonForms/Item.xml");
+    let descriptor = fs::read(&metadata)?;
+    let properties = parse_simple_metadata_xml_properties(&descriptor)?;
+    let rows = [(format!("{}.0", properties.uuid), stored.to_vec())].into();
+    offline_compile::with_test_rows(&fixture.0, rows, |sql| {
+        let mut rows = prepare_form_body_row(
+            sql,
+            "offline",
+            &metadata,
+            &descriptor,
+            &properties,
+            source,
+            &mssql_compile_axes_from_metadata_xml(&descriptor)?,
+            forms.map(FormWarnings::Patch),
+        )?;
+        Ok(rows.remove(0).blob)
+    })
+}
+
+const FIELD_INPUTS: [(&str, &str, &str, &str, &str); 4] = [
+    (
+        "2.20",
+        "Object",
+        "xs:string",
+        "<TextColor>style:AccentInk</TextColor>",
+        "StyleItems/AccentInk.xml",
+    ),
+    (
+        "2.20",
+        "Object",
+        "xs:string",
+        r#"<Font kind="StyleItem" ref="style:AccentFace"/>"#,
+        "StyleItems/AccentFace.xml",
+    ),
+    (
+        "2.20",
+        "Object.Code",
+        "cfg:CatalogObject.Entry",
+        "",
+        "Catalogs/Entry.xml",
+    ),
+    (
+        "2.21",
+        "Object",
+        "xs:string",
+        "<Picture><xr:Ref>CommonPicture.Icon</xr:Ref><xr:LoadTransparent>true</xr:LoadTransparent></Picture>",
+        "CommonPictures/Icon.xml",
+    ),
+];
+
+#[test]
+fn missing_field_inputs_still_allow_a_stored_form_edit() -> Result<()> {
+    for (version, path, ty, property, _) in FIELD_INPUTS {
+        let fixture = Fixture::new();
+        let descriptor = std::str::from_utf8(FIELD_DESCRIPTOR)?.replace("2.20", version);
+        fixture.write("CommonForms/Item.xml", descriptor.as_bytes());
+        let original = field_form(version, "Object", "xs:string", "");
+        let stored = ibcmd_form_writer::pack_native_form_body_blob_through(
+            original.as_bytes(),
+            None,
+            None,
+            None,
+        )?;
+        let request = field_form(version, path, ty, property);
+        fixture.write("CommonForms/Item/Ext/Form.xml", request.as_bytes());
+        let module = b"\xef\xbb\xbf// edited";
+        fixture.write("CommonForms/Item/Ext/Form/Module.bsl", module);
+        let held = fixture.source();
+        for source in [Some(&held), None] {
+            let row = stage_field(&fixture, &stored.blob, source)?;
+            assert_eq!(
+                crate::mssql_dump::unpack_form_body_module_text(&row).as_deref(),
+                Some(module.as_slice())
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn missing_input_survives_the_writer_but_damage_and_unknown_members_do_not() -> Result<()> {
+    for (version, path, ty, property, file) in FIELD_INPUTS {
+        let fixture = Fixture::new();
+        let request = field_form(version, path, ty, property);
+        let items = fixture.0.join("CommonForms/Item/Ext/Form/Items");
+        let refusal = |request: &str| -> Result<anyhow::Error> {
+            let source = fixture.source();
+            ibcmd_form_writer::pack_native_form_body_blob_options(
+                request.as_bytes(),
+                None,
+                Some(&source),
+                Some(&items),
+                None,
+                false,
+            )
+            .context("writing a field")
+            .err()
+            .context("writer accepted an unresolved field")
+        };
+        let missing = refusal(&request)?;
+        assert!(
+            missing.is::<ibcmd_form_writer::MissingFormInput>(),
+            "{missing:#}"
+        );
+        assert!(
+            ibcmd_form_writer::permits_stored_form_import_patch(&missing),
+            "{missing:#}"
+        );
+        assert!(
+            format!("{missing:#}").replace('\\', "/").contains(file),
+            "{missing:#}"
+        );
+        fixture.write(file, b"<");
+        let damaged = refusal(&request)?;
+        assert!(
+            !ibcmd_form_writer::permits_stored_form_import_patch(&damaged),
+            "{damaged:#}"
+        );
+        if ty.starts_with("cfg:") {
+            fixture.write(file, br#"<MetaDataObject><Catalog uuid="aaaaaaaa-aaaa-4aaa-aaaa-aaaaaaaaaaaa"><Properties><Name>Entry</Name></Properties></Catalog></MetaDataObject>"#);
+            let request = request.replace("Object.Code", "Object.BadMember");
+            let unknown = refusal(&request)?;
+            assert!(format!("{unknown:#}").contains("Object.BadMember"));
+            assert!(
+                !ibcmd_form_writer::permits_stored_form_import_patch(&unknown),
+                "{unknown:#}"
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn stored_import_warning_lists_each_ignored_edit_after_a_missing_role() -> Result<()> {
+    let fixture = Fixture::new();
+    fixture.write("CommonForms/Item.xml", FIELD_DESCRIPTOR);
+    let original = field_form(
+        "2.20",
+        "Object",
+        "xs:string",
+        "<BackColor>#112233</BackColor>",
+    )
+    .replace(
+        "<ChildItems>",
+        r#"<ChildItems><Button name="Run" id="4"><Type>UsualButton</Type>
+        <ExtendedTooltip name="RunTip" id="5"/></Button>"#,
+    );
+    let stored = ibcmd_form_writer::pack_native_form_body_blob_through(
+        original.as_bytes(),
+        None,
+        None,
+        None,
+    )?;
+    // Resolve the first control before the changed binding on the second.
+    let request = field_form(
+        "2.20", "Object.Code", "cfg:CatalogObject.Entry",
+        r#"<TextColor>#334455</TextColor><Font kind="AutoFont" bold="true"/>"#,
+    )
+    .replace("<ChildItems>", r#"<ChildItems><Button name="Run" id="4"><Type>UsualButton</Type>
+        <UserVisible><xr:Common>true</xr:Common><xr:Value name="Role.Missing">false</xr:Value></UserVisible>
+        <ExtendedTooltip name="RunTip" id="5"/></Button>"#)
+    .replace("</ChildItems>", r#"<LabelDecoration name="Added" id="6"/></ChildItems>"#);
+    fixture.write("CommonForms/Item/Ext/Form.xml", request.as_bytes());
+    let forms = FormImports::new(&fixture.0);
+    let source = fixture.source();
+    stage_field_with_warnings(&fixture, &stored.blob, Some(&source), Some(&forms))?;
+    let warning = forms.warnings_for(|_| true).join("\n");
+    for detail in [
+        "Missing.xml",
+        "Editor",
+        "DataPath",
+        "TextColor",
+        "BackColor",
+        "Font",
+        "Added",
+    ] {
+        assert!(warning.contains(detail), "missing {detail} in {warning}");
+    }
+    Ok(())
+}
+
+#[test]
+fn retry_without_a_tree_reads_the_forms_own_picture_and_preserves_the_module() -> Result<()> {
+    let fixture = Fixture::new();
+    fixture.write("CommonForms/Item.xml", FIELD_DESCRIPTOR);
+    let picture = include_bytes!(
+        "../../crates/ibcmd-form-writer/tests/fixtures/v010-forms-parity/Items/InputWithPic/ChoiceButtonPicture.bmp"
+    );
+    fixture.write(
+        "CommonForms/Item/Ext/Form/Items/Editor/ChoiceButtonPicture.bmp",
+        picture,
+    );
+    let original = field_form("2.20", "Object", "xs:string", "");
+    let stored = ibcmd_form_writer::pack_native_form_body_blob_through(
+        original.as_bytes(),
+        Some(b"stored"),
+        None,
+        None,
+    )?;
+    let storage = "aaaaaaaa-0000-4000-8000-000000000001";
+    let request = field_form("2.20", "Object", "xs:string",
+        "<ChoiceButtonPicture><xr:Abs>ChoiceButtonPicture.bmp</xr:Abs><xr:LoadTransparent>true</xr:LoadTransparent></ChoiceButtonPicture>",
+    ).replace("<AutoCommandBar", &format!("<SettingsStorage>{storage}</SettingsStorage><AutoCommandBar"));
+    fixture.write("CommonForms/Item/Ext/Form.xml", request.as_bytes());
+    let row = stage_field(&fixture, &stored.blob, None)?;
+    let body = crate::module_blob::parse_form_body_blob(&row)?;
+    assert!(body.layout.contains(storage));
+    assert_eq!(body.module_text, "stored");
+    let assets = ibcmd_form_body::form_body::extract_form_item_assets(&row);
+    assert_eq!(assets.len(), 1);
+    assert_eq!(assets[0].item_name, "Editor");
+    assert_eq!(assets[0].content.as_slice(), picture.as_slice());
+
+    let missing = request.replace(
+        "<ContextMenu",
+        r#"<UserVisible><xr:Common>true</xr:Common>
+        <xr:Value name="Role.Missing">false</xr:Value></UserVisible><ContextMenu"#,
+    );
+    fixture.write("CommonForms/Item/Ext/Form.xml", missing.as_bytes());
+    let forms = FormImports::new(&fixture.0);
+    let updated = stage_field_with_warnings(&fixture, &row, None, Some(&forms))?;
+    let warnings = forms.warnings_for(|_| true).join("\n");
+    assert!(
+        warnings.contains("Missing.xml") && warnings.contains("UserVisible"),
+        "{warnings}"
+    );
+    let assets = ibcmd_form_body::form_body::extract_form_item_assets(&updated);
+    assert_eq!(assets[0].content.as_slice(), picture.as_slice());
     Ok(())
 }
 
@@ -327,4 +598,216 @@ fn module_only_import_splices_the_active_row_without_repacking() -> Result<()> {
         assert!(format!("{error:#}").contains("empty Form.xml"));
         Ok(())
     })
+}
+
+#[test]
+fn unmeasured_values_that_the_stored_writer_skips_refuse_the_import() -> Result<()> {
+    let original = r#"<Form xmlns="http://v8.1c.ru/8.3/xcf/logform" version="2.20">
+        <AutoCommandBar name="Bar" id="-1"/><Commands><Command name="Run" id="1000001">
+        <Action>Start</Action></Command></Commands></Form>"#;
+    let stored = ibcmd_form_writer::pack_native_form_body_blob_through(
+        original.as_bytes(),
+        None,
+        None,
+        None,
+    )?;
+    for (request, reason) in [
+        (
+            original.replace("<Action>", "<Shortcut>UnknownKey</Shortcut><Action>"),
+            "UnknownKey",
+        ),
+        (
+            original.replace(
+                "<AutoCommandBar",
+                r#"<AutoCommandBar DisplayImportance="UnknownValue""#,
+            ),
+            "DisplayImportance",
+        ),
+    ] {
+        // The former readiness check propagated parse errors only. Its
+        // blocker list did not prevent an edit on a stored row.
+        let _ = ibcmd_form_writer::form_body_base_free_blockers_with_resolver(
+            request.as_bytes(),
+            true,
+            0,
+            false,
+        )?;
+        let module = b"// edited";
+        let patched = ibcmd_form_writer::pack_form_body_blob_from_form_xml_through(
+            &stored.blob,
+            request.as_bytes(),
+            Some(module),
+            None,
+            None,
+        )?;
+        let body = crate::module_blob::parse_form_body_blob(&patched.blob)?;
+        assert_eq!(body.module_text, "// edited");
+        assert!(!body.layout.contains("UnknownValue"));
+        assert!(!body.layout.contains("UnknownKey"));
+
+        let fixture = Fixture::new();
+        fixture.write("CommonForms/Item.xml", FIELD_DESCRIPTOR);
+        fixture.write("CommonForms/Item/Ext/Form.xml", request.as_bytes());
+        fixture.write("CommonForms/Item/Ext/Form/Module.bsl", module);
+        let error = stage_field(&fixture, &stored.blob, None).unwrap_err();
+        assert!(format!("{error:#}").contains(reason), "{error:#}");
+    }
+    Ok(())
+}
+
+#[test]
+fn sql_adopted_form_resolves_main_bindings_and_rebuilds_the_snapshot() -> Result<()> {
+    // Bulk SQL staging publishes its prefetch once per process. An offline
+    // session would select a different adapter for this very same BaseForm.
+    const CHILD: &str = "IBCMD_TEST_SQL_ADOPTED_FORM_CHILD";
+    let Some(case) = std::env::var_os(CHILD) else {
+        const TEST: &str = concat!(
+            module_path!(),
+            "::sql_adopted_form_resolves_main_bindings_and_rebuilds_the_snapshot"
+        );
+        for case in ["snapshot", "no-snapshot"] {
+            let output = std::process::Command::new(std::env::current_exe()?)
+                .args([
+                    "--exact",
+                    TEST.trim_start_matches("ibcmd_rs::"),
+                    "--nocapture",
+                ])
+                .env(CHILD, case)
+                .output()?;
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            anyhow::ensure!(
+                output.status.success() && stdout.contains("test result: ok. 1 passed;"),
+                "{case}: {stdout}\n{}",
+                String::from_utf8_lossy(&output.stderr),
+            );
+        }
+        return Ok(());
+    };
+    let snapshot = case == "snapshot";
+    assert!(!offline_compile::active());
+    let fixture = Fixture::new();
+    let main = Fixture::new();
+    let main_id = "aaaaaaaa-0000-4000-8000-000000000002";
+    let descriptor = std::str::from_utf8(FIELD_DESCRIPTOR)?.replace(
+        "</Properties>", &format!("<ObjectBelonging>Adopted</ObjectBelonging><ExtendedConfigurationObject>{main_id}</ExtendedConfigurationObject></Properties>"),
+    );
+    let descriptor = descriptor.as_bytes();
+    let metadata = fixture.write("CommonForms/Item.xml", descriptor);
+    let properties = parse_simple_metadata_xml_properties(descriptor)?;
+    let axes = mssql_compile_axes_from_metadata_xml(descriptor)?;
+    let head = r#"<Form xmlns="http://v8.1c.ru/8.3/xcf/logform" xmlns:v8="http://v8.1c.ru/8.1/data/core" xmlns:xs="http://www.w3.org/2001/XMLSchema" version="2.20">"#;
+    let declarations = format!(
+        r#"{head}<AutoCommandBar name="MainBar" id="-1"/>
+        <Attributes><Attribute id="7" name="Flag"><Type><v8:Type>xs:boolean</v8:Type></Type></Attribute></Attributes></Form>"#
+    );
+    let inherited = main.write("CommonForms/Main/Ext/Form.xml", declarations.as_bytes());
+    let sparse = format!(
+        r#"{head}<AutoCommandBar name="Bar" id="-1"/>
+        <ChildItems><CheckBoxField name="FlagField" id="1"><DataPath>Flag</DataPath>
+        <ContextMenu name="Menu" id="2"/><ExtendedTooltip name="Tip" id="3"/></CheckBoxField></ChildItems>
+        <Attributes/><BaseForm version="2.20"><AutoCommandBar name="InheritedBar" id="-1"/><Attributes/></BaseForm></Form>"#
+    );
+    let previous = if snapshot {
+        sparse.clone()
+    } else {
+        let (local, _) = sparse.split_once("<BaseForm").unwrap();
+        format!("{local}</Form>")
+    };
+    let stored = ibcmd_form_writer::pack_native_adopted_form_with_bindings(
+        previous.as_bytes(),
+        None,
+        None,
+        None,
+        declarations.as_bytes(),
+    )?;
+    // A nested snapshot adds an envelope member. The slot reader
+    // cannot prove default handler modes in that envelope.
+    assert_eq!(
+        delta_stage::handler_slot_defaults(&stored.blob),
+        (!snapshot).then_some(true)
+    );
+    let database = "form-test";
+    let key = format!("{}.0", properties.uuid);
+    let rows = [(key.clone(), Arc::new(stored.blob.clone()))].into();
+    assert!(
+        PREFETCHED_BASE_ROWS
+            .set((database.to_owned(), rows))
+            .is_ok()
+    );
+    let sql = SqlExec::detached("SQL form test requires a prefetched row");
+    let stage = |request: &str, with_main: bool| -> Result<Vec<u8>> {
+        fixture.write("CommonForms/Item/Ext/Form.xml", request.as_bytes());
+        let mut source = fixture.source();
+        if with_main {
+            source.set_external_form_sources([(main_id.to_owned(), inherited.clone())].into());
+        }
+        let forms = FormImports::new(&fixture.0);
+        let mut staged = prepare_form_body_row(
+            &sql,
+            database,
+            &metadata,
+            descriptor,
+            &properties,
+            Some(&source),
+            &axes,
+            Some(FormWarnings::Patch(&forms)),
+        )?;
+        assert!(
+            !forms
+                .warnings_for(|_| true)
+                .iter()
+                .any(|message| message.contains("retained stored layout"))
+        );
+        assert_eq!(staged.len(), 1);
+        assert_eq!(staged[0].body_id, key);
+        Ok(staged.remove(0).blob)
+    };
+    let original = crate::module_blob::parse_form_body_blob(&stage(&sparse, true)?)?;
+    let slot = ibcmd_form_body::adopted_base_record_slot(&original).context("missing BaseForm")?;
+    assert!(original.layout.contains("{1,{7}}"));
+    assert!(original.trailing[slot].contains("InheritedBar"));
+
+    let edited = sparse.replace("InheritedBar", "ChangedBar");
+    for request in [&sparse, &edited] {
+        let error = stage(request, false).unwrap_err();
+        let reason = format!("{error:#}");
+        assert!(reason.contains("Flag"), "{reason}");
+        assert_eq!(
+            reason.contains("implicit handler slots"),
+            snapshot,
+            "{reason}"
+        );
+        assert!(!ibcmd_form_writer::permits_stored_form_import_patch(&error));
+    }
+
+    if !snapshot {
+        // Only the row without a snapshot reached the former fallback.
+        // The range writer could accept the request yet omit BaseForm.
+        let _ = ibcmd_form_writer::form_body_base_free_blockers_with_resolver(
+            edited.as_bytes(),
+            false,
+            0,
+            true,
+        )?;
+        let patched = ibcmd_form_writer::pack_form_body_blob_from_form_xml_through(
+            &stored.blob,
+            edited.as_bytes(),
+            None,
+            Some(&fixture.source()),
+            None,
+        )?;
+        let retained = crate::module_blob::parse_form_body_blob(&patched.blob)?;
+        assert!(ibcmd_form_body::adopted_base_record_slot(&retained).is_none());
+        assert!(retained.layout.contains("{1,{7}}"));
+    }
+
+    let updated = crate::module_blob::parse_form_body_blob(&stage(&edited, true)?)?;
+    assert_eq!(updated.layout, original.layout);
+    assert_eq!(
+        ibcmd_form_body::adopted_base_record_slot(&updated),
+        Some(slot)
+    );
+    assert!(updated.trailing[slot].contains("ChangedBar"));
+    assert!(!updated.trailing[slot].contains("InheritedBar"));
+    Ok(())
 }
