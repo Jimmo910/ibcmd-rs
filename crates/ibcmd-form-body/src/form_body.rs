@@ -10336,6 +10336,35 @@ fn query_parameter_group(tokens: &[String]) -> Option<bool> {
     Some(group)
 }
 
+// Temporary-table producers contribute parameters to the search, but
+// only the final SELECT contributes result names. Keep other batches out.
+fn single_list_result(tokens: &[String], batches: &[Vec<String>]) -> bool {
+    let Some((result, producers)) = batches.split_last() else {
+        return false;
+    };
+    if result
+        .iter()
+        .any(|token| is_1c_query_keyword(token, Q_INTO))
+        || tokens
+            .iter()
+            .filter(|token| ibcmd_form_schema::automatic_list::batch_separator(token))
+            .count()
+            != producers.len()
+    {
+        return false;
+    }
+    let select = |batch: &[String]| {
+        batch
+            .first()
+            .is_some_and(|token| is_1c_query_keyword(token, Q_SELECT))
+    };
+    producers.is_empty()
+        || (select(result)
+            && producers
+                .iter()
+                .all(|batch| select(batch) && is_1c_query_temp_batch(batch)))
+}
+
 fn parse_form_dynamic_list_query_selection_projected(
     query_text: &str,
     diagnostic_projection: bool,
@@ -10442,12 +10471,8 @@ fn parse_form_dynamic_list_query_selection_projected(
         parameter_group: diagnostic_projection
             .then(|| query_parameter_group(&tokens))
             .flatten(),
-        implicit_results: (diagnostic_projection
-            && batches.len() == 1
-            && !tokens.iter().any(|token| {
-                is_1c_query_keyword(token, Q_INTO) || automatic_list::batch_separator(token)
-            }))
-        .then(BTreeSet::new),
+        implicit_results: (diagnostic_projection && single_list_result(&tokens, &batches))
+            .then(BTreeSet::new),
         has_union: diagnostic_projection
             && tokens
                 .iter()
@@ -23247,6 +23272,14 @@ pub(super) fn initial_table_properties(wrapper: &str, tag: &str, fields: &[&str]
         let Ok(members) = crate::strict::fields(value) else {return false};
         use ibcmd_form_schema::FormRootVariant;
         let Some(variant) = FormRootVariant::from_fields(&members) else {return false};
+        if let Some(restrictions) = ibcmd_form_schema::FormTableUseRestrictions::from_key(key) {
+            let FormRootVariant::Reference { type_uuid, payload } = variant else { return false };
+            let (_, kind, xml) = restrictions.empty_document();
+            return type_uuid == kind && payload.strip_prefix("{#base64:")
+                .and_then(|data| data.strip_suffix('}'))
+                .and_then(decode_base64_mime)
+                .is_some_and(|bytes| bytes.strip_prefix(b"\xef\xbb\xbf") == Some(xml.as_bytes()));
+        }
         if key == FORM_TABLE_SETTINGS_VIEW_MODE_BAG_KEY {
             return form_table_settings_view_mode_from_members(&members).is_some();
         }
