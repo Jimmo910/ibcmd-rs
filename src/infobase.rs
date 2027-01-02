@@ -270,11 +270,11 @@ impl ConnectionConfig {
     /// A JSON profile may select an older XML dialect for a newer database.
     /// The storage restrictions still apply to that physical release.
     pub(crate) fn targets_file_854(&self) -> Result<bool> {
-        if let Some(platform) = self.staging_platform {
-            return Ok(platform.release() == [8, 5, 4]);
-        }
         Ok(
             self.legacy_source_version()? == InfobaseConfigSourceVersion::V2_22
+                || self
+                    .staging_platform
+                    .is_some_and(|p| p.xml_version() == InfobaseConfigSourceVersion::V2_22)
                 || self
                     .legacy_adapter
                     .version_axes()
@@ -1376,12 +1376,18 @@ fn resolve_connection_with_guard(
             .platform_build()
             .map(|build| crate::platform::parse(&build.to_string()))
             .transpose()?;
-        config.staging_platform = crate::dropin::named_platform(
-            request.platform,
-            legacy,
-            DatabaseTarget::new(Some(&config.db_server), &config.db_name),
-            || defaults.get().cloned(),
-        )?;
+        // A complete connection and explicit XML dialect need no defaults.
+        // Only a platform flag or JSON build identifies the target in that case.
+        config.staging_platform = if xml_version_given && defaults.loaded.is_none() {
+            request.platform.or(legacy)
+        } else {
+            crate::dropin::named_platform(
+                request.platform,
+                legacy,
+                DatabaseTarget::new(Some(&config.db_server), &config.db_name),
+                || defaults.get().cloned(),
+            )?
+        };
     }
     settle_platform(&mut config, &request, &mut defaults)?;
     if matches!(
@@ -3016,6 +3022,7 @@ mod tests {
         let mut args = import_args();
         args.native_config = Some(PathBuf::from(r"C:\ibcmd\ibcmd.yml"));
         let config = resolve_connection(args.connection()).unwrap();
+        assert!(config.staging_platform.is_none());
         assert_eq!(
             config.native_config.as_deref(),
             Some(Path::new(r"C:\ibcmd\ibcmd.yml"))

@@ -31,3 +31,7 @@ pub fn status(version: &str, color: &str) -> String {
         </EnumValue></ChildObjects></Enum></MetaDataObject>"#
     )
 }
+
+#[path = "descriptor_report.rs"]
+mod descriptor_report;
+pub use descriptor_report::report;
