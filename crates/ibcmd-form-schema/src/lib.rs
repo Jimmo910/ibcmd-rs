@@ -7606,6 +7606,11 @@ impl FormRootPropertyBagSchema {
         Self::CATALOG_STORAGE_UNDEFINED_KEY,
         Self::CATALOG_STORAGE_FLAG_KEY,
     ];
+    pub const DOCUMENT_PROPERTY_KEYS: [&'static str; 3] = [
+        Self::DOCUMENT_AUTO_TIME_KEY,
+        Self::DOCUMENT_POSTING_MODE_KEY,
+        Self::DOCUMENT_REPOST_ON_WRITE_KEY,
+    ];
     pub const DOCUMENT_KEYS: [&'static str; 6] = [
         Self::DOCUMENT_AUTO_TIME_KEY,
         Self::DOCUMENT_POSTING_MODE_KEY,
@@ -7741,7 +7746,9 @@ impl FormRootPropertyBagSchema {
                         .all(|key| keys.contains(key))
             }
             "cfg:DynamicList" => exact(&[FormRootItemReferenceSchema::GROUP_LIST_KEY]),
-            "cfg:DocumentObject" => exact(&Self::DOCUMENT_KEYS),
+            "cfg:DocumentObject" => {
+                exact(&Self::DOCUMENT_PROPERTY_KEYS) || exact(&Self::DOCUMENT_KEYS)
+            }
             class if Self::uses_fixed_object_storage(class) => {
                 exact(&[Self::AUTO_FILL_CHECK_KEY]) || exact(&Self::CATALOG_STORAGE_KEYS)
             }
@@ -11492,6 +11499,19 @@ pub enum FormTableUseRestrictions {
 }
 
 impl FormTableUseRestrictions {
+    pub const fn key(self) -> &'static str {
+        match self {
+            Self::Fields => "0",
+            Self::Parameters => "1",
+        }
+    }
+
+    pub fn from_key(key: &str) -> Option<Self> {
+        [Self::Fields, Self::Parameters]
+            .into_iter()
+            .find(|entry| entry.key() == key)
+    }
+
     /// Relative to the settings composer, including a report's composer.
     pub fn for_composer(path: &str) -> Option<Self> {
         match path {
@@ -11518,26 +11538,32 @@ impl FormTableUseRestrictions {
         }
     }
 
+    fn document_type(self) -> &'static str {
+        match self {
+            Self::Fields => "54ea12c9-d306-418f-93c0-586cb80d41a5",
+            Self::Parameters => "f33178f9-6060-48d3-bcd4-3f8682618c3f",
+        }
+    }
+
+    /// Skip unrelated subtrees. The counted bag still has to match exactly.
+    pub fn may_be_present(record: &str) -> bool {
+        [Self::Fields, Self::Parameters]
+            .iter()
+            .any(|kind| record.contains(kind.document_type()))
+    }
+
     /// Stored property key, document type UUID and empty settings XML.
     pub fn empty_document(self) -> (&'static str, &'static str, String) {
-        let (key, kind, root) = match self {
-            Self::Fields => (
-                "0",
-                "54ea12c9-d306-418f-93c0-586cb80d41a5",
-                "AvailableFieldUseRestrictions",
-            ),
-            Self::Parameters => (
-                "1",
-                "f33178f9-6060-48d3-bcd4-3f8682618c3f",
-                "AvailableParameterUseRestrictions",
-            ),
+        let root = match self {
+            Self::Fields => "AvailableFieldUseRestrictions",
+            Self::Parameters => "AvailableParameterUseRestrictions",
         };
         let xml = format!(
             "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\r\n\
              <{root} xmlns=\"http://v8.1c.ru/8.1/data-composition-system/settings\" \
              xmlns:xs=\"http://www.w3.org/2001/XMLSchema\" xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\"/>"
         );
-        (key, kind, xml)
+        (self.key(), self.document_type(), xml)
     }
 }
 

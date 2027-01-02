@@ -211,6 +211,43 @@ fn export_form(
 }
 
 #[test]
+fn title_patch_keeps_quiet_object_storage_absent() -> Result<()> {
+    use ibcmd_form_writer::{pack_native_form_body_blob_for_patch, parse_form_body_blob};
+
+    for (class, properties) in [
+        (
+            "DocumentObject",
+            "<AutoTime>CurrentOrLast</AutoTime><UsePostingMode>Auto</UsePostingMode><RepostOnWrite>true</RepostOnWrite>",
+        ),
+        ("ExchangePlanObject", ""),
+    ] {
+        let ty = format!("cfg:{class}.Probe");
+        let mut source = StubMetadataSource::default();
+        source
+            .type_ids
+            .insert(ty.clone(), "20000000-0000-4000-8000-000000000002".into());
+        let xml = format!(
+            r#"{FORM_HEADER}<Title><v8:item><v8:lang>en</v8:lang><v8:content>Before</v8:content></v8:item></Title>
+            {properties}<AutoCommandBar name="Bar" id="-1"/>
+            <Attributes><Attribute name="Object" id="1"><Type><v8:Type>{ty}</v8:Type></Type>
+            <MainAttribute>true</MainAttribute></Attribute></Attributes></Form>"#
+        );
+        let pack = |form: &str, base| {
+            pack_native_form_body_blob_for_patch(form.as_bytes(), None, Some(&source), None, base)
+        };
+        let fresh = pack(&xml, None)?;
+        let changed = pack(&xml.replace("Before", "After"), Some(&fresh.blob))?;
+        let layout = parse_form_body_blob(&fresh.blob)?.layout;
+        assert!(layout.contains("Before"));
+        assert_eq!(
+            parse_form_body_blob(&changed.blob)?.layout,
+            layout.replace("Before", "After")
+        );
+    }
+    Ok(())
+}
+
+#[test]
 fn fresh_object_forms_write_storage_defaults_and_patches_keep_both_spellings() -> Result<()> {
     use ibcmd_form_writer::{pack_native_form_body_blob_for_patch, parse_form_body_blob};
 
@@ -270,6 +307,86 @@ fn fresh_object_forms_write_storage_defaults_and_patches_keep_both_spellings() -
 }
 
 #[test]
+fn first_apply_checks_composer_restriction_type_and_contents() -> Result<()> {
+    use ibcmd_form_body::FormBodyContainer;
+    use ibcmd_form_schema::FormTableUseRestrictions::{Fields, Parameters};
+
+    for (path, restriction, other) in [
+        ("Filter.FilterAvailableFields", Fields, Parameters),
+        ("DataParameters", Parameters, Fields),
+    ] {
+        let xml = format!(
+            r#"{FORM_HEADER}<AutoCommandBar name="Bar" id="-1"/>
+            <ChildItems><Table name="Grid" id="1"><DataPath>Data.Settings.{path}</DataPath>
+            <ContextMenu name="Menu" id="2"/><AutoCommandBar name="Actions" id="3"/>
+            <ExtendedTooltip name="Tip" id="4"/>{}
+            <Events><Event name="OnActivateRow">Click</Event></Events></Table></ChildItems>
+            <Attributes><Attribute name="Data" id="1"><Type><v8:Type>dcsset:SettingsComposer</v8:Type>
+            </Type></Attribute></Attributes></Form>"#,
+            table_additions("Grid", 5)
+        );
+        let body = compile_native_form_body_through(xml.as_bytes(), None, None, None)?;
+        let (key, kind, document) = restriction.empty_document();
+        let token =
+            |doc: &str| ibcmd_1c_text::platform_base64_token(format!("\u{feff}{doc}").as_bytes());
+        let payload = token(&document);
+        assert!(body.contains(&format!(r##",{key},{{"#",{kind},{payload}}}"##)));
+        let types = BTreeMap::new();
+        FormBodyContainer::validate_retained(&body, &types)?;
+        let stored = ibcmd_module_blob::deflate_raw(body.as_bytes())?;
+        let edit = xml.replace(
+            "<AutoCommandBar name=\"Bar\"",
+            "<ReadOnly>true</ReadOnly><AutoCommandBar name=\"Bar\"",
+        );
+        let patched = ibcmd_form_writer::pack_native_form_body_blob_for_patch(
+            edit.as_bytes(),
+            None,
+            None,
+            None,
+            Some(&stored),
+        )?;
+        let layout = ibcmd_form_writer::parse_form_body_blob(&patched.blob)?.layout;
+        assert!(layout.contains(kind));
+        assert!(
+            ibcmd_form_writer::compact_1c_value(&layout)
+                .contains(&ibcmd_form_writer::compact_1c_value(&payload))
+        );
+        let root = match restriction {
+            Fields => "AvailableFieldUseRestrictions",
+            Parameters => "AvailableParameterUseRestrictions",
+        };
+        let nonempty = document.replace("/>", &format!("><item/></{root}>"));
+        for invalid in [
+            body.replace(kind, other.empty_document().1),
+            body.replace(&payload, &token(&nonempty)),
+        ] {
+            let error = FormBodyContainer::parse_complete(&invalid, &types).unwrap_err();
+            assert!(
+                error
+                    .to_string()
+                    .contains("unrecognized native table properties")
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn first_apply_accepts_the_writer_document_and_report_enums() -> Result<()> {
+    use ibcmd_form_body::FormBodyContainer;
+    for properties in [
+        "<AutoTime>First</AutoTime><UsePostingMode>Ask</UsePostingMode><RepostOnWrite>false</RepostOnWrite>",
+        "<ReportFormType>Main</ReportFormType><AutoShowState>Show</AutoShowState><ReportResultViewMode>Auto</ReportResultViewMode><ViewModeApplicationOnSetReportResult>Apply</ViewModeApplicationOnSetReportResult>",
+    ] {
+        let form =
+            format!(r#"{FORM_HEADER}{properties}<AutoCommandBar name="Bar" id="-1"/></Form>"#);
+        let body = compile_native_form_body_through(form.as_bytes(), None, None, None)?;
+        FormBodyContainer::parse_complete(&body, &BTreeMap::new())?;
+    }
+    Ok(())
+}
+
+#[test]
 fn missing_table_bar_uses_an_anonymous_group_and_the_configuration_script() -> Result<()> {
     let form = format!(
         r#"{FORM_HEADER}<AutoCommandBar name="Bar" id="-1"/>
@@ -283,15 +400,20 @@ fn missing_table_bar_uses_an_anonymous_group_and_the_configuration_script() -> R
         </Type></Attribute></Attributes></Form>"#,
         table_additions("Grid", 5)
     );
-    for (script, name) in [
-        ("Russian", "GridКоманднаяПанель"),
-        ("English", "GridCommandBar"),
+    for (script, name, marker) in [
+        ("Russian", "GridКоманднаяПанель", ""),
+        ("English", "GridCommandBar", ""),
+        (
+            "Russian",
+            "GridКоманднаяПанель",
+            "<ConfigurationExtensionPurpose>Customization</ConfigurationExtensionPurpose>",
+        ),
     ] {
         let mut source = StubMetadataSource::default();
         source.files.insert(
             "Configuration.xml".into(),
             format!(
-                "<MetaDataObject><Configuration><Properties><ScriptVariant>{script}</ScriptVariant>\
+                "<MetaDataObject><Configuration><Properties>{marker}<ScriptVariant>{script}</ScriptVariant>\
                  </Properties></Configuration></MetaDataObject>"
             )
             .into_bytes(),
