@@ -396,6 +396,7 @@ mod measured_slots {
             form: native_data_path_form(props, &BTreeMap::new()),
             implicit_label_columns: BTreeSet::new(),
             anonymous_skeleton_services: false,
+            fresh_modern: false,
         };
         let text = layout.as_str();
         let mut records: BTreeMap<(&str, &str), Stored<'_>> = BTreeMap::new();
@@ -2312,6 +2313,7 @@ struct NativeDataPaths<'a> {
     source: Option<&'a dyn MetadataSource>,
     implicit_label_columns: BTreeSet<(&'a str, &'a str)>,
     anonymous_skeleton_services: bool,
+    fresh_modern: bool,
 }
 
 impl NativeDataPaths<'_> {
@@ -3959,10 +3961,7 @@ fn native_row_picture_path(
     })
 }
 
-/// `format_native_table`, and the table a `<GanttChartField>` nests: that
-/// one's bag holds no empty `RowPictureDataPath` (key 19) -- 15 of the 16 of
-/// ERP УХ store none, the sixteenth is the one whose table spells a dozen
-/// properties; the exporter publishes nothing for the empty key either way.
+/// Ordinary tables and the direct service table of a field share this record.
 #[allow(clippy::too_many_arguments)]
 fn format_native_table_record(
     item: &FormXmlChildItem,
@@ -4047,6 +4046,17 @@ fn format_native_table_record(
             })
             .ok_or_else(|| anyhow!("a table's command bar names something unplaceable"))?;
             measured_slots::fill(record, bar, source)?
+        }
+        None if data_paths.fresh_modern => {
+            let script = source
+                .and_then(dynamic_list::automatic::configuration)
+                .and_then(|config| {
+                    ConfigurationScriptVariant::from_metadata_name(&config.script_variant)
+                })
+                .ok_or_else(|| missing_service("a table with no command bar or known script"))?;
+            let name =
+                ibcmd_schema::form_source_defaults::implicit_table_bar_name(&item.name, script);
+            native::format_implicit_table_command_bar(&name)
         }
         None => return Err(missing_service("a table with no command bar")),
     };
@@ -4272,8 +4282,26 @@ fn format_native_table_record(
     .ok_or_else(|| anyhow!("<Table> names a spelling the tail writer cannot place"))?;
 
     let mut bag = native_table_property_bag(item, items, data_paths.attributes)?;
+    // On a fresh 8.5 service table its own handlers materialize the empty
+    // picture path. A handler on the field or form does not.
     if nested_in_field {
-        bag.retain(|(key, value)| !(*key == "19" && value == "{\"S\",\"\"}"));
+        use ibcmd_format_schema::form_v85_rules::ServiceTableDefaults;
+        let defaults = if data_paths.fresh_modern && !item.events.is_empty() {
+            ServiceTableDefaults::for_handler(direct_table_type(item, data_paths.attributes))
+        } else {
+            ServiceTableDefaults::Empty
+        };
+        let picture = TableBagKey::PicturePathString.key();
+        if defaults == ServiceTableDefaults::Empty {
+            bag.retain(|(key, value)| *key != picture || value != TableBagKey::EMPTY_STRING);
+        } else if defaults == ServiceTableDefaults::RowFilterAndPicturePath
+            && let [(key, value)] = bag.as_slice()
+            && *key == picture
+            && value == TableBagKey::EMPTY_STRING
+        {
+            // A direct value table also initializes the nil row filter.
+            bag.insert(0, (TableBagKey::RowFilter.key(), r#"{"U"}"#.to_owned()));
+        }
     }
     let events = native_item_events(item, main_attribute_class)
         .map_err(|_| anyhow!("a table names an event the writer cannot place"))?;
@@ -4708,7 +4736,8 @@ fn root_action(properties: &FormXmlBodyProperties, class: &str) -> bool {
     match class {
         FormRootPropertyBagSchema::CATALOG_OBJECT_TYPE
         | ibcmd_form_schema::DYNAMIC_LIST_FORM_ATTRIBUTE_TYPE => {
-            properties.group_list.is_none() && has_child_action(properties)
+            properties.group_list.is_none()
+                && (has_child_action(properties) || !properties.command_interface_items.is_empty())
         }
         FormRootPropertyBagSchema::REPORT_OBJECT_TYPE => has_child_action(properties),
         class if FormRootPropertyBagSchema::uses_fixed_object_storage(class) => {
@@ -4757,6 +4786,17 @@ fn native_root_property_bag(
     let write_defaults = defaults.fresh_ordinary
         && !main_attribute_class.is_empty()
         && root_action(properties, main_attribute_class);
+    // An explicit document or exchange plan can have no storage switches.
+    // A command declaration alone does not activate them.
+    let quiet_object = || {
+        defaults.fresh_ordinary
+            && !main_attribute_class.is_empty()
+            && properties.auto_fill_check.is_none()
+            && properties.events.is_empty()
+            && properties.command_set_excluded_commands.is_empty()
+            && properties.command_interface_items.is_empty()
+            && !has_child_action(properties)
+    };
     let main_attribute_class = effective_form_attribute_class(properties, main_attribute_class);
     defaults.validate_native_destination(properties, main_attribute_class)?;
     match main_attribute_class {
@@ -4790,9 +4830,13 @@ fn native_root_property_bag(
                     u8::from(properties.repost_on_write.unwrap_or(true))
                 ),
             ));
-            bag.push(("24", "{\"B\",0}".to_string()));
-            bag.push(("25", "{\"U\"}".to_string()));
-            bag.push(("26", "{\"B\",1}".to_string()));
+            if properties.auto_time.is_none()
+                || properties.use_posting_mode.is_none()
+                || properties.repost_on_write.is_none()
+                || !quiet_object()
+            {
+                bag.extend(CATALOG_STORAGE_DEFAULTS.map(|(key, value)| (key, value.to_owned())));
+            }
         }
         CATALOG_OBJECT | CHARACTERISTIC_TYPE_OBJECT => {
             if let Some(folders) = properties.use_for_folders_and_items {
@@ -4829,6 +4873,7 @@ fn native_root_property_bag(
                 }
             }
         }
+        FormRootPropertyBagSchema::EXCHANGE_PLAN_OBJECT_TYPE if quiet_object() => {}
         class if FormRootPropertyBagSchema::uses_fixed_object_storage(class) => {
             // Both the short and complete stored sets have fixed values.
             // validate_destination checked the entire set before this point.
@@ -5240,24 +5285,27 @@ fn form_slots_for_table_bag(item: &FormXmlChildItem) -> impl Iterator<Item = Str
     })
 }
 
+fn direct_table_type<'a>(
+    item: &FormXmlChildItem,
+    attributes: &'a [FormXmlAttribute],
+) -> Option<&'a str> {
+    let path = item.data_path.as_deref()?.trim();
+    let mut matches = attributes.iter().filter(|attr| attr.name == path);
+    let attr = matches.next()?;
+    let [ty] = attr.types.as_slice() else {
+        return None;
+    };
+    (matches.next().is_none() && attr.type_sets.is_empty()).then_some(ty.as_str())
+}
+
 fn directly_bound_record_set(item: &FormXmlChildItem, attributes: &[FormXmlAttribute]) -> bool {
     use ibcmd_schema::{
         GeneratedMetadataOwnerFamily as Family, GeneratedMetadataOwnerRole as Role,
     };
 
-    let Some(path) = item.data_path.as_deref() else {
-        return false;
-    };
-    let mut matches = attributes.iter().filter(|attr| attr.name == path.trim());
-    let Some(attr) = matches.next() else {
-        return false;
-    };
-    let [ty] = attr.types.as_slice() else {
-        return false;
-    };
-    matches.next().is_none()
-        && attr.type_sets.is_empty()
-        && ibcmd_schema::parse_generated_metadata_owner(ty).is_some_and(|owner| {
+    direct_table_type(item, attributes)
+        .and_then(ibcmd_schema::parse_generated_metadata_owner)
+        .is_some_and(|owner| {
             owner.role() == Role::RecordSet
                 && matches!(
                     owner.family(),
@@ -5266,6 +5314,54 @@ fn directly_bound_record_set(item: &FormXmlChildItem, attributes: &[FormXmlAttri
                         | Family::AccumulationRegister
                 )
         })
+}
+
+fn composer_path<'a>(path: &'a str, attributes: &[FormXmlAttribute]) -> Option<&'a str> {
+    use ibcmd_schema::{
+        GeneratedMetadataOwnerFamily as Family, GeneratedMetadataOwnerRole as Role,
+    };
+
+    let (name, path) = path.split_once('.')?;
+    let mut matches = attributes.iter().filter(|attr| attr.name == name);
+    let attr = matches.next()?;
+    let [ty] = attr.types.as_slice() else {
+        return None;
+    };
+    if matches.next().is_some() || !attr.type_sets.is_empty() {
+        return None;
+    }
+    if ty == FormRootPropertyBagSchema::SETTINGS_COMPOSER_TYPE {
+        return Some(path);
+    }
+    if ty == FormRootPropertyBagSchema::REPORT_OBJECT_TYPE
+        || ibcmd_schema::parse_generated_metadata_owner(ty)
+            .is_some_and(|owner| owner.role() == Role::Object && owner.family() == Family::Report)
+    {
+        return path.strip_prefix("SettingsComposer.");
+    }
+    None
+}
+
+fn empty_table_restrictions(
+    path: &str,
+    items: &BTreeMap<String, NativeItemTarget>,
+    attributes: &[FormXmlAttribute],
+) -> Option<(&'static str, String)> {
+    use ibcmd_form_schema::FormTableUseRestrictions as Restrictions;
+
+    let restrictions = if let Some(path) = path.strip_prefix("Items.") {
+        let (name, field) = path.split_once(".CurrentData.")?;
+        let parent = items.get(name)?;
+        if parent.tag != FormTableSchema::XML_TAG {
+            return None;
+        }
+        let owner = composer_path(parent.data_path.as_deref()?, attributes)?;
+        Restrictions::for_current_row(owner, field)?
+    } else {
+        Restrictions::for_composer(composer_path(path, attributes)?)?
+    };
+    let (key, kind, xml) = restrictions.empty_document();
+    Some((key, dynamic_list::document_field(kind, &xml)))
 }
 
 /// The keyed property bag of a `{55,…}` table record.
@@ -5521,7 +5617,14 @@ fn native_table_property_bag(
                 }
                 None => false,
             };
-            if !omit_picture {
+            if table_defaults == Some(true)
+                && bag.is_empty()
+                && item.row_picture_data_path.is_none()
+                && let Some(path) = item.data_path.as_deref()
+                && let Some(restrictions) = empty_table_restrictions(path, items, attributes)
+            {
+                bag.push(restrictions);
+            } else if !omit_picture {
                 bag.push((
                     TableBagKey::PicturePathString.key(),
                     r#"{"S",""}"#.to_owned(),
@@ -8981,6 +9084,7 @@ fn format_native_form_body_with_bindings(
         form: native_data_path_form(bindings, binding_lists),
         source,
         anonymous_skeleton_services: defaults.anonymous_skeleton_services,
+        fresh_modern: defaults.fresh_ordinary && defaults.native_8_5_layout,
         implicit_label_columns: properties
             .child_items
             .iter()
@@ -9291,7 +9395,7 @@ fn format_native_form_body_with_bindings(
     let mut attributes = String::new();
     for attribute in &properties.attributes {
         let pattern = format_form_attribute_type_pattern(attribute, source)?;
-        let title = format_form_title_value(&attribute.title);
+        let title = format_form_attribute_title(attribute, fresh_layout);
         // Member 13 is the column count and members 14.. the column records;
         // `format_form_attribute` reads both off this vector.
         let mut columns = Vec::with_capacity(attribute.columns.len());
@@ -19710,12 +19814,27 @@ fn form_text_chunk(text: &quick_xml::events::BytesText<'_>, path: &[String]) -> 
 }
 
 fn format_form_title_value(title: &[LocalizedString]) -> String {
+    format_form_title_with(title, format_1c_string)
+}
+
+fn format_form_attribute_title(attribute: &FormXmlAttribute, fresh: bool) -> String {
+    if fresh
+        && attribute.type_sets.is_empty()
+        && ibcmd_form_schema::attribute_title_uses_utf16_escapes(&attribute.types)
+    {
+        format_form_title_with(&attribute.title, ibcmd_1c_text::format_1c_string_utf16)
+    } else {
+        format_form_title_value(&attribute.title)
+    }
+}
+
+fn format_form_title_with(title: &[LocalizedString], quote: fn(&str) -> String) -> String {
     let mut output = format!("{{1,{}", title.len());
     for value in title {
         output.push_str(",{");
         output.push_str(&format_1c_string(&value.lang));
         output.push(',');
-        output.push_str(&format_1c_string(&value.content));
+        output.push_str(&quote(&value.content));
         output.push('}');
     }
     output.push('}');
@@ -20317,6 +20436,7 @@ fn patch_form_layout_child_items(
             form: native_data_path_form(properties, &lists),
             implicit_label_columns: BTreeSet::new(),
             anonymous_skeleton_services: false,
+            fresh_modern: false,
         };
         fn bind(items: &mut [FormXmlChildItem], paths: &NativeDataPaths<'_>) {
             for item in items {
@@ -29532,6 +29652,114 @@ mod tests {
     }
 
     #[test]
+    fn fresh_attribute_title_escapes_both_utf16_units() -> anyhow::Result<()> {
+        for ty in ["xs:string", "xs:boolean"] {
+            let xml = format!(
+                "{FORM_XML_HEAD}<Attributes><Attribute name='Note' id='1'>\
+                 <Title><v8:item><v8:lang>en</v8:lang><v8:content>A\"🚀,B</v8:content>\
+                 </v8:item></Title><Type><v8:Type>{ty}</v8:Type></Type></Attribute></Attributes></Form>"
+            );
+            let props = super::parse_form_xml_body_properties(xml.as_bytes())?;
+            let attribute = &props.attributes[0];
+            let title = super::format_form_attribute_title(attribute, true);
+            assert_eq!(title, r#"{1,1,{"en","A"""\d83d"\de80,B"}}"#);
+            let stored = super::form::load_8_5_1::format_8_3_form_storage(&title)?;
+            assert_eq!(
+                ibcmd_form_body::form_body::parse_form_localized_strings(&stored),
+                [("en".to_owned(), "A\"🚀,B".to_owned())]
+            );
+            assert_eq!(
+                super::format_form_attribute_title(attribute, false),
+                r#"{1,1,{"en","A""🚀,B"}}"#
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn report_composer_resolves_the_generic_and_the_generated_type() -> anyhow::Result<()> {
+        for (ty, expected) in [
+            ("cfg:ReportObject", Some("Settings")),
+            ("cfg:ReportObject.Probe", Some("Settings")),
+            ("cfg:DocumentObject.Probe", None),
+        ] {
+            let xml = format!(
+                "{FORM_XML_HEAD}<Attributes><Attribute name='Data' id='1'>\
+                 <Type><v8:Type>{ty}</v8:Type></Type></Attribute></Attributes></Form>"
+            );
+            let props = super::parse_form_xml_body_properties(xml.as_bytes())?;
+            assert_eq!(
+                super::composer_path("Data.SettingsComposer.Settings", &props.attributes),
+                expected
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn active_composer_tables_store_their_own_empty_restrictions() -> anyhow::Result<()> {
+        let head = FORM_XML_HEAD.replace(
+            "version=",
+            "xmlns:dcsset=\"http://v8.1c.ru/8.1/data-composition-system/settings\" version=",
+        );
+        for (path, key, root, size) in [
+            (
+                "Data.Settings.Filter.FilterAvailableFields",
+                "0",
+                "AvailableFieldUseRestrictions",
+                234,
+            ),
+            (
+                "Data.Settings.DataParameters",
+                "1",
+                "AvailableParameterUseRestrictions",
+                238,
+            ),
+            (
+                "Items.Parent.CurrentData.ItemOutputParameters",
+                "1",
+                "AvailableParameterUseRestrictions",
+                238,
+            ),
+        ] {
+            let xml = format!(
+                r#"{head}<ChildItems><Table name="View" id="1">
+                <DataPath>{path}</DataPath>
+                <Events><Event name="OnActivateRow">Click</Event></Events>
+                </Table></ChildItems><Attributes><Attribute name="Data" id="2">
+                <Type><v8:Type>dcsset:SettingsComposer</v8:Type></Type></Attribute></Attributes></Form>"#
+            );
+            let props = super::parse_form_xml_body_properties(xml.as_bytes())?;
+            let item = &props.child_items[0];
+            let target = |id: &str, path: &str| super::NativeItemTarget {
+                tag: item.tag.clone(),
+                id: id.into(),
+                fresh_table_defaults: Some(true),
+                dynamic_list: false,
+                main_table_kind: None,
+                data_path: Some(path.into()),
+            };
+            let mut items = std::collections::BTreeMap::from([
+                (item.name.clone(), target("1", path)),
+                ("Parent".into(), target("3", "Data.Settings")),
+            ]);
+            let bag = super::native_table_property_bag(item, &items, &props.attributes)?;
+            assert_eq!(bag.len(), 1);
+            assert_eq!(bag[0].0, key);
+            let payload = bag[0].1.split_once("#base64:").unwrap().1;
+            let data = super::decode_base64_mime(payload.trim_end_matches('}')).unwrap();
+            assert_eq!(data.len(), size);
+            assert!(String::from_utf8(data)?.contains(root));
+            items.get_mut(&item.name).unwrap().fresh_table_defaults = Some(false);
+            assert!(super::native_table_property_bag(item, &items, &props.attributes)?.is_empty());
+            let patch =
+                super::native_table_property_bag(item, &Default::default(), &props.attributes)?;
+            assert_eq!(patch, [("19", r#"{"S",""}"#.to_owned())]);
+        }
+        Ok(())
+    }
+
+    #[test]
     fn active_register_table_retains_only_its_row_filter() -> anyhow::Result<()> {
         for (ty, picture) in [
             ("cfg:InformationRegisterRecordSet.Probe", false),
@@ -31460,6 +31688,41 @@ mod tests {
     }
 
     #[test]
+    fn interface_items_activate_catalog_storage_and_group_list() -> anyhow::Result<()> {
+        for panel in ["", "CommandBar", "NavigationPanel"] {
+            let interface = if panel.is_empty() {
+                String::new()
+            } else {
+                format!(
+                    "<CommandInterface><{panel}><Item><Command>Form.Command.Action</Command>\
+                     <Type>Added</Type><DefaultVisible>true</DefaultVisible></Item></{panel}>\
+                     </CommandInterface>"
+                )
+            };
+            let xml = format!(
+                "{FORM_XML_HEAD}<Commands><Command name='Action' id='1'><Action>Run</Action>\
+                 </Command></Commands>{interface}</Form>"
+            );
+            let props = super::parse_form_xml_body_properties(xml.as_bytes())?;
+            for class in ["cfg:DynamicList", "cfg:CatalogObject"] {
+                let bag = |defaults| {
+                    super::native_root_property_bag(
+                        &props,
+                        &[],
+                        &Default::default(),
+                        class,
+                        defaults,
+                    )
+                };
+                let fresh = bag(super::RootPatchDefaults::for_new_form(xml.as_bytes()))?;
+                assert_eq!(fresh.is_empty(), panel.is_empty());
+                assert!(bag(Default::default())?.is_empty());
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
     fn child_actions_activate_fresh_list_and_catalog_roots() -> anyhow::Result<()> {
         for (control, active) in [
             ("<Button name='Run' id='1'/>", false),
@@ -31494,6 +31757,40 @@ mod tests {
                 assert!(list.is_empty() && catalog.is_empty());
             }
             assert!(bag("cfg:CatalogObject", Default::default())?.is_empty());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn quiet_fresh_objects_keep_only_explicit_document_properties() -> anyhow::Result<()> {
+        for (class, head, keys, stored_len) in [
+            (
+                "cfg:DocumentObject",
+                "<AutoTime>CurrentOrLast</AutoTime><UsePostingMode>Auto</UsePostingMode>\
+                 <RepostOnWrite>true</RepostOnWrite>",
+                vec!["2", "3", "4"],
+                6,
+            ),
+            ("cfg:ExchangePlanObject", "", vec![], 1),
+        ] {
+            let xml = format!(
+                "{FORM_XML_HEAD}{head}<ChildItems><Button name='Blank' id='1'/></ChildItems>\
+                 <Attributes><Attribute name='Data' id='1'><Type><v8:Type>{class}.Probe</v8:Type>\
+                 </Type><MainAttribute>true</MainAttribute></Attribute></Attributes></Form>"
+            );
+            let props = super::parse_form_xml_body_properties(xml.as_bytes())?;
+            let bag = |defaults| {
+                super::native_root_property_bag(
+                    &props,
+                    &props.attributes,
+                    &Default::default(),
+                    class,
+                    defaults,
+                )
+            };
+            let fresh = bag(super::RootPatchDefaults::for_new_form(xml.as_bytes()))?;
+            assert_eq!(fresh.iter().map(|pair| pair.0).collect::<Vec<_>>(), keys);
+            assert_eq!(bag(Default::default())?.len(), stored_len);
         }
         Ok(())
     }
