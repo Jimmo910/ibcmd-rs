@@ -167,60 +167,125 @@ pub(super) fn layout<'a>(text: &'a str, fields: &[Range<usize>]) -> Option<Layou
     })
 }
 
-/// A stored empty restriction can replace the picture default only on the
-/// same table and for the same kind of composer binding.
-pub(super) fn empty_restrictions(root: &str) -> Result<BTreeMap<String, (String, &'static str)>> {
-    use ibcmd_form_schema::{
-        FormControlFramingSchema as Frame, FormTableUseRestrictions as Restrictions,
+#[derive(Clone, Copy)]
+pub(super) struct EmptyRestriction {
+    pub(super) kind: FormTableUseRestrictions,
+    pub(super) picture: bool,
+}
+
+/// An unknown scalar can invalidate the layout even when the bag is intact.
+/// The visibility marker shifts the count by one member. Stop at the
+/// braced event block so a damaged count cannot hide a document or include
+/// a child. If the marker itself is damaged, check both possible positions.
+fn unknown_bag_may_contain_restrictions(text: &str, fields: &[Range<usize>]) -> bool {
+    let first = FormTableSchema.counted_property_bag_pair_count_slot() + 1;
+    let has_document = |start: usize| {
+        fields.get(start..).is_some_and(|tail| {
+            let (pairs, _) = tail.as_chunks::<2>();
+            pairs
+                .iter()
+                .take_while(|[key, _]| !text[key.clone()].trim_start().starts_with('{'))
+                .any(|[_, value]| FormTableUseRestrictions::may_be_present(&text[value.clone()]))
+        })
     };
+    match fields
+        .get(FormConditionalTableSchema::MARKER_SLOT)
+        .map(|marker| text[marker.clone()].trim())
+    {
+        Some("0") => has_document(first),
+        Some("1") => has_document(first + 1),
+        _ => has_document(first) || has_document(first + 1),
+    }
+}
+
+/// The document UUID alone cannot identify a restriction with a damaged value.
+/// Follow the table kind as well, including tables inside other controls.
+pub(super) fn empty_restrictions(root: &str) -> Result<BTreeMap<String, EmptyRestriction>> {
+    use ibcmd_form_schema::FormControlFramingSchema as Frame;
 
     let mut result = BTreeMap::new();
-    if !Restrictions::may_be_present(root) {
-        return Ok(result);
-    }
-    let mut pending = vec![root];
-    while let Some(text) = pending.pop() {
-        let fields = scan_braced_fields(text, 0)?;
-        pending.extend(
-            fields
-                .iter()
-                .map(|range| text[range.clone()].trim())
-                .filter(|value| value.starts_with('{') && Restrictions::may_be_present(value)),
-        );
-        if !fields
-            .first()
-            .is_some_and(|range| FormTableSchema::is_table_wrapper(text[range.clone()].trim()))
+    let table_kind =
+        native_child_kind_uuid(FormTableSchema::XML_TAG).context("missing native Table kind")?;
+    let mut pending = vec![(root, false)];
+    while let Some((text, tagged)) = pending.pop() {
+        let fields = scan_braced_fields(text, 0)
+            .context(StoredFormRootAdmissionError("invalid stored table framing"))?;
+        let mut follows_kind = false;
+        for range in &fields {
+            let value = text[range.clone()].trim();
+            if value
+                .strip_prefix('{')
+                .is_some_and(|rest| !rest.starts_with('#'))
+            {
+                pending.push((value, follows_kind));
+            }
+            follows_kind = value.eq_ignore_ascii_case(table_kind);
+        }
+        if !tagged
+            && !fields
+                .first()
+                .is_some_and(|range| FormTableSchema::is_table_wrapper(text[range.clone()].trim()))
         {
             continue;
         }
+        // A nested identity or count can start with a table revision too.
         let Some(table) = layout(text, &fields) else {
+            anyhow::ensure!(
+                !unknown_bag_may_contain_restrictions(text, &fields),
+                StoredFormRootAdmissionError("unsupported stored table layout for restrictions")
+            );
             continue;
         };
         let values = &table.values;
-        let Some((start, end)) = FormTableSchema.patch_bag_bounds(values) else {
-            continue;
-        };
-        let [key, value] = &values[start..end] else {
-            continue;
-        };
-        let Some(kind) = Restrictions::from_key(key) else {
-            continue;
-        };
-        let (key, uuid, xml) = kind.empty_document();
-        if !one_c_values_equal_ignoring_ws(value, &dynamic_list::document_field(uuid, &xml)) {
-            anyhow::bail!(StoredFormRootAdmissionError(
-                "unsupported stored table restrictions"
-            ));
-        }
-        let identity = values[Frame::IDENTITY_SLOT];
-        let ids = scan_braced_fields(identity, 0)?;
-        if let Some(id) = ids.get(Frame::IDENTITY_ID_SLOT)
-            && let Some(name) = ibcmd_form_body::form_body::parse_form_child_item_name(
-                FormTableSchema::REVISION,
-                values,
-            )
-        {
-            let previous = result.insert(name, (identity[id.clone()].trim().to_owned(), key));
+        let (start, end) =
+            FormTableSchema
+                .patch_bag_bounds(values)
+                .ok_or(StoredFormRootAdmissionError(
+                    "invalid stored table property bag",
+                ))?;
+        // The counted pairs end immediately before the braced event block.
+        anyhow::ensure!(
+            values.get(end).is_some_and(|value| value.starts_with('{')),
+            StoredFormRootAdmissionError("invalid stored table property count")
+        );
+        let (pairs, remainder) = values[start..end].as_chunks::<2>();
+        anyhow::ensure!(
+            remainder.is_empty(),
+            StoredFormRootAdmissionError("incomplete stored table property pair")
+        );
+        for [key, value] in pairs {
+            let Some(kind) = FormTableUseRestrictions::from_key(key) else {
+                continue;
+            };
+            let (_, uuid, xml) = kind.empty_document();
+            anyhow::ensure!(
+                one_c_values_equal_ignoring_ws(value, &dynamic_list::document_field(uuid, &xml)),
+                StoredFormRootAdmissionError("unsupported stored table restrictions")
+            );
+            let identity = values[Frame::IDENTITY_SLOT];
+            let ids = scan_braced_fields(identity, 0).context(StoredFormRootAdmissionError(
+                "invalid restricted table identity",
+            ))?;
+            let id = ids
+                .get(Frame::IDENTITY_ID_SLOT)
+                .ok_or(StoredFormRootAdmissionError("missing restricted table id"))?;
+            let picture = pairs
+                .iter()
+                .find(|[k, _]| *k == TableBagKey::PicturePathString.key());
+            anyhow::ensure!(
+                picture.is_none_or(|[_, value]| one_c_values_equal_ignoring_ws(
+                    value,
+                    TableBagKey::EMPTY_STRING
+                )),
+                StoredFormRootAdmissionError("unsupported picture path beside stored restrictions")
+            );
+            let previous = result.insert(
+                identity[id.clone()].trim().to_owned(),
+                EmptyRestriction {
+                    kind,
+                    picture: picture.is_some(),
+                },
+            );
             anyhow::ensure!(
                 previous.is_none(),
                 StoredFormRootAdmissionError("ambiguous stored table restrictions")
@@ -619,6 +684,52 @@ fn flag(value: bool) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn unknown_table_checks_only_its_own_bag() -> Result<()> {
+        let kind = native_child_kind_uuid(FormTableSchema::XML_TAG).unwrap();
+        let (_, uuid, xml) = ibcmd_form_schema::FormTableUseRestrictions::Fields.empty_document();
+        let value = dynamic_list::document_field(uuid, &xml);
+        let mut fields = vec!["0"; 99];
+        fields[0] = FormTableSchema::REVISION;
+        fields[1] = "{1,bbbbbbbb-bbbb-4bbb-bbbb-bbbbbbbbbbbb}";
+        fields[5] = r#""Outer""#;
+        fields[23] = "unknown";
+        fields[55..61].copy_from_slice(&["{0}", "{0}", "1", "{0}", "1", "{0}"]);
+        let wrap = |fields: &[&str]| format!("{{1,{kind},{{{}}}}}", fields.join(","));
+        assert!(empty_restrictions(&wrap(&fields))?.is_empty());
+
+        let event = format!("{{1,{uuid},\"Handler\"}}");
+        let mut prefixed = fields.clone();
+        prefixed[4] = "1";
+        prefixed[55] = &event;
+        prefixed.insert(5, r#"{0,{0,{"B",1},0}}"#);
+        assert!(empty_restrictions(&wrap(&prefixed))?.is_empty());
+        prefixed[55] = "1";
+        prefixed.splice(56..56, ["0", value.as_str()]);
+        assert!(empty_restrictions(&wrap(&prefixed)).is_err());
+
+        let mut nested = fields.clone();
+        nested[1] = "{2,bbbbbbbb-bbbb-4bbb-bbbb-bbbbbbbbbbbb}";
+        nested[5] = r#""Inner""#;
+        nested[23] = "0";
+        nested[54] = "1";
+        nested.splice(55..55, ["0", value.as_str()]);
+        let child = format!("{{{}}}", nested.join(","));
+        fields[61] = "1";
+        fields.splice(62..62, [kind, child.as_str()]);
+        let found = empty_restrictions(&wrap(&fields))?;
+        assert_eq!(found.len(), 1);
+        assert!(found.contains_key("2"));
+
+        fields[54] = "1";
+        fields.splice(55..55, ["0", value.as_str()]);
+        assert!(matches!(
+            empty_restrictions(&wrap(&fields)),
+            Err(error) if error.is::<StoredFormRootAdmissionError>()
+        ));
+        Ok(())
+    }
 
     #[test]
     fn revision_54_refuses_explicit_empty_strings_by_property() -> Result<()> {
