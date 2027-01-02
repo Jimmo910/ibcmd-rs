@@ -7,10 +7,10 @@ use crate::stored_objects::StoredObject;
 
 pub(super) type StoredShape = (crate::metadata_model::root::ConfigurationShape, bool);
 
-/// Partial import rewrites even a carried V68 template in the target
-/// layout. Do not infer the wire layout from the source's namespaces.
-pub(super) fn template_layout(
-    kind: TemplateKind,
+/// The target determines both the descriptor revision and body layout,
+/// including on a carried V68 base. XML alone identifies only a release.
+pub(super) fn measured_layout(
+    kind: impl std::fmt::Display,
     platform: crate::platform::PlatformSpec,
     shape: StoredShape,
     version: InfobaseConfigSourceVersion,
@@ -23,11 +23,24 @@ pub(super) fn template_layout(
             | ("8.5.4.2145", (V68, false) | (V76, true))
     );
     ensure!(
-        measured && platform.xml_version() == version && kind != TemplateKind::AddIn,
-        "no measured partial {kind} writer for {platform}, stored shape {shape:?}, XML {}",
+        measured && platform.xml_version() == version,
+        "no measured partial {kind} writer for {platform}, stored shape {shape:?}, XML {}. Specify an exact matching build with --platform",
         version.as_str()
     );
     Ok(platform.form_layout())
+}
+
+pub(super) fn template_layout(
+    kind: TemplateKind,
+    platform: crate::platform::PlatformSpec,
+    shape: StoredShape,
+    version: InfobaseConfigSourceVersion,
+) -> Result<crate::platform::FormLayout> {
+    ensure!(
+        kind != TemplateKind::AddIn,
+        "no measured partial {kind} writer"
+    );
+    measured_layout(kind, platform, shape, version)
 }
 
 pub(super) fn existing_scalar_route(
@@ -158,6 +171,34 @@ pub(super) fn check_catalog_scalars(stored: &[u8], requested: &[u8]) -> Result<(
     Ok(())
 }
 
+/// Only previously exported appearance values can establish a literal
+/// reference. Titles and filter strings can contain identical text.
+pub(super) fn previous_form_styles(previous: &[u8]) -> Result<BTreeSet<String>> {
+    use crate::metadata_model::xml::parse_element_tree;
+    let form = parse_element_tree(previous)?;
+    let mut styles = BTreeSet::new();
+    let mut stack = vec![(&form, false)];
+    while let Some((node, appearance)) = stack.pop() {
+        let appearance = appearance
+            || matches!(
+                node.name.as_str(),
+                "ConditionalAppearance" | "conditionalAppearance"
+            );
+        if appearance {
+            let value = match node.attr("type") {
+                Some("v8ui:Color") => Some(node.text.trim()),
+                Some("v8ui:Font") => node.attr("ref"),
+                _ => None,
+            };
+            if let Some(name) = value.and_then(|v| v.strip_prefix("style:")) {
+                styles.insert(name.to_owned());
+            }
+        }
+        stack.extend(node.children.iter().map(|child| (child, appearance)));
+    }
+    Ok(styles)
+}
+
 pub(super) struct Assets<'a> {
     pub source: &'a SelectedSource,
     pub context: &'a MetadataSourceContext,
@@ -186,7 +227,12 @@ impl Assets<'_> {
         Ok(())
     }
 
-    pub(super) fn form(&mut self, owner: &StoredObject, descriptor: &[u8]) -> Result<()> {
+    pub(super) fn form(
+        &mut self,
+        owner: &StoredObject,
+        descriptor: &[u8],
+        files: &Files,
+    ) -> Result<()> {
         let route = SourceAssetRegistry
             .route(&owner.kind, SourceAssetRole::FormModule)
             .context("form has no registered body role")?;
@@ -221,6 +267,16 @@ impl Assets<'_> {
         let xml = self
             .input(&layout)
             .with_context(|| format!("rebuilding a form requires {layout} to preserve layout defaults during a module edit"))?;
+        let xml = if self.context.configuration_script_variant()
+            == Some(ibcmd_schema::metadata_record_upgrades::ConfigurationScriptVariant::Russian)
+            && let Some(completed) = ibcmd_xml::source_defaults::partial_form_defaults(&xml)
+        {
+            let completed = Arc::new(completed);
+            self.originals.insert(layout.clone(), completed.clone());
+            completed
+        } else {
+            xml
+        };
         let document = crate::metadata_model::xml::parse_element_tree(&xml)?;
         let version = self.source.version.as_str();
         ensure!(
@@ -244,10 +300,15 @@ impl Assets<'_> {
         let xml =
             ibcmd_form_writer::form::load_8_5_1::form_with_descriptor_version(&xml, Some(version))?;
         let items = self.source.held.canonical_root().join(items);
+        let context = self.context.with_previous_form_styles(previous_form_styles(
+            files
+                .get(&layout)
+                .with_context(|| format!("missing published {layout}"))?,
+        )?);
         let packed = crate::module_blob::pack_native_form_body_blob(
             &xml,
             text.as_ref().map(|bytes| bytes.as_slice()),
-            Some(self.context),
+            Some(&context),
             Some(&items),
         )?;
         self.stage(key, packed.blob)
@@ -620,6 +681,94 @@ fn command_id(xml: &[u8], name: &str) -> Result<uuid::Uuid> {
 }
 
 type Files = BTreeMap<String, Arc<Vec<u8>>>;
+
+/// A stored reference keeps its UUID across a rename. The unselected
+/// form must still export byte for byte apart from that typed value.
+pub(super) fn project_predefined_renames(before: &mut Files, inputs: &Files) -> Result<()> {
+    fn names(xml: &[u8]) -> Result<BTreeMap<uuid::Uuid, String>> {
+        let document = crate::metadata_model::xml::parse_element_tree(xml)?;
+        let mut ids = BTreeMap::new();
+        let mut unique = BTreeSet::new();
+        let mut stack = vec![&document];
+        while let Some(parent) = stack.pop() {
+            for item in parent.children_named("Item") {
+                if let Some(children) = item.child("ChildItems") {
+                    stack.push(children);
+                }
+                let Some(name) = item.child_text("Name").filter(|name| !name.is_empty()) else {
+                    continue;
+                };
+                let id = uuid::Uuid::parse_str(item.attr("id").context("missing predefined ID")?)?;
+                ensure!(
+                    !id.is_nil()
+                        && unique.insert(name.to_lowercase())
+                        && ids.insert(id, name.to_owned()).is_none(),
+                    "ambiguous predefined item {name}"
+                );
+            }
+        }
+        Ok(ids)
+    }
+    let mut renames = BTreeMap::new();
+    for (path, xml) in inputs {
+        let Some(folder) = path.strip_suffix("/Ext/Predefined.xml") else {
+            continue;
+        };
+        let Some(stored) = before.get(path) else {
+            continue;
+        };
+        let owner = owner_name(&format!("{folder}.xml")).context("unknown predefined owner")?;
+        let requested = names(xml)?;
+        for (id, old) in names(stored)? {
+            if let Some(new) = requested.get(&id)
+                && *new != old
+                && old != "EmptyRef"
+                && new != "EmptyRef"
+            {
+                renames.insert(format!("{owner}.{old}"), format!("{owner}.{new}"));
+            }
+        }
+    }
+    if renames.is_empty() {
+        return Ok(());
+    }
+    for (path, xml) in before {
+        if inputs.contains_key(path) || !path.ends_with("/Ext/Form.xml") {
+            continue;
+        }
+        let content = xml.strip_prefix(b"\xef\xbb\xbf").unwrap_or(xml.as_slice());
+        let offset = xml.len() - content.len();
+        let mut reader = quick_xml::Reader::from_reader(content);
+        let mut replacements = Vec::new();
+        loop {
+            use quick_xml::events::Event;
+            match reader.read_event()? {
+                Event::Start(tag)
+                    if tag
+                        .try_get_attribute("xsi:type")?
+                        .is_some_and(|a| a.value.as_ref() == b"xr:DesignTimeRef") =>
+                {
+                    let start = offset + usize::try_from(reader.buffer_position())?;
+                    let text = reader.read_text(tag.name())?;
+                    if let Some(new) = renames.get(text.as_ref()) {
+                        let range = start..start + text.len();
+                        ensure!(
+                            xml.get(range.clone()) == Some(text.as_bytes()),
+                            "invalid reference range"
+                        );
+                        replacements.push((range, new));
+                    }
+                }
+                Event::Eof => break,
+                _ => {}
+            }
+        }
+        for (range, new) in replacements.into_iter().rev() {
+            Arc::make_mut(xml).splice(range, new.bytes());
+        }
+    }
+    Ok(())
+}
 
 struct Before {
     root: PathBuf,

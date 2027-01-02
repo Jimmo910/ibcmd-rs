@@ -273,7 +273,10 @@ fn plan_stage(
     source: &SelectedSource,
     active: &[StoredRow],
 ) -> Result<Stage> {
-    let platform = match args.platform {
+    // A File target can also be bound in database settings or the environment.
+    // These declarations survive independently of the selected XML dialect.
+    let bound = config.file_platform.filter(|_| source.partial);
+    let platform = match args.platform.or(bound) {
         Some(platform) => platform,
         None => match config.legacy_adapter.version_axes().platform_build() {
             Some(build) => crate::platform::parse(&build.to_string())?,
@@ -322,7 +325,7 @@ fn plan_published(
                 &published[&root.configuration_uuid],
             )?,
         )?;
-        let flags = snapshot::constant_flags(&configuration, &published)?;
+        let flags = snapshot::constant_flags(source.selection.files(), &configuration, &published)?;
         let shape = ibcmd_metadata_model::metadata_model::root::export::stored_shape_and_v79(
             &configuration,
         )?;
@@ -373,6 +376,13 @@ fn plan_members(
         })
         .collect::<Result<Vec<_>>>()?;
     let owners = stored.resolve(&owner_names)?;
+    if let Some(shape) = shape {
+        for owner in &owners {
+            if matches!(owner.kind.as_str(), "Form" | "CommonForm") {
+                partial::measured_layout(&owner.kind, platform, shape, source.version)?;
+            }
+        }
+    }
     let mut delta = BTreeMap::<String, Vec<u8>>::new();
     let selected = source
         .selection
@@ -443,7 +453,7 @@ fn plan_members(
                     )?
                     .blob
                 }
-                "Catalog" | "Document" | "Form" | "Template" | "Recalculation" if partial => {
+                "Catalog" | "Form" | "Template" | "Recalculation" if partial => {
                     if kind == "Catalog" {
                         let retained = retained.context("missing stored Catalog")?;
                         partial::check_catalog_scalars(retained, &xml)
@@ -483,7 +493,11 @@ fn plan_members(
                 delta: &mut owner_delta,
             };
             if matches!(kind.as_str(), "Form" | "CommonForm") {
-                assets.form(&owner, &xml)?;
+                assets.form(
+                    &owner,
+                    &xml,
+                    before.as_ref().context("missing published export")?,
+                )?;
             } else if kind == "Template" || common_body {
                 if common_body {
                     let suffix = crate::metadata_model::bodies_rows::body_row_suffix(&kind)
@@ -517,7 +531,7 @@ fn plan_members(
                 assets.external(&owner)?;
             }
             if shape.0 == crate::metadata_model::root::ConfigurationShape::V68
-                && (matches!(kind.as_str(), "Form" | "Template") || common_body)
+                && (matches!(kind.as_str(), "Form" | "CommonForm" | "Template") || common_body)
                 && matches!(platform.display(), "8.5.1.1621" | "8.5.4.2145")
             {
                 let blob = owner_delta.get_mut(&id).context("missing staged owner")?;
@@ -715,6 +729,7 @@ fn verify_selection(
     let mut warnings = Vec::new();
     let (tree, expected_files) = if let Some(files) = &mut before {
         partial::check_mixed_layouts(source.version, files, &originals)?;
+        partial::project_predefined_renames(files, &originals)?;
         warnings = partial::missing_help_attachments(files, &originals, source.held.baseline());
         files.extend(originals.clone());
         (
@@ -881,7 +896,16 @@ pub(super) fn import(
         .context("no file infobase")?;
     let mut session = ibcmd_filedb::open_for_write(db)?;
     session.validate_table_layouts(&["CONFIG", "CONFIGSAVE", "PARAMS", "FILES"])?;
-    let snapshot = ibcmd_config_apply::snapshot::file::read_for_selected_stage(&mut session)?;
+    let eds = source
+        .selection
+        .files()
+        .iter()
+        .find_map(|path| file_eds_table_root(path).map(|owner| (path, owner)));
+    let snapshot = if source.partial && eds.is_none() {
+        ibcmd_config_apply::snapshot::file::read_for_partial_stage(&mut session)?
+    } else {
+        ibcmd_config_apply::snapshot::file::read_for_selected_stage(&mut session)?
+    };
     let warning = super::stage_warning(snapshot.storage, config.file_platform)?;
     if !snapshot.configuration.staged.is_empty() {
         return Err(FilesRefused::existing_stage(i64::try_from(
@@ -889,11 +913,6 @@ pub(super) fn import(
         )?)
         .into());
     }
-    let eds = source
-        .selection
-        .files()
-        .iter()
-        .find_map(|path| file_eds_table_root(path).map(|owner| (path, owner)));
     let stage = if let Some((path, owner)) = eds {
         let (stage, build) = plan_eds_table_stage(config, args, &source, &snapshot, path, owner)?;
         if !stage.rows.is_empty() {
