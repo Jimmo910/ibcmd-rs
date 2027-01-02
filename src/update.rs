@@ -58,8 +58,7 @@ pub struct UpdateSummary {
 
 /// Whether `tree` may be updated: `Ok(true)` when it holds nothing yet (a
 /// plain export into it), `Ok(false)` for an indexed tree without edits;
-/// `Err` says why not. The derived `ConfigDumpInfo.xml` is optional even
-/// when the index lists it.
+/// `Err` says why not. A missing derived inventory permits a full refresh.
 pub fn preflight(tree: &Path) -> std::result::Result<bool, String> {
     if index::update_interrupted(tree) {
         return Err(interrupted(tree));
@@ -171,6 +170,48 @@ fn prune_empty_dirs(tree: &Path) {
     }
 }
 
+// Old indexes recorded all raw stamps even when the XML omitted whole rows.
+// An identical archive can reuse unstamped rows, but an incremental rewrite
+// needs an actual configVersion attribute to replace.
+fn inventory_covers_outputs(tree: &Path, index: &index::TreeIndex, identical: bool) -> bool {
+    let path = tree.join(CONFIG_DUMP_INFO);
+    if !path.is_file() {
+        return false;
+    }
+    let Ok(bytes) = fs::read(path) else {
+        return false;
+    };
+    let Ok(info) = ibcmd_xml::config_dump_info::ConfigDumpInfo::parse(&bytes) else {
+        return false;
+    };
+    let mut listed = BTreeSet::new();
+    for entry in info.entries {
+        // A 2.22 blob stamp can differ from the raw indexed UUID. An
+        // incremental rewrite needs the exact stamp it will replace.
+        if entry.config_version.is_empty() && (!identical || index.dialect == "2.22") {
+            return false;
+        }
+        if !identical
+            && index
+                .versions
+                .get(&entry.id)
+                .is_some_and(|stamp| stamp != &entry.config_version)
+        {
+            return false;
+        }
+        listed.insert(entry.id);
+    }
+    // Fileless parts such as emptied help have only a version record.
+    // Only the inventory writer knows which rows it deliberately skipped.
+    let keys = index.keys();
+    keys.values().chain(index.versions.keys()).all(|id| {
+        let owner = id.split_once('.').map_or(id.as_str(), |(owner, _)| owner);
+        !ibcmd_1c_text::is_uuid_like_ascii(owner.as_bytes())
+            || listed.contains(id)
+            || index.inventory_omissions.contains(id)
+    })
+}
+
 /// Even an unmarked tree may have lost files in an older overwrite. Check
 /// their presence without rehashing the output or decoding the archive.
 pub fn already_current(
@@ -179,13 +220,16 @@ pub fn already_current(
     source_version: InfobaseConfigSourceVersion,
 ) -> Option<UpdateSummary> {
     let index = index::read_tree_index(tree)?;
-    if index.dialect != source_version.as_str() || index::file_sha256(input).ok()? != index.base {
+    if !index.accounted
+        || index.dialect != source_version.as_str()
+        || index::file_sha256(input).ok()? != index.base
+    {
         return None;
     }
     let present = load::relative_files(tree).ok()?;
-    if !index
-        .paths()
-        .all(|path| path == CONFIG_DUMP_INFO || present.contains(path))
+    if !index.paths().all(|path| present.contains(path))
+        || (index.paths().any(|path| path == CONFIG_DUMP_INFO)
+            && !inventory_covers_outputs(tree, &index, true))
         || index::update_interrupted(tree)
     {
         return None;
@@ -205,6 +249,9 @@ pub fn plan(
 ) -> std::result::Result<BTreeSet<String>, String> {
     let index =
         index::read_tree_index(tree).ok_or("the tree has no index (export it with --index)")?;
+    if !index.accounted {
+        return Err("the index predates complete storage row accounting".to_owned());
+    }
     if index.dialect != source_version.as_str() {
         return Err(format!("the tree is of dialect {}", index.dialect));
     }
@@ -215,6 +262,11 @@ pub fn plan(
     // An incremental export drops unchanged bodies and removes old files for
     // changed ones. Check the whole archive while all its rows are available.
     if let Some((_, blob)) = entries.iter().find(|(name, _)| name == "versions") {
+        if !index.paths().any(|path| path == CONFIG_DUMP_INFO)
+            || !inventory_covers_outputs(tree, &index, false)
+        {
+            return Err("the indexed tree lacks a fully stamped ConfigDumpInfo.xml".to_owned());
+        }
         let names = entries.iter().map(|(name, _)| name.clone()).collect();
         if !crate::mssql_dump::validate_cf_inventory(blob, &names)
             .map_err(|error| format!("{error:#}"))?
@@ -222,7 +274,22 @@ pub fn plan(
             return Err("the archive lists unstored nil-stamped objects".to_owned());
         }
     }
-    let new = stored_config_versions(entries).ok_or("the file records no versions")?;
+    let new = crate::mssql_dump::cf_update_versions(entries)
+        .ok_or("the file lacks a complete set of version stamps")?;
+    // Only stamped rows may rely on the previous render. In particular
+    // dynamic update aliases are outside the live versions inventory.
+    if entries.iter().any(|(name, _)| name == "versions")
+        && entries.iter().any(|(name, payload)| {
+            !new.contains_key(name)
+                && !matches!(name.as_str(), "root" | "version" | "versions")
+                && !(name == "deleted"
+                    && ibcmd_restructure::configuration_service::inflate_complete_row(payload)
+                        .and_then(|plain| ibcmd_module_blob::parse_deleted_plain(&plain))
+                        .is_ok_and(|ids| ids.is_empty()))
+        })
+    {
+        return Err("the archive has unversioned rows requiring a full export".to_owned());
+    }
     let old_ids = old.keys().collect::<BTreeSet<_>>();
     let new_ids = new.keys().collect::<BTreeSet<_>>();
     if old_ids != new_ids {
@@ -235,6 +302,9 @@ pub fn plan(
         .collect::<BTreeSet<_>>();
     if let Some(metadata) = changed.iter().find(|id| !id.contains('.')) {
         return Err(format!("metadata row {metadata} changed"));
+    }
+    if !changed.is_disjoint(&index.inventory_omissions) {
+        return Err("a row omitted from ConfigDumpInfo.xml changed".to_owned());
     }
     Ok(changed)
 }
@@ -306,19 +376,47 @@ pub fn update_incrementally(
             .filter(|path| indexed.contains(path.as_str()))
             .collect::<Vec<_>>()
     } else {
+        let mut empty_help = BTreeSet::new();
         for entry in &report.storage.entries {
             if changed.contains(&entry.logical_key) {
+                if entry.no_file_kind == Some("EmptyHelp") {
+                    empty_help.insert(entry.logical_key.as_str());
+                }
                 for path in &entry.outputs {
                     outputs.insert(path.replace('\\', "/"), entry.logical_key.clone());
                 }
             }
         }
-        index
-            .keys()
-            .into_iter()
-            .filter(|(path, key)| changed.contains(key) && !outputs.contains_key(path))
-            .map(|(path, _)| path)
-            .collect()
+        // Only Help.xml carries the row key. Its pages and attachments
+        // have digests in the index but no keys of their own.
+        let mut help_dirs = BTreeSet::new();
+        let mut removed = Vec::new();
+        for (path, key) in index.keys() {
+            if changed.contains(&key) && !outputs.contains_key(&path) {
+                if empty_help.contains(key.as_str()) && Path::new(&path).ends_with("Ext/Help.xml") {
+                    help_dirs.insert(Path::new(&path).with_extension(""));
+                }
+                removed.push(path);
+            }
+        }
+        if !help_dirs.is_empty() {
+            for path in index.paths() {
+                let file = Path::new(path);
+                let Some(dir) = file.parent() else {
+                    continue;
+                };
+                let page = file.extension().is_some_and(|ext| ext == "html");
+                let attachment = dir.parent().filter(|_| dir.ends_with("_files"));
+                if (page && help_dirs.contains(dir))
+                    || attachment.is_some_and(|help| help_dirs.contains(help))
+                {
+                    removed.push(path.clone());
+                }
+            }
+            removed.sort();
+            removed.dedup();
+        }
+        removed
     };
 
     index::begin_update(tree)?;
@@ -335,10 +433,8 @@ pub fn update_incrementally(
     for path in &removed {
         remove_if_present(&tree.join(path))?;
     }
-    // A tree whose export skipped entries has no ConfigDumpInfo.xml; the
-    // index keeps the versions either way.
-    let dump_info = tree.join("ConfigDumpInfo.xml");
-    if !is_extension && dump_info.exists() {
+    let dump_info = tree.join(CONFIG_DUMP_INFO);
+    if !is_extension {
         rewrite_config_versions(&dump_info, changed, &old_versions, &new_versions)?;
         rewritten.push(("ConfigDumpInfo.xml".to_owned(), String::new()));
     }
@@ -354,7 +450,7 @@ pub fn update_incrementally(
     Ok((Some(report), summary))
 }
 
-/// Only a failed changed entry blocks an incremental update. If a retained
+/// A CF subset must account for every rendered row. If a retained
 /// CFE entry failed, its absent files are not evidence of deletion. Apply
 /// just the changed entries and their indexed removals as for a CF subset.
 fn compare_complete_tree(
@@ -366,8 +462,9 @@ fn compare_complete_tree(
         .entries
         .iter()
         .filter(|entry| {
-            changed.contains(&entry.logical_key)
-                && entry.disposition == ibcmd_cf::export::StorageExportDisposition::Failed
+            entry.unaccounted()
+                || ((!is_extension || changed.contains(&entry.logical_key))
+                    && entry.disposition == ibcmd_cf::export::StorageExportDisposition::Failed)
         })
         .map(|entry| {
             format!(
@@ -530,6 +627,11 @@ mod tests {
         assert!(error.to_string().contains("a.0 (refused)"));
         assert!(error.to_string().contains("previous export was kept"));
         assert!(error.to_string().contains("empty directory"));
+        assert!(compare_complete_tree(&partial, &changed, false).is_err());
+        let opaque = StorageExportEntryReport::opaque_packed("c.0", "c.0", 1, 10, "unknown");
+        let partial = StorageExportReport::from_parts(None, 1, 1, vec![opaque]);
+        let error = compare_complete_tree(&partial, &changed, true).unwrap_err();
+        assert!(error.to_string().contains("c.0 (unknown)"));
         Ok(())
     }
 }

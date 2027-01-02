@@ -86,10 +86,16 @@ pub const FORM_CHOICE_LIST_VALUE_UUID: &str = "0e704aa2-07bd-48b9-8223-a0212c4d5
 /// Event UUID for `UsualGroup.Click` introduced in 8.5.
 pub const GROUP_CLICK_EVENT_UUID: &str = "a3da1388-983a-4d28-87f2-5096d7e3a4ef";
 
+/// Designer stores the item assets below the owning form directory.
+pub const FORM_ITEMS_SUFFIX: &str = "Ext/Form/Items";
+
 /// Canonical native brace sentinels for unset/default form members.
 pub const EMPTY_PICTURE_BRACE: &str = "{4,0,{0},\"\",-1,-1,1,0,\"\"}";
 /// Unset color in 8.3.27 encoding (`{3,4,{0}}`; becomes `{4,4,{0},4}` in 8.5.1).
 pub const UNSET_COLOR_8_3_BRACE: &str = "{3,4,{0}}";
+/// Explicit zero width with the platform appearance identifier.
+pub const ZERO_WIDTH_BORDER_WITH_APPEARANCE: &str =
+    "{3,0,{0},0,0,0,48312c09-257f-4b29-b280-284dd89efc1e}";
 /// Default control border in 8.3.27 encoding (appended by HTMLDocumentField in 8.5.1).
 pub const DEFAULT_BORDER_8_3_BRACE: &str = "{3,0,{0},0,1,0,48312c09-257f-4b29-b280-284dd89efc1e}";
 
@@ -580,6 +586,22 @@ pub fn item_revision_from_8_3(rev_8_3: &str) -> Option<FormItemRevisionSpec> {
         .find(|spec| spec.v8_3_rev == rev_8_3)
 }
 
+/// Fixed prefix of a modern field/button after splitting the appended tail.
+/// A field can carry an additional service. Button options shift its name,
+/// so its prefix must be determined by length, not the name token.
+pub fn modern_item_prefix(revision: &str, kept: usize, has_prefix: bool) -> Option<usize> {
+    let offset = usize::from(has_prefix);
+    match revision {
+        "34" => match kept {
+            52 => Some(0),
+            53 => Some(1),
+            _ => None,
+        },
+        "48" if !matches!(kept.checked_sub(offset), Some(59 | 60)) => None,
+        _ => Some(offset),
+    }
+}
+
 /// Property-bag base slot (before optional common prefix) for an 8.3.27 item revision.
 pub fn bag_base_slot(v8_3_revision: &str) -> Option<usize> {
     item_revision_from_8_3(v8_3_revision).and_then(|spec| spec.bag_base_slot)
@@ -884,6 +906,15 @@ pub fn down_bag_revision(
     rev_8_5_1: &str,
     len_8_5_1: usize,
 ) -> Option<(&'static str, usize)> {
+    // 8.5.4 retains the two-member suffix but changes its colour semantics.
+    // Match both revisions by the bag itself, including its measured length.
+    let rev_8_5_1 = match (owner_v8_3, kind, rev_8_5_1, len_8_5_1) {
+        // Kind 21 shares the 13-member document codec, without an HTML border.
+        ("37", "21", "0", 13) => return Some(("3", 0)),
+        ("37", "4", "14", 26) => "12",
+        ("12", "1", "8", 15) => "6",
+        _ => rev_8_5_1,
+    };
     FORM_BAG_REVISIONS.iter().find_map(|spec| {
         (spec.owner_v8_3_rev == owner_v8_3
             && spec.kind_code == kind
@@ -891,6 +922,23 @@ pub fn down_bag_revision(
             && spec.bag_v8_5_1_len() == len_8_5_1)
             .then_some((spec.bag_v8_3_rev, spec.appended_defaults.len()))
     })
+}
+
+/// Both picture revisions retain the background and colour positions.
+pub fn matches_picture_bag(expected: &str, actual: Option<&str>, kind: Option<&str>) -> bool {
+    matches!(
+        (expected, actual, kind),
+        ("12", Some("14"), Some("4")) | ("6", Some("8"), Some("1"))
+    )
+}
+
+/// Exact 2.22 picture bag markers after validating the 8.3.27 source shape.
+pub fn picture_bag_revision_2_22(owner: &str, kind: &str, revision: &'static str) -> &'static str {
+    match (owner, kind, revision) {
+        ("37", "4", "12") => "14",
+        ("12", "1", "6") => "8",
+        _ => revision,
+    }
 }
 
 /// Up-conversion lookup: `(owner_v8_3, kind, bag_8_3_rev, bag_8_3_len) -> (bag_8_5_1_rev, appended_defaults)`.
@@ -1167,8 +1215,8 @@ pub static ON_MAIN_SERVER_UNAVAILABLE_BEHAVIOR_2_21_VALUES: ValueMap = ValueMap:
     },
     EnumEntry {
         brace: "1",
-        xml: None,
-        edt: None,
+        xml: Some("MakeDisable"),
+        edt: Some("MakeDisable"),
     },
     EnumEntry {
         brace: "2",
@@ -1178,6 +1226,11 @@ pub static ON_MAIN_SERVER_UNAVAILABLE_BEHAVIOR_2_21_VALUES: ValueMap = ValueMap:
 ]);
 
 pub static RADIO_ORIENTATION_VALUES: ValueMap = ValueMap::new(&[
+    EnumEntry {
+        brace: "0",
+        xml: Some("Horizontal"),
+        edt: None,
+    },
     EnumEntry {
         brace: "1",
         xml: None,
@@ -1919,6 +1972,8 @@ pub static CHILD_ITEMS_TITLE_LOCATION_VALUES: ValueMap = ValueMap::new(&[
     },
 ]);
 
+/// Form, Page and UsualGroup share the measured codes in all three slot
+/// sweeps. The default (Auto) is omitted from exported XML.
 pub static CHILD_ITEMS_WIDTH_VALUES: ValueMap = ValueMap::new(&[
     EnumEntry {
         brace: "0",
@@ -1932,15 +1987,46 @@ pub static CHILD_ITEMS_WIDTH_VALUES: ValueMap = ValueMap::new(&[
     },
     EnumEntry {
         brace: "2",
+        xml: Some("LeftWide"),
+        edt: Some("LeftWide"),
+    },
+    EnumEntry {
+        brace: "3",
         xml: Some("LeftWidest"),
         edt: Some("LeftWidest"),
     },
     EnumEntry {
-        brace: "3",
+        brace: "4",
+        xml: Some("LeftNarrow"),
+        edt: Some("LeftNarrow"),
+    },
+    EnumEntry {
+        brace: "5",
         xml: Some("LeftNarrowest"),
         edt: Some("LeftNarrowest"),
     },
 ]);
+
+const CHILD_ITEMS_WIDTH_FIELD: FieldSpec = FieldSpec {
+    id: F_FORM_CHILD_ITEMS_WIDTH,
+    property_id: None,
+    since: crate::SchemaRevision::V3,
+    value_kind: ValueKind::Enum(&CHILD_ITEMS_WIDTH_VALUES),
+    min_profile: ProfileId::V8_3_27,
+    brace: BraceSlot::Absent,
+    xml: XmlBinding {
+        tag: "ChildItemsWidth",
+        namespace: Some(FORM_LOGFORM_NS),
+        empty_style: XmlEmptyStyle::OmitWhenDefault,
+        default_xml: None,
+    },
+    edt: Some(EdtBinding {
+        tag: "childItemsWidth",
+        implicit_default: None,
+        list_mode: EdtListMode::None,
+    }),
+    si: None,
+};
 
 const FORM_SLOTS_V50: &[SlotAccounting] = &[SlotAccounting::RevisionTag];
 
@@ -2005,26 +2091,7 @@ const FORM_FIELDS_V8_3_27: &[FieldSpec] = &[
         }),
         si: None,
     },
-    FieldSpec {
-        id: F_FORM_CHILD_ITEMS_WIDTH,
-        property_id: None,
-        since: crate::SchemaRevision::V3,
-        value_kind: ValueKind::Enum(&CHILD_ITEMS_WIDTH_VALUES),
-        min_profile: ProfileId::V8_3_27,
-        brace: BraceSlot::Absent,
-        xml: XmlBinding {
-            tag: "ChildItemsWidth",
-            namespace: Some(FORM_LOGFORM_NS),
-            empty_style: XmlEmptyStyle::OmitWhenDefault,
-            default_xml: None,
-        },
-        edt: Some(EdtBinding {
-            tag: "childItemsWidth",
-            implicit_default: None,
-            list_mode: EdtListMode::None,
-        }),
-        si: None,
-    },
+    CHILD_ITEMS_WIDTH_FIELD,
     FieldSpec {
         id: F_FORM_AUTO_FILL_CHECK,
         property_id: None,
@@ -2336,9 +2403,9 @@ const TABLE_SLOTS_V73_TAIL: &[SlotAccounting] = &[
     SlotAccounting::Field(F_TABLE_HORIZONTAL_LINES_BWA), // 0: HorizontalLinesBWA
     SlotAccounting::Field(F_TABLE_VERTICAL_LINES_BWA),   // 1: VerticalLinesBWA
     SlotAccounting::Field(F_TABLE_HIERARCHY_PANEL_LOCATION), // 2: HierarchyPanelLocation
-    SlotAccounting::ConstDefault("0"),                   // 3
-    SlotAccounting::DeferredUnmodeled,                   // 4
-    SlotAccounting::DeferredUnmodeled,                   // 5
+    SlotAccounting::DeferredUnmodeled,                   // 3: SaveColors
+    SlotAccounting::DeferredUnmodeled,                   // 4: IconSaveColorsKey
+    SlotAccounting::DeferredUnmodeled,                   // 5: ShapeSaveColorsKey
     SlotAccounting::DeferredUnmodeled,                   // 6: InitialRowActivation
     SlotAccounting::DeferredUnmodeled,                   // 7
     SlotAccounting::DeferredUnmodeled,                   // 8: generated selected-rows panel
@@ -3242,26 +3309,29 @@ pub const F_USUAL_GROUP_CONTROL_REPRESENTATION: FieldId = FieldId("ControlRepres
 
 const GROUP_SLOTS_V22: &[SlotAccounting] = &[SlotAccounting::RevisionTag];
 
-const PAGE_FIELDS_V8_3_27: &[FieldSpec] = &[FieldSpec {
-    id: F_PAGE_GROUP,
-    property_id: None,
-    since: crate::SchemaRevision::V3,
-    value_kind: ValueKind::Enum(&GROUPING_2_21_VALUES),
-    min_profile: ProfileId::V8_3_27,
-    brace: BraceSlot::Absent,
-    xml: XmlBinding {
-        tag: "Group",
-        namespace: Some(FORM_LOGFORM_NS),
-        empty_style: XmlEmptyStyle::OmitWhenDefault,
-        default_xml: None,
+const PAGE_FIELDS_V8_3_27: &[FieldSpec] = &[
+    FieldSpec {
+        id: F_PAGE_GROUP,
+        property_id: None,
+        since: crate::SchemaRevision::V3,
+        value_kind: ValueKind::Enum(&GROUPING_2_21_VALUES),
+        min_profile: ProfileId::V8_3_27,
+        brace: BraceSlot::Absent,
+        xml: XmlBinding {
+            tag: "Group",
+            namespace: Some(FORM_LOGFORM_NS),
+            empty_style: XmlEmptyStyle::OmitWhenDefault,
+            default_xml: None,
+        },
+        edt: Some(EdtBinding {
+            tag: "group",
+            implicit_default: None,
+            list_mode: EdtListMode::None,
+        }),
+        si: None,
     },
-    edt: Some(EdtBinding {
-        tag: "group",
-        implicit_default: None,
-        list_mode: EdtListMode::None,
-    }),
-    si: None,
-}];
+    CHILD_ITEMS_WIDTH_FIELD,
+];
 
 const PAGE_DELTA_V8_5_1: &[DeltaField] = &[DeltaField {
     spec: FieldSpec {
@@ -3371,6 +3441,7 @@ const USUAL_GROUP_FIELDS_V8_3_27: &[FieldSpec] = &[
         }),
         si: None,
     },
+    CHILD_ITEMS_WIDTH_FIELD,
 ];
 
 pub const USUAL_GROUP_BASE: BaseObjectSchema = BaseObjectSchema {
@@ -3437,6 +3508,24 @@ pub const PICTURE_DECORATION_DELTAS: &[ProfileDelta] = &[ProfileDelta {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn modern_bags_and_prefixes_require_the_measured_shape() {
+        for (owner, kind, revision, len, old) in
+            [("37", "4", "14", 26, "10"), ("12", "1", "8", 15, "4")]
+        {
+            assert_eq!(
+                down_bag_revision(owner, kind, revision, len),
+                Some((old, 2))
+            );
+            assert_eq!(down_bag_revision(owner, kind, revision, len - 1), None);
+            assert_eq!(down_bag_revision(owner, kind, revision, len + 1), None);
+        }
+        assert_eq!(modern_item_prefix("34", 53, false), Some(1));
+        assert_eq!(modern_item_prefix("34", 51, false), None);
+        assert_eq!(modern_item_prefix("48", 60, true), Some(1));
+        assert_eq!(modern_item_prefix("48", 59, true), None);
+    }
 
     #[test]
     fn form_bag_revisions_are_exact_bijections() {

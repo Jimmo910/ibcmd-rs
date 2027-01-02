@@ -907,27 +907,113 @@ fn object_root_and_ancestor_links_are_rejected_before_any_target_file_changes() 
 #[test]
 fn sync_with_equal_versions_skips_conversion_and_preserves_local_edits() {
     let (root, db) = lab("sync-edited-descriptor");
-    assert_unchanged_sync(&root, &db, None);
+    assert_unchanged_sync(&root, &db, None, None);
+}
+
+#[test]
+fn sync_warns_about_an_unknown_tail_even_without_conversion() {
+    for id in [
+        "aaaaaaaa-aaaa-4aaa-aaaa-aaaaaaaaaaaa.0",
+        "aaaaaaaa-aaaa-4aaa-aaaa-aaaaaaaaaaaa.9",
+        "aaaaaaaa-aaaa-4aaa-aaaa-aaaaaaaaaaaa.a",
+    ] {
+        check_unknown_tail(id);
+    }
+}
+
+fn check_unknown_tail(id: &str) {
+    let (root, db) = lab("sync-unknown-tail");
+    let mut source = ibcmd_filedb::FileDb::open(&db).unwrap();
+    let mut rows = source.config_rows("CONFIG").unwrap();
+    drop(source);
+    let mut row = rows[0].clone();
+    row.file_name = id.into();
+    row.binary = ibcmd_module_blob::deflate_raw(b"unknown").unwrap();
+    row.data_size = row.binary.len() as u64;
+    rows.push(row);
+    replace_config_with_fresh_versions(&db, rows);
+    move_to_uncounted_tail(&db, id);
+
+    let out = root.join("tree");
+    let report = root.join("sync.json");
+    let check = |output: Output| {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(output.status.success(), "{stderr}");
+        assert!(
+            stderr.contains("unknown_storage_row") && stderr.contains(id),
+            "{stderr}"
+        );
+    };
+    check(run(&db, &[], &[out.clone().into_os_string()]));
+    fs::write(out.join("Configuration.xml"), b"local edit").unwrap();
+    let before = tree(&out);
+    check(run(
+        &db,
+        &["--sync"],
+        &[opt("report", &report), out.clone().into_os_string()],
+    ));
+    let value: serde_json::Value = serde_json::from_slice(&fs::read(report).unwrap()).unwrap();
+    assert!(value["warnings"].to_string().contains(id));
+    assert_eq!(value["incremental"]["reads"]["conversion_rows"], 0);
+    assert_eq!(value["incremental"]["written_files"], 0);
+    assert_eq!(tree(&out), before);
+}
+
+#[test]
+fn sync_matches_a_stored_row_with_a_nil_version_and_keeps_local_edits() {
+    use ibcmd_rs::metadata_model::brace::Brace;
+
+    let (root, db) = lab("sync-nil");
+    let language = "9a236262-c0b7-41e5-a4f6-48c9778f198e";
+    mutate_descriptor(&db, "versions", |versions| {
+        let pair = versions.as_list_mut().unwrap()[2..]
+            .chunks_exact_mut(2)
+            .find(|pair| pair[0].as_str() == Some(language))
+            .unwrap();
+        pair[1] = Brace::nil_uuid();
+    });
+    let out = root.join("tree");
+    ok(&run(&db, &[], &[out.clone().into_os_string()]));
+    let info = fs::read_to_string(out.join("ConfigDumpInfo.xml")).unwrap();
+    let line = info.lines().find(|line| line.contains(language)).unwrap();
+    assert!(!line.contains("configVersion"), "{line}");
+    fs::write(out.join("Languages/English.xml"), "local edit").unwrap();
+    let before = tree(&out);
+    ok(&run(&db, &["--sync"], &[out.clone().into_os_string()]));
+    assert_eq!(tree(&out), before);
 }
 
 #[test]
 fn sync_skips_an_uncounted_versions_tail_when_the_inventory_matches() {
-    use ibcmd_rs::metadata_model::brace::Brace;
-
     const LANGUAGE: &str = "9a236262-c0b7-41e5-a4f6-48c9778f198e";
     let (root, db) = lab("sync-tail");
-    mutate_descriptor(&db, "versions", |versions| {
+    move_to_uncounted_tail(&db, LANGUAGE);
+    assert_unchanged_sync(
+        &root,
+        &db,
+        Some((LANGUAGE, "Languages/English.xml")),
+        Some("uncounted_config_version"),
+    );
+    let report = fs::read(root.join("sync.json")).unwrap();
+    let value: serde_json::Value = serde_json::from_slice(&report).unwrap();
+    let warnings = value["warnings"].to_string();
+    assert!(warnings.contains("uncounted_config_version") && warnings.contains(LANGUAGE));
+}
+
+fn move_to_uncounted_tail(db: &Path, id: &str) {
+    use ibcmd_rs::metadata_model::brace::Brace;
+
+    mutate_descriptor(db, "versions", |versions| {
         let fields = versions.as_list_mut().unwrap();
         let pairs = &mut fields[2..];
-        let language = pairs
+        let index = pairs
             .chunks_exact(2)
-            .position(|pair| pair[0].as_str() == Some(LANGUAGE))
+            .position(|pair| pair[0].as_str() == Some(id))
             .unwrap();
-        pairs[2 * language..].rotate_left(2);
+        pairs[2 * index..].rotate_left(2);
         let counted = pairs.len() / 2 - 1;
         fields[1] = Brace::num(counted as i64);
     });
-    assert_unchanged_sync(&root, &db, Some((LANGUAGE, "Languages/English.xml")));
 }
 
 #[test]
@@ -953,12 +1039,30 @@ fn sync_skips_the_vendor_file_when_the_inventory_matches() {
         &root,
         &db,
         Some((VENDOR, "Ext/ParentConfigurations/Supplier.cf")),
+        None,
     );
 }
 
-fn assert_unchanged_sync(root: &Path, db: &Path, unlisted_file: Option<(&str, &str)>) {
+fn assert_unchanged_sync(
+    root: &Path,
+    db: &Path,
+    unlisted_file: Option<(&str, &str)>,
+    warning: Option<&str>,
+) {
+    let check = |output: &Output| {
+        if let Some(code) = warning {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert!(output.status.success(), "{stderr}");
+            assert!(
+                stderr.contains(code) && stderr.contains(unlisted_file.unwrap().0),
+                "{stderr}"
+            );
+        } else {
+            ok(output);
+        }
+    };
     let out = root.join("tree");
-    ok(&run(db, &[], &[out.clone().into_os_string()]));
+    check(&run(db, &[], &[out.clone().into_os_string()]));
     assert!(!out.join("manifest.json").exists());
     let info = out.join("ConfigDumpInfo.xml");
     let stamp = fs::metadata(&info).unwrap().modified().unwrap();
@@ -971,7 +1075,7 @@ fn assert_unchanged_sync(root: &Path, db: &Path, unlisted_file: Option<(&str, &s
     }
     let before = tree(&out);
     let report = root.join("sync.json");
-    ok(&run(
+    check(&run(
         db,
         &[],
         &[
@@ -993,7 +1097,7 @@ fn assert_unchanged_sync(root: &Path, db: &Path, unlisted_file: Option<(&str, &s
         fs::rename(out.join("Configuration.xml"), root.join("edited.xml")).unwrap();
         let mut expected = before;
         expected.insert("Configuration.xml".to_owned(), original);
-        ok(&run(db, &["--sync"], &[out.clone().into_os_string()]));
+        check(&run(db, &["--sync"], &[out.clone().into_os_string()]));
         assert_eq!(tree(&out), expected);
     }
 }
@@ -2521,8 +2625,7 @@ fn install_unadmitted_form_asset(db: &Path, opaque: bool) {
     );
     let opaque_radio = r#"{37,{38,02023637-7868-4a5f-8576-835a76e0c9ba},0,0,0,5,"OpaqueRadio",1,0,{1,0},{1,0},{0},{0},1,0,2,0,2,{1,0},{1,0},1,1,0,3,0,3,1,3,0,{4,0,{0},"",-1,-1,1,0,""},{4,0,{0},"",-1,-1,1,0,""},{3,4,{0}},{7,3,0,1,100},{3,4,{0}},{3,4,{0}},{3,4,{0}},{7,3,0,1,100},{0,0,0},1,{8,{9,2}}}"#;
     let body = if opaque {
-        // A diagnosed opaque ChoiceList is normally an observational report,
-        // rather than a conversion error. Selected export must reject it too.
+        // The module can be written even when ChoiceList withholds Form.xml.
         format!("{{4,{{50,1,cccccccc-cccc-4ccc-8ccc-cccccccccccc,{opaque_radio}}},\"Procedure KeepMe()\r\nEndProcedure\r\n\",{{0}}}}")
     } else {
         format!("{{4,{{0}},\"Procedure KeepMe()\r\nEndProcedure\r\n\",{{4,1,{attribute}}}}}")
@@ -2535,6 +2638,24 @@ fn install_unadmitted_form_asset(db: &Path, opaque: bool) {
         &form,
         Some(&body),
     );
+}
+
+#[test]
+fn sync_keeps_the_existing_tree_when_a_form_has_only_its_module() {
+    let (root, db) = lab("sync-withheld-form");
+    let out = root.join("tree");
+    ok(&run(&db, &[], &[out.clone().into_os_string()]));
+    fs::write(out.join("Configuration.xml"), b"local edit").unwrap();
+    let before = tree(&out);
+    install_unadmitted_form_asset(&db, true);
+    let result = run(&db, &["--sync"], &[out.clone().into_os_string()]);
+    let error = String::from_utf8_lossy(&result.stderr);
+    assert_eq!(result.status.code(), Some(FAILED), "{error}");
+    assert!(
+        error.contains("OpaqueForm/Ext/Form.xml") && error.contains("choice_list"),
+        "{error}"
+    );
+    assert_eq!(tree(&out), before);
 }
 
 #[test]

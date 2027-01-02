@@ -1,4 +1,4 @@
-//! Isolated 8.3.27.2214 managed-form contrasts (tools/import_form_slots.py).
+//! Isolated 8.3.27 and 8.5 managed-form contrasts (tools/import_form_slots.py).
 //! Coordinates describe the unshifted record. Consumers must first recognize
 //! the layout and account for counted or conditional members.
 
@@ -7,10 +7,11 @@ use std::sync::OnceLock;
 
 use serde::Deserialize;
 
-#[derive(Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 pub struct Property {
     pub slot_access: Vec<Vec<usize>>,
     pub bag_key: Option<usize>,
+    pub number_probe: Option<String>,
     pub default_xml: Option<String>,
     #[serde(default)]
     pub control_wire: Vec<String>,
@@ -53,6 +54,11 @@ impl Property {
         }
         match self.slot_access.as_slice() {
             [path] => Some(path),
+            [space, payload, mirror] => {
+                let parent = space.strip_suffix(&[1])?;
+                (payload.strip_suffix(&[2, 0])? == parent && mirror.strip_suffix(&[3])? == parent)
+                    .then_some(parent)
+            }
             [space, payload] => {
                 let parent = space.strip_suffix(&[1])?;
                 (payload.strip_suffix(&[2, 0])? == parent).then_some(parent)
@@ -65,7 +71,7 @@ impl Property {
 #[derive(Deserialize)]
 struct Oracle {
     build: String,
-    controls: BTreeMap<String, BTreeMap<String, Property>>,
+    controls: Controls,
 }
 
 fn oracle() -> &'static Oracle {
@@ -77,6 +83,75 @@ fn oracle() -> &'static Oracle {
         assert_eq!(data.build, "8.3.27.2214");
         data
     })
+}
+
+/// A sweep contains only isolated properties, including explicit removals
+/// when a later measurement could no longer separate two changes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Build {
+    V827,
+    V851,
+    V854,
+}
+
+type Controls = BTreeMap<String, BTreeMap<String, Property>>;
+
+#[derive(Deserialize)]
+struct Delta {
+    build: String,
+    base: String,
+    controls: BTreeMap<String, BTreeMap<String, Option<Property>>>,
+}
+
+impl Build {
+    fn oracle(self) -> &'static Oracle {
+        static FIRST: OnceLock<Oracle> = OnceLock::new();
+        static SECOND: OnceLock<Oracle> = OnceLock::new();
+        let (cache, previous, build, json) = match self {
+            Self::V827 => return oracle(),
+            Self::V851 => (
+                &FIRST,
+                Self::V827,
+                "8.5.1.1621",
+                include_str!("../data/form-oracle-slots-8.5.1.1621.json"),
+            ),
+            Self::V854 => (
+                &SECOND,
+                Self::V851,
+                "8.5.4.2145",
+                include_str!("../data/form-oracle-slots-8.5.4.2145.json"),
+            ),
+        };
+        cache.get_or_init(|| {
+            let delta: Delta = serde_json::from_str(json).expect("generated form slot delta");
+            let base = previous.oracle();
+            assert_eq!(delta.build, build);
+            assert_eq!(delta.base, base.build);
+            let mut controls = base.controls.clone();
+            for (tag, changes) in delta.controls {
+                let entries = controls.entry(tag).or_default();
+                for (name, change) in changes {
+                    if let Some(spec) = change {
+                        entries.insert(name, spec);
+                    } else {
+                        assert!(entries.remove(&name).is_some());
+                    }
+                }
+            }
+            Oracle {
+                build: delta.build,
+                controls,
+            }
+        })
+    }
+
+    pub fn controls(self) -> &'static Controls {
+        &self.oracle().controls
+    }
+
+    pub fn property(self, tag: &str, name: &str) -> Option<&'static Property> {
+        self.controls().get(tag)?.get(name)
+    }
 }
 
 /// Native import normalizes deprecated spellings. A lost variant
@@ -136,12 +211,17 @@ pub fn uses_nested_service_text(tag: &str, fields: &[&str], path: &[usize]) -> b
         && matches!(path, [slot] if record_slot(tag, fields, *slot).is_some())
 }
 
+/// Only these direct Form children share the form item id space.
+pub fn contains_controls(section: &[u8]) -> bool {
+    matches!(section, b"ChildItems" | b"AutoCommandBar")
+}
+
 pub fn needs_layout_check(tag: &str) -> bool {
     tag.ends_with("Field") || tag == "Table"
 }
 
 pub fn property(tag: &str, name: &str) -> Option<&'static Property> {
-    oracle().controls.get(tag)?.get(name)
+    Build::V827.property(tag, name)
 }
 
 /// Properties still constant in the base record templates. The original
@@ -156,6 +236,76 @@ pub fn supplements(tag: &str) -> &'static [(&'static str, &'static Property)] {
 /// readback, independently of the options codec's historical admission list.
 pub fn reader_bindings(tag: &str) -> &'static [(&'static str, &'static Property)] {
     bindings(tag, true)
+}
+
+/// Properties with one numeric baseline and one address. Multi-cell
+/// replacements and context-dependent table templates have their own codecs.
+pub fn scalar_checks(tag: &str) -> &'static [(&'static str, &'static Property)] {
+    type Checks = BTreeMap<&'static str, Vec<(&'static str, &'static Property)>>;
+    static CHECKS: OnceLock<Checks> = OnceLock::new();
+    CHECKS
+        .get_or_init(|| {
+            let mut checks = Checks::new();
+            for (control, properties) in &oracle().controls {
+                for (name, spec) in properties {
+                    // The modern table codec replaces the stored line and
+                    // alternation flags with the separate BWA properties.
+                    if control == "Table"
+                        && matches!(
+                            name.as_str(),
+                            "HorizontalLines" | "VerticalLines" | "UseAlternationRowColor"
+                        )
+                    {
+                        continue;
+                    }
+                    if matches!(spec.control_wire.as_slice(), [raw] if raw.parse::<i64>().is_ok())
+                        && spec.replacement.is_empty()
+                        && (spec.number_probe.is_some() || !spec.wire_mappings.is_empty())
+                        && spec.path().is_some_and(|path| matches!(path, [_] | [_, _]))
+                    {
+                        checks.entry(control).or_default().push((name, spec));
+                    }
+                }
+            }
+            checks
+        })
+        .get(tag)
+        .map_or(&[], Vec::as_slice)
+}
+
+/// The admitted group frame contains a counted list of child pairs.
+/// Read its fixed prefix and shifted suffix without widening overlay writes.
+pub fn scalar_check_slot(tag: &str, fields: &[&str], index: usize) -> Option<usize> {
+    if fields.first()?.trim() == "22"
+        && matches!(
+            tag,
+            "CommandBar"
+                | "Popup"
+                | "ColumnGroup"
+                | "Pages"
+                | "Page"
+                | "UsualGroup"
+                | "ButtonGroup"
+        )
+    {
+        const CHILD_COUNT: usize = 21;
+        const EMPTY_LEN: usize = 30;
+        let extra = fields
+            .get(CHILD_COUNT)?
+            .trim()
+            .parse::<usize>()
+            .ok()?
+            .checked_mul(2)?;
+        if EMPTY_LEN.checked_add(extra)? != fields.len() || index >= EMPTY_LEN {
+            return None;
+        }
+        return Some(if index > CHILD_COUNT {
+            index + extra
+        } else {
+            index
+        });
+    }
+    record_slot(tag, fields, index)
 }
 
 fn bindings(tag: &str, reader: bool) -> &'static [(&'static str, &'static Property)] {
@@ -240,6 +390,10 @@ pub fn overlay_property(tag: &str, name: &str, skipped: bool) -> bool {
 
 /// The field's binding owns the relative multiple-value paths.
 pub const INPUT_DATA_PATH_SLOT: usize = 11;
+/// The optional block in the 8.5 input bag also carries a picture.
+pub const INACTIVE_BLOCK: &str = "0";
+pub const MULTIPLE_VALUES_BLOCK: usize = 62;
+pub const MULTIPLE_VALUES_PICTURE: usize = 8;
 pub const MULTIPLE_VALUE_MEMBER: usize = 9;
 pub const MULTIPLE_VALUE_PICTURE_MEMBER: usize = 12;
 pub const MULTIPLE_VALUE_PRESENT_MEMBER: usize = 15;

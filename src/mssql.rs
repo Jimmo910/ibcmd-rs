@@ -2650,18 +2650,23 @@ pub(crate) fn compile_dcs_template_body(
     }
 }
 
-// 2.20 can store an ActiveDocument declaration without a body row. Any
-// companion file still needs a codec, including files with unknown names.
+// The 8.5 samples establish declaration-only storage for base-free compilation.
+// Patching an existing target still uses the measured 2.20 rule. Any companion
+// file needs a codec, including files with unknown names.
 fn is_bodyless_active_document(
     xml_path: &Path,
     xml: &[u8],
     template_type: &str,
     source: Option<&MetadataSourceContext>,
+    without_base: bool,
 ) -> Result<bool> {
-    if template_type != "ActiveDocument"
-        || source_xml_version_from_bytes(xml)?.as_deref() != Some("2.20")
-    {
+    if template_type != "ActiveDocument" {
         return Ok(false);
+    }
+    match source_xml_version_from_bytes(xml)?.as_deref() {
+        Some("2.20") => {}
+        Some("2.21" | "2.22") if without_base => {}
+        _ => return Ok(false),
     }
     if let Some(tree) = source.and_then(MetadataSourceContext::original_source) {
         let relative = xml_path.strip_prefix(tree.canonical_root())?;
@@ -2691,7 +2696,7 @@ fn template_bootstrap_rows(
     let Some(template_type) = parse_template_type_from_xml(xml)? else {
         return Ok(Vec::new());
     };
-    if is_bodyless_active_document(xml_path, xml, &template_type, Some(source_context))? {
+    if is_bodyless_active_document(xml_path, xml, &template_type, Some(source_context), true)? {
         return Ok(Vec::new());
     }
     let mut rows = Vec::new();
@@ -6271,7 +6276,7 @@ fn check_active_document_targets(
             continue;
         }
         let properties = parse_simple_metadata_xml_properties(&xml)?;
-        if !is_bodyless_active_document(path, &xml, "ActiveDocument", source)? {
+        if !is_bodyless_active_document(path, &xml, "ActiveDocument", source, false)? {
             bail!(
                 "unsupported Template body: ActiveDocument {} requires a 2.20 declaration without companion files",
                 properties.uuid
@@ -6306,7 +6311,7 @@ fn prepare_template_body_row(
         return Ok(Vec::new());
     };
     ensure_template_axes(axes)?;
-    if is_bodyless_active_document(xml_path, xml, &template_type, source)? {
+    if is_bodyless_active_document(xml_path, xml, &template_type, source, base_free(sql))? {
         if !base_free(sql) {
             ensure_active_document_target_empty(sql, database, &properties.uuid)?;
         }
@@ -6841,9 +6846,8 @@ fn prepare_configuration_asset_body_rows(
 /// `{6,0,<count>,<parent uuid>,0,<uuid>,"<version>","<vendor>","<name>",...}`.
 /// The reverse of the exporter's `ParentConfigurationFile`; БСП 8.5.1.1150
 /// 3.2.1.356 keeps one parent of 103 199 340 bytes (its stored row is zlib
-/// level 9, memLevel 9 inside and again outside). A list naming more than
-/// one parent is refused, as the exporter leaves it: where the next entry
-/// starts is not on record.
+/// level 9, memLevel 9 inside and again outside). Multiple suppliers use
+/// the same counted records and unique name-to-ID mapping as export.
 ///
 /// The stream this deflates is another stream than the platform's (the
 /// library cannot set memLevel 9: on that row 99 663 207 bytes inside against
@@ -6863,7 +6867,8 @@ fn prepare_parent_configuration_rows(
     }
     let mut files = fs::read_dir(&dir)
         .with_context(|| format!("failed to list {}", dir.display()))?
-        .filter_map(|entry| entry.ok())
+        .collect::<std::io::Result<Vec<_>>>()?
+        .into_iter()
         .map(|entry| entry.path())
         .filter(|path| {
             path.is_file()
@@ -6957,7 +6962,7 @@ fn stored_row_holds_parent_configuration(stored: &[u8], cf: &[u8]) -> bool {
 }
 
 /// `(parent uuid, name)` of every parent `Ext/ParentConfigurations.bin`
-/// lists (0 or 1 of them).
+/// lists. Only stored files are staged.
 fn parse_parent_configuration_list(bytes: &[u8]) -> Result<Vec<(String, String)>> {
     let list = crate::metadata_model::brace::parse_row(bytes)?;
     let items = list
@@ -6984,9 +6989,8 @@ fn parse_parent_configuration_list(bytes: &[u8]) -> Result<Vec<(String, String)>
                 .ok_or_else(|| anyhow!("the parent configuration has no name"))?;
             Ok(vec![(uuid.to_ascii_lowercase(), name.to_string())])
         }
-        more => bail!(
-            "{more} parent configurations are listed; where the entry after the first starts is not on record"
-        ),
+        more => crate::mssql_dump::multiple_parent_configurations(std::str::from_utf8(bytes)?)
+            .with_context(|| format!("invalid or ambiguous supplier records in a list of {more} parent configurations")),
     }
 }
 
@@ -7473,8 +7477,12 @@ fn prepare_form_body_row(
         (None, false)
     };
     let descriptor_adopted = crate::extension::build::form_descriptor_adopted(descriptor)?;
+    let mut form_xml = form_xml;
     let imports = match warnings {
-        Some(FormWarnings::Bootstrap(warnings)) => {
+        Some(FormWarnings::Bootstrap(mut warnings)) => {
+            if let Some(xml) = warnings.localized(&form_path, &form_xml) {
+                form_xml = std::borrow::Cow::Owned(xml);
+            }
             warnings.form(&form_path, &form_xml, descriptor_adopted);
             None
         }
@@ -12745,6 +12753,7 @@ mod tests {
                 Some(super::FormWarnings::Bootstrap(
                     super::empty_stage::BootstrapWarnings {
                         root: &root,
+                        fresh_import: false,
                         issues: &mut issues,
                     },
                 )),
@@ -15585,6 +15594,62 @@ mod tests {
     }
 
     #[test]
+    fn bootstrap_and_import_keep_the_optional_queue_manager_module() -> anyhow::Result<()> {
+        let root = crate::test_scratch::TestScratch::new("queue-module");
+        let metadata = root.join("Queues/Jobs.xml");
+        let relative = "Queues/Jobs/Ext/ManagerModule.bsl";
+        let module = root.join(relative);
+        let xml = br#"<MetaDataObject version="2.22"><Queue uuid="aaaaaaaa-aaaa-4aaa-aaaa-aaaaaaaaaaaa"><Properties><Name>Jobs</Name></Properties></Queue></MetaDataObject>"#;
+        fs::create_dir_all(module.parent().unwrap())?;
+        fs::write(&metadata, xml)?;
+        let properties = super::parse_simple_metadata_xml_properties(xml)?;
+        let axes = super::mssql_compile_axes_from_metadata_xml(xml)?;
+        let expected = format!("{}.1", properties.uuid);
+
+        for text in [
+            None,
+            Some(b"\xef\xbb\xbf".as_slice()),
+            Some(b"// queue\r\n".as_slice()),
+        ] {
+            if let Some(bytes) = text {
+                fs::write(&module, bytes)?;
+            }
+            let source = MetadataSourceContext::new(root.to_path_buf());
+            let planned = super::metadata_body_bootstrap_rows(
+                &root,
+                &source,
+                &metadata,
+                xml,
+                &properties,
+                "Queues/Jobs",
+            )?;
+            let rows = super::prepare_metadata_body_rows(
+                &test_sql(),
+                "",
+                &metadata,
+                xml,
+                &properties,
+                Some(&source),
+                &axes,
+                None,
+            )?;
+            let Some(bytes) = text else {
+                assert!(planned.is_empty() && rows.is_empty());
+                continue;
+            };
+            assert_eq!(planned.len(), 1);
+            assert_eq!(planned[0].config_file_name, expected);
+            assert_eq!(planned[0].source_path, relative);
+            assert!(!planned[0].current_staging_fetches_base_blob);
+            assert_eq!(rows.len(), 1);
+            assert_eq!(rows[0].body_id, expected);
+            assert_eq!(rows[0].path, module);
+            assert_eq!(module_blob_text_sha256(&rows[0].blob)?, hex_sha256(bytes));
+        }
+        Ok(())
+    }
+
+    #[test]
     fn packs_recalculation_record_set_module_under_its_own_uuid() {
         let root =
             std::env::temp_dir().join(format!("ibcmd-recalculation-{}", uuid::Uuid::new_v4()));
@@ -15994,6 +16059,8 @@ mod tests {
             ("2.20", false),
             ("2.21", true),
             ("2.21", false),
+            ("2.22", true),
+            ("2.22", false),
         ] {
             let xml = format!(
                 r#"<MetaDataObject version="{version}"><CommonTemplate uuid="{id}"><Properties>
@@ -16084,6 +16151,62 @@ mod tests {
     }
 
     #[test]
+    fn active_document_bootstrap_skips_only_absent_bodies_on_85() {
+        let root = std::env::temp_dir().join(format!("ibcmd-rs-active-{}", uuid::Uuid::new_v4()));
+        let _scratch = crate::test_scratch::TestScratch::adopt(&root);
+        let sql = crate::sql::SqlExec::detached(super::BASE_FREE_MISSING_ROW);
+        let id = "dddddddd-dddd-4ddd-dddd-dddddddddddd";
+        for (kind, folder) in [
+            ("CommonTemplate", "CommonTemplates"),
+            ("Template", "Catalogs/Items/Templates"),
+        ] {
+            for version in ["2.21", "2.22"] {
+                let tree = root.join(version);
+                let source = MetadataSourceContext::new(tree.clone());
+                let path = tree.join(folder).join("Sample.xml");
+                let xml = format!(
+                    r#"<MetaDataObject version="{version}"><{kind} uuid="{id}"><Properties>
+                    <Name>Sample</Name><TemplateType>ActiveDocument</TemplateType>
+                    </Properties></{kind}></MetaDataObject>"#
+                );
+                fs::create_dir_all(path.parent().unwrap()).unwrap();
+                fs::write(&path, &xml).unwrap();
+                let properties = test_simple_metadata_properties(kind, id, "Sample");
+                let axes = super::mssql_compile_axes_from_metadata_xml(xml.as_bytes()).unwrap();
+                let stage = || {
+                    super::prepare_template_body_row(
+                        &sql,
+                        "missing-database",
+                        &path,
+                        xml.as_bytes(),
+                        &properties,
+                        Some(&source),
+                        &axes,
+                    )
+                };
+                let inspect = || {
+                    super::template_bootstrap_rows(
+                        &tree,
+                        &source,
+                        &path,
+                        xml.as_bytes(),
+                        &properties,
+                        &format!("{kind}.Sample"),
+                    )
+                    .unwrap()
+                };
+                assert!(stage().unwrap().is_empty());
+                assert!(inspect().is_empty());
+                let ext = path.with_extension("").join("Ext");
+                fs::create_dir_all(&ext).unwrap();
+                fs::write(ext.join("Template.bin"), b"opaque").unwrap();
+                assert!(stage().is_err());
+                assert_eq!(inspect()[0].generation, "requires_base_blob");
+            }
+        }
+    }
+
+    #[test]
     fn active_document_only_stages_the_declaration_when_no_body_exists() {
         let root = std::env::temp_dir().join(format!("ibcmd-rs-active-{}", uuid::Uuid::new_v4()));
         let _scratch = crate::test_scratch::TestScratch::adopt(&root);
@@ -16160,6 +16283,7 @@ mod tests {
                     xml.as_bytes(),
                     "ActiveDocument",
                     Some(&source),
+                    true,
                 )
                 .unwrap()
             };
@@ -16167,9 +16291,10 @@ mod tests {
             assert!(
                 !super::is_bodyless_active_document(
                     &path,
-                    xml.replace("2.20", "2.21").as_bytes(),
+                    xml.replace("2.20", "2.23").as_bytes(),
                     "ActiveDocument",
                     None,
+                    true,
                 )
                 .unwrap()
             );
@@ -18086,6 +18211,27 @@ mod tests {
     }
 
     #[test]
+    fn supplier_import_rejects_ambiguous_or_incomplete_records() {
+        let a = "11111111-1111-4111-8111-111111111111";
+        let b = "22222222-2222-4222-8222-222222222222";
+        for (id, name, count) in [
+            (a, "Second", 0),
+            (b, "FIRST", 0),
+            (b, "../Other", 0),
+            (b, "Second", 1),
+        ] {
+            let list = format!(
+                r#"{{6,0,2,{a},0,{b},"1","A","First",0,{id},0,{a},"2","B","{name}",{count}}}"#
+            );
+            let error = super::parse_parent_configuration_list(list.as_bytes()).unwrap_err();
+            assert!(
+                error.to_string().contains("invalid or ambiguous supplier"),
+                "{error}"
+            );
+        }
+    }
+
+    #[test]
     fn prepares_parent_configurations_without_fetching_base_blob() {
         let root = std::env::temp_dir().join(format!(
             "ibcmd-rs-parent-configurations-no-fetch-{}",
@@ -18708,7 +18854,7 @@ mod tests {
         .unwrap();
         fs::write(
             ext.join("StandaloneConfigurationContent.bin"),
-            br#"<StandaloneContent/>"#,
+            br#"<StandaloneContent version="2.21"/>"#,
         )
         .unwrap();
 
@@ -18743,8 +18889,8 @@ mod tests {
         let _scratch = crate::test_scratch::TestScratch::adopt(&root);
         let body_path = root.join("Ext").join("StandaloneConfigurationContent.bin");
         fs::create_dir_all(body_path.parent().unwrap()).unwrap();
-        // What the exporter writes for a record with no sections beyond the
-        // used list: it ends on a line break.
+        // Even an empty document ending on a line break gets the platform's
+        // full exchange defaults when imported from XML.
         let body = b"\xef\xbb\xbf<?xml version=\"1.0\" encoding=\"UTF-8\"?>\r\n<StandaloneContent xmlns=\"http://v8.1c.ru/8.3/xcf/extrnprops\" xmlns:xs=\"http://www.w3.org/2001/XMLSchema\" xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\" version=\"2.20\">\r\n</StandaloneContent>\r\n";
         fs::write(&body_path, body).unwrap();
         let properties = test_simple_metadata_properties(
@@ -18769,7 +18915,9 @@ mod tests {
         assert_eq!(rows[0].path, body_path);
         assert_eq!(
             raw_deflated_plain_sha256(&rows[0].blob).unwrap(),
-            hex_sha256(b"\xef\xbb\xbf{2,0}")
+            hex_sha256(
+                b"\xef\xbb\xbf{2,0,0,0,00000000-0000-0000-0000-000000000000,1,300,1000,0,0}"
+            )
         );
     }
 

@@ -57,9 +57,11 @@ pub mod form;
 pub mod form_commands;
 pub mod form_events;
 pub mod form_v85_rules;
+pub mod form_v85_slots;
 pub mod form_xml_order;
 pub mod functional_option;
 pub mod functional_options_parameter;
+pub mod generated_types;
 pub mod http_service;
 pub mod information_register;
 pub mod integration_service;
@@ -799,6 +801,7 @@ pub enum ValueKind {
         expected_kind: Option<&'static str>,
     },
     DesignTimeRefList {
+        /// Single class name or a pipe-separated set of allowed classes.
         expected_kind: Option<&'static str>,
     },
     /// Reference list whose empty form omits the count atom (`{0}` instead of `{0,0}`).

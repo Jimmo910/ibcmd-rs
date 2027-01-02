@@ -149,6 +149,200 @@ fn subsystem(profile: ProfileId, members: &[&str]) -> Result<ConfigRow> {
     subsystem_with_children(profile, members, Vec::new())
 }
 
+fn processor_with_form(id: &str, name: &str, form: &str) -> Result<ConfigRow> {
+    use ibcmd_format_schema::data_processor::FORMS_COLLECTION_CLASS;
+    let text = format!(
+        r#"{{1,{{17,{{1,{{1,0,{id}}},"{name}",{{0}},"",0,0}}}},1,{{{FORMS_COLLECTION_CLASS},1,{form}}}}}"#
+    );
+    Ok(descriptor_row(id.into(), &parse_row(text.as_bytes())?))
+}
+
+fn managed_form(id: &str, name: &str) -> Result<ConfigRow> {
+    use ibcmd_format_schema::basic_form::USE_PURPOSE_CLASS;
+    let header = format!(r#"{{1,{{0,0,{id}}},"{name}",{{0}},"",0,0}}"#);
+    let purposes = format!(r##"{{1,{{"#",{USE_PURPOSE_CLASS},2}}}}"##);
+    let text = format!("{{1,{{0,{{12,{header},0,1,{purposes}}}}},0}}");
+    Ok(descriptor_row(id.into(), &parse_row(text.as_bytes())?))
+}
+
+#[test]
+fn saved_form_uses_the_unchanged_current_owner() -> Result<()> {
+    let version = InfobaseConfigSourceVersion::V2_20;
+    let saved = vec![
+        configuration(version, &[("DataProcessor", "Work", OTHER)])?,
+        managed_form(LIVE, "Edit")?,
+    ];
+    let current = vec![
+        configuration(
+            version,
+            &[("DataProcessor", "Work", OTHER), ("Role", "Old", GONE)],
+        )?,
+        processor_with_form(OTHER, "Work", LIVE)?,
+        managed_form(LIVE, "Old")?,
+    ];
+    let rows = saved_index_rows(current, saved);
+    let (audit, inputs) = audit_for_model(&rows, true);
+    let plan = ModelPlan::from_inputs(&rows, &audit.rows, version, false, inputs);
+    let orphans = OrphanDescriptors::from_plan(Some(&plan), &audit.rows, None);
+    assert!(!orphans.contains_row(LIVE));
+    let body = format!("{LIVE}.0");
+    assert!(!orphans.contains_row(&body));
+    assert_eq!(plan.kind_of(LIVE), Some("Form"));
+    assert_eq!(plan.kind_of(GONE), None);
+    let forms = build_complete_form_source_reference_index(&audit.rows);
+    assert_eq!(
+        forms[LIVE].relative_path,
+        Path::new("DataProcessors/Work/Forms/Edit.xml")
+    );
+    let files = BTreeSet::from([body.as_str()]);
+    let assets = form_body_asset_paths(&forms, &files, &declared_form_types(&audit.rows));
+    assert_eq!(
+        assets[&body].primary_path,
+        Path::new("DataProcessors/Work/Forms/Edit/Ext/Form.xml")
+    );
+    assert_eq!(
+        form_module_body_paths(&forms, &files)[&body],
+        Path::new("DataProcessors/Work/Forms/Edit/Ext/Form/Module.bsl")
+    );
+    Ok(())
+}
+
+#[test]
+fn stored_catalog_removed_from_the_roster_exports_as_a_uuid() -> Result<()> {
+    for (version, profile) in DIALECTS {
+        let rows = vec![
+            configuration(version, &[("Subsystem", "Root", SUBSYSTEM)])?,
+            subsystem(profile, &[CATALOG])?,
+            catalog_row(profile, &object(Kind::Catalog, profile, CATALOG, "Items")?)?,
+        ];
+        let out = TestScratch::new("removed-catalog");
+        dump_full_rows(&out, rows, version)?;
+        let xml = std::fs::read_to_string(out.join("Subsystems/Root.xml"))?;
+        assert!(xml.contains(&raw_member(CATALOG)), "{xml}");
+        assert!(!out.join("Catalogs/Items.xml").exists());
+    }
+    Ok(())
+}
+
+#[test]
+fn uncertain_ownership_keeps_legacy_catalog_names_and_types() -> Result<()> {
+    let (version, profile) = DIALECTS[0];
+    let rows = [
+        configuration(version, &[("DataProcessor", "Missing", OTHER)])?,
+        catalog_row(profile, &object(Kind::Catalog, profile, CATALOG, "Items")?)?,
+    ];
+    let (audit, inputs) = audit_for_model(&rows, true);
+    let plan = ModelPlan::from_inputs(&rows, &audit.rows, version, false, inputs);
+    let orphans = OrphanDescriptors::from_plan(Some(&plan), &audit.rows, None);
+    assert!(orphans.uncertainty_for(CATALOG).is_some());
+    let sources = eds_export::SourceRows::new(&audit.rows, None).with_orphans(&orphans);
+    let objects = build_metadata_object_reference_indexes_with_children(
+        &sources,
+        &child_references_by_row(&audit.rows),
+        &plan.inputs,
+        None,
+    );
+    assert_eq!(objects.references[CATALOG], "Catalog.Items");
+    let types = build_source_type_indexes(&sources, |_| {});
+    assert_eq!(
+        types.references,
+        build_metadata_type_index_from_texts(&audit.rows)
+    );
+    Ok(())
+}
+
+#[test]
+fn unreadable_owner_or_list_keeps_unresolved_descriptors_live() -> Result<()> {
+    use ibcmd_format_schema::data_processor::FORMS_COLLECTION_CLASS;
+    let version = InfobaseConfigSourceVersion::V2_20;
+    let root = configuration(version, &[("DataProcessor", "Work", OTHER)])?;
+    let form = managed_form(LIVE, "Edit")?;
+    let malformed = format!(
+        r#"{{1,{{17,{{1,{{1,0,{OTHER}}},"Work",{{0}},"",0,0}}}},1,{{{FORMS_COLLECTION_CLASS},2,{LIVE}}}}}"#
+    );
+    let oversized = malformed.replace(",2,", &format!(",{},", usize::MAX));
+    let empty_member = malformed.replace(&format!(",2,{LIVE}"), ",0,");
+    for owner in [
+        None,
+        Some(binary_row(OTHER, vec![0xff])),
+        Some(binary_row(
+            OTHER,
+            ibcmd_module_blob::deflate_raw(empty_member.as_bytes())?,
+        )),
+        Some(descriptor_row(
+            OTHER.into(),
+            &parse_row(malformed.as_bytes())?,
+        )),
+        Some(descriptor_row(
+            OTHER.into(),
+            &parse_row(oversized.as_bytes())?,
+        )),
+    ] {
+        let mut rows = vec![root.clone(), form.clone()];
+        rows.extend(owner);
+        let (audit, inputs) = audit_for_model(&rows, true);
+        let plan = ModelPlan::from_inputs(&rows, &audit.rows, version, false, inputs);
+        assert!(plan.has_root() && plan.kind_of(LIVE).is_none());
+        let orphans = OrphanDescriptors::from_plan(Some(&plan), &audit.rows, None);
+        assert!(!orphans.contains_row(LIVE));
+        let body = format!("{LIVE}.0");
+        assert!(!orphans.contains_row(&body));
+        let cause = orphans.uncertainty_for(&body).expect("unreadable owner");
+        assert!(cause.contains(OTHER), "{cause}");
+        assert_eq!(orphans.uncertainty_for(OTHER), None);
+    }
+    Ok(())
+}
+
+#[test]
+fn detached_owners_cannot_claim_live_nested_paths() -> Result<()> {
+    let (version, profile) = DIALECTS[0];
+    let nested = |id: &str, name: &str, children: Vec<String>| -> Result<ConfigRow> {
+        let mut object = IrObject::new(Kind::Subsystem, id);
+        object.set(F_NAME, IrValue::Str(name.into()));
+        object.child_uuids = children;
+        let tree = encode_subsystem_row(&object, profile, &MapResolver::default())?;
+        Ok(descriptor_row(id.into(), &tree))
+    };
+    let rows = [
+        configuration(
+            version,
+            &[
+                ("Subsystem", "Root", SUBSYSTEM),
+                ("DataProcessor", "Work", OTHER),
+            ],
+        )?,
+        subsystem_with_children(profile, &[], vec![ATTRIBUTE.into()])?,
+        nested(GONE, "Removed", vec![ATTRIBUTE.into()])?,
+        nested(ATTRIBUTE, "Nested", vec![])?,
+        processor_with_form(OTHER, "Work", LIVE)?,
+        processor_with_form(COMMON, "Old", LIVE)?,
+        managed_form(LIVE, "Edit")?,
+    ];
+    let (audit, inputs) = audit_for_model(&rows, true);
+    let plan = ModelPlan::from_inputs(&rows, &audit.rows, version, false, inputs);
+    let orphans = OrphanDescriptors::from_plan(Some(&plan), &audit.rows, None);
+    assert!(orphans.contains_row(GONE) && orphans.contains_row(COMMON));
+    let sources = eds_export::SourceRows::new(&audit.rows, None).with_orphans(&orphans);
+    let subsystems = build_subsystem_refs_for_rows(&sources);
+    assert_eq!(
+        subsystems[ATTRIBUTE].relative_path,
+        Path::new("Subsystems/Root/Subsystems/Nested.xml")
+    );
+    let owners = build_body_owner_source_index_for_rows(&sources, &subsystems);
+    assert_eq!(
+        owners[ATTRIBUTE].object_path,
+        Path::new("Subsystems/Root/Subsystems/Nested")
+    );
+    let forms = build_form_refs_for_rows(&sources);
+    assert_eq!(
+        forms[LIVE].relative_path,
+        Path::new("DataProcessors/Work/Forms/Edit.xml")
+    );
+    assert!(form_owner_diagnostics(&sources, None).is_empty());
+    Ok(())
+}
+
 fn subsystem_with_children(
     profile: ProfileId,
     members: &[&str],
@@ -719,6 +913,33 @@ fn missing_characteristic_sources_detach_even_named_fields() -> Result<()> {
 }
 
 #[test]
+fn configuration_stores_content_but_exports_an_empty_list_in_its_own_edition() -> Result<()> {
+    for (version, _) in DIALECTS {
+        let members = [("Constant", "A", CONSTANT)];
+        let links = r#"<Content><xr:Item xsi:type="xr:MDObjectRef">Constant.A</xr:Item></Content>"#;
+        let linked = configuration_with_properties(version, &members, links)?;
+        let empty = configuration_with_properties(version, &members, "<Content/>")?;
+        let mut context = ExportContext {
+            names: NameIndex::default(),
+            version: version.as_str().into(),
+            compat: Compat(8, 3, 27),
+        };
+        context.names.insert_name(CONSTANT, "Constant.A");
+        let linked = raw_row_text(&linked)?;
+        let empty = raw_row_text(&empty)?;
+        assert_ne!(linked, empty);
+        let exported = export_descriptor("Configuration", &linked, &context)?;
+        assert!(exported.contains("<Content/>"));
+        assert!(exported.contains("<Constant>A</Constant>"));
+        assert_eq!(
+            exported,
+            export_descriptor("Configuration", &empty, &context)?
+        );
+    }
+    Ok(())
+}
+
+#[test]
 fn configuration_projects_absent_roles_dictionaries_and_defaults() -> Result<()> {
     for (version, _) in DIALECTS {
         let roles = raw_member(GONE);
@@ -759,6 +980,18 @@ fn configuration_projects_absent_roles_dictionaries_and_defaults() -> Result<()>
             "AdditionalFullTextSearchDictionaries",
             "CommonTemplate.Dictionary",
         );
+        context.names.set_name(OTHER, "Constant.Dictionary");
+        let constant = export_descriptor("Configuration", &bytes, &context)?;
+        assert!(constant.contains(">Constant.Dictionary</xr:Item>"));
+        let named = configuration_with_properties(
+            version,
+            &[("Constant", "Dictionary", OTHER)],
+            "<AdditionalFullTextSearchDictionaries><xr:Item xsi:type=\"xr:MDObjectRef\">Constant.Dictionary</xr:Item></AdditionalFullTextSearchDictionaries>",
+        )?;
+        let xml = export_descriptor("Configuration", &raw_row_text(&named)?, &context)?;
+        assert!(xml.contains(">Constant.Dictionary</xr:Item>"));
+        context.names.set_name(OTHER, "Catalog.Unrelated");
+        assert!(export_descriptor("Configuration", &bytes, &context).is_err());
         let out = TestScratch::new("configuration-defaults");
         dump_full_rows(&out, vec![root], version)?;
         let xml = std::fs::read_to_string(out.join("Configuration.xml"))?;
@@ -1948,6 +2181,250 @@ fn asset_row(owner: &str, suffix: &str, text: &str) -> Result<ConfigRow> {
     ))
 }
 
+const MODERN_FORM_BODY: &str = r#"{4,{59,0,0,0,0,1,0,0,00000000-0000-0000-0000-000000000000,1,{1,0},1,0,1,1,1,0,1,0,{0,1,0},{0},1,{22,{-1,02023637-7868-4a5f-8576-835a76e0c9ba},0,0,0,9,"Bar",{1,0},{1,0},0,1,0,0,0,2,2,{4,4,{0},4},{8,3,0,1,100},{0,0,0},1,{1,0,1,0},0,1,0,0,0,3,3,0},0,"","",0,1,"",0,0,0,0,0,0,3,3,0,1,0,100,1,1,0,0,0,{59,0},1,{1,0},{4,0,{0},"",-1,-1,1,0,""},0,0,3,0,2,4,0,0,2,0},"",{4,0,0,0},{0,0},{0,0},{0,0},{0,0},0,0}"#;
+
+fn dump_form_archive(
+    out: &Path,
+    rows: Vec<ConfigRow>,
+    version: InfobaseConfigSourceVersion,
+) -> Result<DumpedTable> {
+    dump_table_rows_with_options_mode(
+        out,
+        false,
+        "Config",
+        rows,
+        false,
+        false,
+        true,
+        true,
+        version,
+        RootMetadataInventoryScope::Full,
+        SourceAssetCompletenessScope::Full,
+        false,
+        false,
+        true,
+        SourceOrigin::FullCf,
+    )
+}
+
+#[test]
+fn only_unclaimed_modern_form_bodies_are_skipped_in_a_full_222_archive() -> Result<()> {
+    let _engine = ibcmd_cancel::engine();
+    let id = format!("{GONE}.0");
+    let version = InfobaseConfigSourceVersion::V2_22;
+    let out = TestScratch::new("detached-body");
+    let mut rows = vec![
+        configuration(version, &[])?,
+        asset_row(GONE, "0", MODERN_FORM_BODY)?,
+    ];
+    rows.extend(service_rows(version, &[ROOT, &id])?);
+    let stored = snapshot(&rows)?;
+    let dumped = dump_form_archive(&out, rows, version)?;
+    assert!(dumped.failed_rows.is_empty(), "{:?}", dumped.failed_rows);
+    let row = dumped.rows.iter().find(|row| row.file_name == id).unwrap();
+    assert_eq!(row.warning, Some(ORPHAN_DESCRIPTOR));
+    assert_eq!(
+        row.omission_identity.as_deref(),
+        Some("kind=Form name=detached form body")
+    );
+    let index = std::fs::read_to_string(out.join("ConfigDumpInfo.xml"))?;
+    assert!(index.contains(ROOT));
+    assert!(!index.contains(GONE));
+
+    let mut args = stream_args(&out.join("streamed"), version)?;
+    args.extract_module_text = true;
+    let report = dump_config_with(&args, stream_hooks(stored))?;
+    let warning = format!(
+        "{ORPHAN_DESCRIPTOR}: no source file written [id={id} kind=Form name=detached form body]"
+    );
+    assert!(report.warnings.contains(&warning), "{:?}", report.warnings);
+    let index = std::fs::read_to_string(args.output_dir.join("ConfigDumpInfo.xml"))?;
+    assert!(index.contains(ROOT));
+    assert!(!index.contains(GONE));
+    Ok(())
+}
+
+#[test]
+fn unproven_form_bodies_keep_their_inventory_errors() -> Result<()> {
+    let modern = InfobaseConfigSourceVersion::V2_22;
+    let id = format!("{GONE}.0");
+    let unknown = format!("ConfigDumpInfo entry {id} has unknown metadata owner {GONE}");
+    for (version, payload, companion, listed) in [
+        (modern, r#"{4,{59,0},"",{0}}"#, false, true),
+        (
+            InfobaseConfigSourceVersion::V2_21,
+            MODERN_FORM_BODY,
+            false,
+            true,
+        ),
+        (modern, MODERN_FORM_BODY, true, true),
+        (modern, MODERN_FORM_BODY, false, false),
+    ] {
+        let out = TestScratch::new("unproven-body");
+        let mut rows = vec![configuration(version, &[])?, asset_row(GONE, "0", payload)?];
+        let second = format!("{GONE}.1");
+        let mut names = vec![ROOT];
+        if listed {
+            names.push(&id);
+        }
+        if companion {
+            names.push(&second);
+            rows.push(asset_row(GONE, "1", "{0}")?);
+        }
+        rows.extend(service_rows(version, &names)?);
+        let dumped = dump_form_archive(&out, rows, version)?;
+        let row = dumped.rows.iter().find(|row| row.file_name == id).unwrap();
+        assert_ne!(row.warning, Some(ORPHAN_DESCRIPTOR));
+        let [failure] = dumped.failed_rows.as_slice() else {
+            panic!(
+                "expected one inventory failure, got {:?}",
+                dumped.failed_rows
+            );
+        };
+        assert_eq!(failure.file_name, "versions");
+        let expected = if listed {
+            unknown.clone()
+        } else {
+            format!("inventory mismatch: missing versions [{id}]")
+        };
+        assert!(failure.message.contains(&expected), "{}", failure.message);
+        assert!(!out.join("ConfigDumpInfo.xml").exists());
+    }
+    Ok(())
+}
+
+// Isolate the ownership decision from errors that rendering an incomplete
+// descriptor tree could produce. The same inventory has one unclaimed body.
+fn assert_declared_bodies(mut rows: Vec<ConfigRow>, declarations: &[(&str, &str)]) -> Result<()> {
+    let version = InfobaseConfigSourceVersion::V2_22;
+    for id in declarations.iter().map(|&(id, _)| id).chain([GONE]) {
+        rows.push(asset_row(id, "0", MODERN_FORM_BODY)?);
+    }
+    let names = rows.iter().map(|row| row.file_name.clone()).collect();
+    let (audit, inputs) = audit_for_model(&rows, true);
+    let plan = ModelPlan::from_rows(&rows, &audit.rows, version, true, inputs, Some(&names));
+    plan.verify_ownership(&audit.rows)?;
+    for &(id, kind) in declarations {
+        assert_eq!(plan.kind_of(id), Some(kind), "{id}");
+    }
+    let orphans = OrphanDescriptors::from_plan(Some(&plan), &audit.rows, None);
+    let candidates = orphans.detached_form_candidates(&plan, &audit.rows, &names, |_, _| false);
+    let id = format!("{GONE}.0");
+    assert_eq!(candidates, BTreeMap::from([(id.as_str(), GONE)]));
+    Ok(())
+}
+
+fn declare_form(tree: &mut Brace, class: &str, id: &str) {
+    let collection = tree
+        .as_list_mut()
+        .unwrap()
+        .iter_mut()
+        .find(|node| {
+            node.as_list()
+                .and_then(|list| list.first())
+                .and_then(Brace::as_atom)
+                == Some(class)
+        })
+        .expect("missing form collection");
+    *collection = Brace::List(vec![Brace::uuid(class), Brace::num(1), Brace::uuid(id)]);
+}
+
+#[test]
+fn root_and_nested_form_declarations_protect_bodies_without_descriptors() -> Result<()> {
+    let (version, profile) = DIALECTS[2];
+    let root = configuration(
+        version,
+        &[
+            ("CommonForm", "Panel", COMMON),
+            ("Catalog", "Items", CATALOG),
+        ],
+    )?;
+    let catalog = object(Kind::Catalog, profile, CATALOG, "Items")?;
+    let mut tree = parse_row(&raw_row_text(&catalog_row(profile, &catalog)?)?)?;
+    declare_form(
+        &mut tree,
+        ibcmd_format_schema::basic_form::CATALOG_FORM_CLASS,
+        LIVE,
+    );
+    assert_declared_bodies(
+        vec![root, descriptor_row(CATALOG.into(), &tree)],
+        &[(COMMON, "CommonForm"), (LIVE, "Form")],
+    )
+}
+
+#[test]
+fn external_table_cube_and_dimension_form_declarations_protect_their_bodies() -> Result<()> {
+    use ibcmd_schema::external_data_source_children as eds;
+    let version = InfobaseConfigSourceVersion::V2_22;
+    let root = parse_row(include_bytes!(
+        "../../../../../tests/fixtures/eds-matrix/root.txt"
+    ))?;
+    let source = object_names("ExternalDataSource", &root)?;
+    let mut rows = vec![
+        configuration(
+            version,
+            &[(
+                "ExternalDataSource",
+                source.full_name.split_once('.').unwrap().1,
+                &source.uuid,
+            )],
+        )?,
+        descriptor_row(source.uuid, &root),
+    ];
+    for (class, id, bytes) in [
+        (
+            eds::TABLE_FORMS_COLLECTION,
+            ATTRIBUTE,
+            include_bytes!("../../../../../tests/fixtures/eds-matrix/table.txt").as_slice(),
+        ),
+        (
+            eds::CUBE_FORMS_COLLECTION,
+            OTHER,
+            include_bytes!("../../../../../tests/fixtures/eds-matrix/cube.txt").as_slice(),
+        ),
+        (
+            eds::DIMENSION_TABLE_FORMS_COLLECTION,
+            LIVE,
+            include_bytes!("../../../../../tests/fixtures/eds-matrix/dimension.txt").as_slice(),
+        ),
+    ] {
+        let mut tree = parse_row(bytes)?;
+        declare_form(&mut tree, class, id);
+        let (owner, _) =
+            ibcmd_metadata_model::metadata_model::export::names::own_header(&tree).unwrap();
+        rows.push(descriptor_row(owner, &tree));
+    }
+    assert_declared_bodies(
+        rows,
+        &[(ATTRIBUTE, "Form"), (OTHER, "Form"), (LIVE, "Form")],
+    )
+}
+
+#[test]
+fn unreadable_owner_blocks_detached_body_classification() -> Result<()> {
+    let version = InfobaseConfigSourceVersion::V2_22;
+    let rows = vec![
+        configuration(version, &[("Catalog", "Items", CATALOG)])?,
+        binary_row(CATALOG, vec![0xff]),
+        asset_row(GONE, "0", MODERN_FORM_BODY)?,
+    ];
+    let names = rows.iter().map(|row| row.file_name.clone()).collect();
+    let (audit, inputs) = audit_for_model(&rows, true);
+    let plan = ModelPlan::from_rows(&rows, &audit.rows, version, true, inputs, Some(&names));
+    let error = plan.verify_ownership(&audit.rows).unwrap_err();
+    assert_eq!(
+        error.to_string(),
+        format!("missing or unreadable owner {CATALOG}")
+    );
+    let orphans = OrphanDescriptors::from_plan(Some(&plan), &audit.rows, None);
+    assert!(
+        orphans
+            .detached_form_candidates(&plan, &audit.rows, &names, |_, _| false)
+            .is_empty()
+    );
+    Ok(())
+}
+
 // The stored row proves the target exists but supplies no name. Both
 // exporters must reject the asset before publishing even Configuration.xml.
 fn assert_asset_refusal(
@@ -1983,21 +2460,98 @@ fn assert_asset_refusal(
 }
 
 #[test]
+fn interface_and_home_page_resolve_only_listed_descriptors() -> Result<()> {
+    use ibcmd_ir::brace_codec::{encode_common_command_row, encode_role_row};
+    use ibcmd_metadata_model::metadata_model::brace::serialize;
+
+    let _engine = ibcmd_cancel::engine();
+    let (version, profile) = DIALECTS[0];
+    let resolver = MapResolver::default();
+    let mut command = object(Kind::CommonCommand, profile, COMMON, "Launch")?;
+    command.set(
+        ibcmd_format_schema::common_command::F_GROUP,
+        IrValue::Ref(String::new()),
+    );
+    let command = encode_common_command_row(&command, profile, &resolver)?;
+    let role = encode_role_row(
+        &object(Kind::Role, profile, OTHER, "User")?,
+        profile,
+        &resolver,
+    )?;
+    let visibility = format!(r#"{{0,{{0,{{"B",1}},1,{OTHER},{{"B",0}}}}}}"#);
+    let interface = format!("{{7,1,1,{{0,{COMMON}}},{visibility},0,0,1,1,{ATTRIBUTE},0,0}}");
+    let home = format!("{{1,2,1,{{0,{{0,{GONE}}},10,{visibility}}},0,2}}");
+    for listed in [true, false] {
+        let mut members = vec![("Subsystem", "Root", SUBSYSTEM)];
+        if listed {
+            members.extend([
+                ("CommonCommand", "Launch", COMMON),
+                ("Role", "User", OTHER),
+                ("Subsystem", "Sales", ATTRIBUTE),
+            ]);
+        }
+        let tree = configuration_tree(version, version, &members, "", false)?;
+        let owner = parse_configuration_header_uuid(&serialize(&tree))
+            .context("missing configuration interface owner")?;
+        let rows = vec![
+            descriptor_row(ROOT.into(), &tree),
+            subsystem(profile, &[])?,
+            other_subsystem(profile, "Sales")?,
+            descriptor_row(COMMON.into(), &command),
+            descriptor_row(OTHER.into(), &role),
+            asset_row(&owner, "a", &interface)?,
+            asset_row(&owner, "8", &home)?,
+        ];
+        let out = TestScratch::new("interface-roster");
+        dump_full_rows(&out, rows, version)?;
+        let xml = std::fs::read_to_string(out.join("Ext/CommandInterface.xml"))?;
+        let page = std::fs::read_to_string(out.join("Ext/HomePageWorkArea.xml"))?;
+        let command_name = if listed {
+            "CommonCommand.Launch".to_owned()
+        } else {
+            format!("0:{COMMON}")
+        };
+        let subsystem_name = if listed { "Subsystem.Sales" } else { ATTRIBUTE };
+        let role_name = if listed { "Role.User" } else { OTHER };
+        assert!(
+            xml.contains(&format!(r#"<Command name="{command_name}">"#)),
+            "{xml}"
+        );
+        assert!(
+            xml.contains(&format!("<Subsystem>{subsystem_name}</Subsystem>")),
+            "{xml}"
+        );
+        for document in [xml, page] {
+            assert!(
+                document.contains(&format!(r#"<xr:Value name="{role_name}">false</xr:Value>"#)),
+                "{document}"
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn interface_visibility_and_placement_preserve_absent_command_ids() -> Result<()> {
     let _engine = ibcmd_cancel::engine();
     use ibcmd_metadata_blob::pack_command_interface_blob_from_xml_base_free as pack;
+    use ibcmd_metadata_model::metadata_model::brace::serialize;
     let group = "1af6d528-0b86-4fba-ab95-bd7475db03ba";
     let body = format!(
         r#"{{7,1,1,{{0,{GONE}}},{{0,{{0,{{"B",1}},0}}}},1,1,{{0,{OTHER}}},{group},1,0,0,0,0}}"#
     );
     for (version, profile) in DIALECTS {
+        let members = [("Subsystem", "Root", SUBSYSTEM)];
+        let tree = configuration_tree(version, version, &members, "", false)?;
+        let owner = parse_configuration_header_uuid(&serialize(&tree))
+            .context("missing configuration interface owner")?;
         let mut rows = vec![
-            configuration(version, &[("Subsystem", "Root", SUBSYSTEM)])?,
+            descriptor_row(ROOT.into(), &tree),
             subsystem(profile, &[])?,
             asset_row(SUBSYSTEM, "1", &body)?,
         ];
         assert_asset_refusal(rows.clone(), version, "CommandInterface.xml")?;
-        rows.push(asset_row(LIVE, "9", &body)?);
+        rows.push(asset_row(&owner, "9", &body)?);
         let out = TestScratch::new("interface-commands");
         dump_full_rows(&out, rows, version)?;
         let xml = std::fs::read_to_string(out.join("Subsystems/Root/Ext/CommandInterface.xml"))?;
@@ -2704,11 +3258,7 @@ fn overwrite_names_the_saved_row_that_changed_after_preflight() -> Result<()> {
     Ok(())
 }
 
-fn assert_saved_stream_refuses(
-    descriptors: &Snapshot,
-    version: InfobaseConfigSourceVersion,
-    out: &Path,
-) {
+fn sql_descriptors(descriptors: &Snapshot) -> (Vec<crate::sql::SqlRow>, Vec<crate::sql::SqlRow>) {
     use crate::sql::{SqlRow, SqlValue};
     let mut headers = Vec::new();
     let mut metadata = Vec::new();
@@ -2728,6 +3278,254 @@ fn assert_saved_stream_refuses(
             values,
         });
     }
+    (headers, metadata)
+}
+
+fn export_with_saved_descriptors(
+    out: &Path,
+    version: InfobaseConfigSourceVersion,
+    current: &Snapshot,
+    saved: &Snapshot,
+) -> Result<MssqlDumpConfigReport> {
+    let mut args = stream_args(out, version)?;
+    args.database = "Example".into();
+    args.include_config_save = true;
+    let mut replies = Vec::new();
+    for table in [current, saved] {
+        let (headers, metadata) = sql_descriptors(table);
+        replies.extend([headers, metadata.clone(), metadata]);
+    }
+    let (sql, _) = fetch::activation_capture_tests::capture(replies);
+    dump_config_with_sql(&args, Some(sql))
+}
+
+fn other_subsystem(profile: ProfileId, name: &str) -> Result<ConfigRow> {
+    let mut object = IrObject::new(Kind::Subsystem, ATTRIBUTE);
+    object.set(F_NAME, IrValue::Str(name.into()));
+    let tree = encode_subsystem_row(&object, profile, &MapResolver::default())?;
+    Ok(descriptor_row(ATTRIBUTE.into(), &tree))
+}
+
+#[test]
+fn saved_reference_to_a_removed_current_descriptor_uses_its_uuid() -> Result<()> {
+    let _engine = ibcmd_cancel::engine();
+    let out = TestScratch::new("saved-reference");
+    let (version, profile) = DIALECTS[0];
+    let current = snapshot(&[
+        configuration(
+            version,
+            &[
+                ("Subsystem", "Root", SUBSYSTEM),
+                ("Subsystem", "Old", ATTRIBUTE),
+            ],
+        )?,
+        subsystem(profile, &[])?,
+        other_subsystem(profile, "Old")?,
+    ])?;
+    let saved = snapshot(&[
+        configuration(version, &[("Subsystem", "Root", SUBSYSTEM)])?,
+        subsystem(profile, &[ATTRIBUTE])?,
+    ])?;
+    export_with_saved_descriptors(&out, version, &current, &saved)?;
+    let xml = std::fs::read_to_string(out.join("Subsystems/Root.xml"))?;
+    assert!(xml.contains(&raw_member(ATTRIBUTE)), "{xml}");
+    Ok(())
+}
+
+fn detached_catalog(profile: ProfileId) -> Result<ConfigRow> {
+    let mut owner = object(Kind::Catalog, profile, OTHER, "Targets")?;
+    owner.set_generated_type("Ref", TYPE, LIVE);
+    let mut attribute = object(Kind::CatalogAttribute, profile, GONE, "OldField")?;
+    attribute.set(
+        basic_feature::F_TYPE,
+        IrValue::TypePattern(parse_row(br#"{"Pattern",{"N",10,0,0}}"#)?),
+    );
+    owner.children.push(attribute);
+    let tree = encode_db_object_row(
+        &owner,
+        db_wire_spec(Kind::Catalog).unwrap(),
+        profile,
+        DbWriteCompat::Modern8_3_27,
+        &MapResolver::default(),
+    )?;
+    Ok(descriptor_row(OTHER.into(), &tree))
+}
+
+#[test]
+fn saved_filter_and_subsystem_keep_detached_type_and_attribute_ids() -> Result<()> {
+    use ibcmd_format_schema::filter_criterion;
+    use ibcmd_ir::brace_codec::encode_filter_criterion_row;
+
+    let _engine = ibcmd_cancel::engine();
+    let (version, profile) = DIALECTS[0];
+    let current = snapshot(&[
+        configuration(version, &[("Subsystem", "Root", SUBSYSTEM)])?,
+        subsystem(profile, &[])?,
+        detached_catalog(profile)?,
+    ])?;
+    let mut filter = object(Kind::FilterCriterion, profile, COMMON, "Search")?;
+    let pattern = format!(r##"{{"Pattern",{{"#",{TYPE}}}}}"##);
+    filter.set(
+        filter_criterion::F_TYPE,
+        IrValue::TypePattern(parse_row(pattern.as_bytes())?),
+    );
+    let tree = encode_filter_criterion_row(&filter, profile, &MapResolver::default())?;
+    let saved = snapshot(&[
+        configuration(
+            version,
+            &[
+                ("Subsystem", "Root", SUBSYSTEM),
+                ("FilterCriterion", "Search", COMMON),
+            ],
+        )?,
+        subsystem(profile, &[GONE])?,
+        descriptor_row(COMMON.into(), &tree),
+    ])?;
+    let out = TestScratch::new("saved-member-ids");
+    export_with_saved_descriptors(&out, version, &current, &saved)?;
+    let xml = std::fs::read_to_string(out.join("FilterCriteria/Search.xml"))?;
+    assert!(
+        xml.contains(&format!("<v8:TypeId>{TYPE}</v8:TypeId>")),
+        "{xml}"
+    );
+    let xml = std::fs::read_to_string(out.join("Subsystems/Root.xml"))?;
+    assert!(xml.contains(&raw_member(GONE)), "{xml}");
+    Ok(())
+}
+
+fn merged_catalog_model(
+    version: InfobaseConfigSourceVersion,
+    rows: &[ConfigRow],
+) -> Result<ModelExport> {
+    let (audit, inputs) = audit_for_model(rows, true);
+    let plan = ModelPlan::from_inputs(rows, &audit.rows, version, false, inputs);
+    let orphans = OrphanDescriptors::from_plan(Some(&plan), &audit.rows, None);
+    assert!(orphans.contains_row(OTHER));
+    let legacy = LegacyNames {
+        include_config_save: true,
+        orphans: &orphans,
+        object_refs: &BTreeMap::new(),
+        type_index: &BTreeMap::new(),
+        form_refs: &BTreeMap::new(),
+        template_refs: &BTreeMap::new(),
+    };
+    ModelExport::build(plan, rows, &audit.rows, &[], Some(&legacy), None, None)
+}
+
+#[test]
+fn incomplete_live_name_pass_cannot_prove_detached_members_absent() -> Result<()> {
+    let (version, profile) = DIALECTS[0];
+    // A missing leaf does not invalidate ownership of the stored descriptors.
+    let rows = [
+        configuration(version, &[("Role", "Missing", COMMON)])?,
+        detached_catalog(profile)?,
+    ];
+    let model = merged_catalog_model(version, &rows)?;
+    let names = model.names();
+    assert_eq!(names.absent_object(OTHER), Some(true));
+    assert_eq!(names.absent_object(GONE), None);
+    assert!(!names.absent_type(TYPE));
+    Ok(())
+}
+
+#[test]
+fn merged_roster_proves_only_decoded_detached_members() -> Result<()> {
+    let (version, profile) = DIALECTS[0];
+    let items = catalog(profile, TYPE, NIL)?;
+    let current = vec![
+        configuration(version, &[("Catalog", "Targets", OTHER)])?,
+        detached_catalog(profile)?,
+    ];
+    let saved = vec![
+        configuration(version, &[("Catalog", "Items", CATALOG)])?,
+        items.clone(),
+    ];
+    let rows = saved_index_rows(current, saved);
+    let model = merged_catalog_model(version, &rows)?;
+    let names = model.names();
+    assert!(names.absent_type(TYPE));
+    assert_eq!(names.absent_object(GONE), Some(true));
+    assert!(!names.absent_type(OTHER));
+    assert!(!names.absent_type(GONE));
+    assert!(!names.absent_type(LIVE));
+    assert!(names.known_object(ATTRIBUTE));
+    let mut shared = names.clone();
+    shared.insert_name(GONE, "Catalog.Items.Attribute.Shared");
+    shared.insert_type(TYPE, "CatalogRef.Items");
+    assert_eq!(shared.absent_object(GONE), Some(false));
+    assert!(!shared.absent_type(TYPE));
+
+    let texts = build_metadata_text_rows(&rows);
+    let row = texts.iter().find(|row| row.file_name == CATALOG).unwrap();
+    let exported = model.export_row(row, &items.binary_bytes()?).unwrap()?;
+    let xml = String::from_utf8(exported.xml)?;
+    assert_catalog_pairs(
+        &xml,
+        profile,
+        &DescriptorContext::standalone(version.as_str()),
+        TYPE,
+        NIL,
+    )?;
+    let out = TestScratch::new("full-member-ids");
+    dump_full_rows(&out, rows, version)?;
+    assert_eq!(
+        xml,
+        std::fs::read_to_string(out.join("Catalogs/Items.xml"))?
+    );
+    Ok(())
+}
+
+#[test]
+fn include_config_save_warns_for_each_skipped_descriptor_without_a_checkpoint() -> Result<()> {
+    let _engine = ibcmd_cancel::engine();
+    let out = TestScratch::new("saved-orphans");
+    let (version, profile) = DIALECTS[0];
+    let root = configuration(version, &[("Subsystem", "Root", SUBSYSTEM)])?;
+    let current = snapshot(&[
+        root.clone(),
+        subsystem(profile, &[])?,
+        other_subsystem(profile, "Old")?,
+    ])?;
+    let saved = snapshot(&[root, other_subsystem(profile, "Removed")?])?;
+    let report = export_with_saved_descriptors(&out, version, &current, &saved)?;
+    assert_eq!(
+        report.warnings,
+        ["Old", "Removed"].map(|name| format!(
+            "orphan_descriptor: no source file written [id={ATTRIBUTE} kind=Subsystem name=Subsystem.{name}]"
+        ))
+    );
+    assert!(out.join("Subsystems/Root.xml").is_file());
+    assert!(!out.join("Subsystems/Old.xml").exists());
+    assert!(!out.join("Subsystems/Removed.xml").exists());
+    assert!(!out.join("ConfigDumpInfo.xml").exists());
+    Ok(())
+}
+
+#[test]
+fn saved_stream_writes_a_renamed_child_below_its_current_parent() -> Result<()> {
+    let _engine = ibcmd_cancel::engine();
+    let out = TestScratch::new("saved-child");
+    let (version, profile) = DIALECTS[0];
+    let root = configuration(version, &[("Subsystem", "Root", SUBSYSTEM)])?;
+    let current = snapshot(&[
+        root.clone(),
+        subsystem_with_children(profile, &[], vec![ATTRIBUTE.into()])?,
+        other_subsystem(profile, "Old")?,
+    ])?;
+    let saved = snapshot(&[root, other_subsystem(profile, "New")?])?;
+    let report = export_with_saved_descriptors(&out, version, &current, &saved)?;
+    assert_eq!(report.tables[1].rows, saved.len());
+    assert_eq!(report.tables[1].metadata_xml_rows, saved.len());
+    assert!(out.join("Subsystems/Root/Subsystems/New.xml").is_file());
+    Ok(())
+}
+
+fn assert_saved_stream_refuses(
+    descriptors: &Snapshot,
+    version: InfobaseConfigSourceVersion,
+    out: &Path,
+) {
+    let (headers, metadata) = sql_descriptors(descriptors);
     // Every subsequent predefined-body query on ConfigSave returns no rows.
     let (sql, calls) =
         fetch::activation_capture_tests::capture(vec![headers, metadata, vec![], vec![], vec![]]);
@@ -2744,6 +3542,7 @@ fn assert_saved_stream_refuses(
         "Example",
         &BTreeSet::new(),
         plan,
+        None,
         out,
         false,
         false,
