@@ -171,10 +171,7 @@ fn a_context_on_a_held_tree_answers_with_the_trees_own_bytes_and_errors() {
     assert_eq!(format!("{error:#}"), expected.to_string());
 }
 
-#[test]
-fn held_form_resolves_external_roles_and_rejects_unverified_visibility_changes() -> Result<()> {
-    let fixture = Fixture::new();
-    let role = "aaaaaaaa-aaaa-4aaa-aaaa-aaaaaaaaaaaa";
+fn grid_additions() -> String {
     let mut additions = String::new();
     for (id, kind, mode) in [
         (5, "SearchString", "SearchStringRepresentation"),
@@ -191,6 +188,48 @@ fn held_form_resolves_external_roles_and_rejects_unverified_visibility_changes()
             id + 2
         ));
     }
+    additions
+}
+
+#[test]
+fn stored_table_events_follow_the_comparison_xml_version() -> Result<()> {
+    // As in the native form_events dumps, the table needs a data path.
+    // An unbound table keeps these UUIDs even in 2.21.
+    let selected = "147fd867-8f22-4463-939d-4b48c5860c89";
+    let hover = "c676f87f-6c33-4dba-aad8-0526726d1bcf";
+    let additions = grid_additions();
+    let xml = format!(
+        r#"<Form xmlns="http://v8.1c.ru/8.3/xcf/logform" xmlns:v8="http://v8.1c.ru/8.1/data/core" version="2.20">
+        <AutoCommandBar name="Bar" id="-1"/><ChildItems><Table name="Grid" id="1">
+        <DataPath>Rows</DataPath>
+        <ContextMenu name="Menu" id="2"/><AutoCommandBar name="Actions" id="3"/>
+        <ExtendedTooltip name="Tip" id="4"/>{additions}
+        <Events><Event name="{selected}">SelectRows</Event><Event name="{hover}">Hover</Event></Events>
+        </Table></ChildItems><Attributes><Attribute name="Rows" id="1">
+        <Type><v8:Type>v8:ValueTable</v8:Type></Type></Attribute></Attributes></Form>"#
+    );
+    let table =
+        ibcmd_form_writer::pack_native_form_body_blob_through(xml.as_bytes(), None, None, None)?;
+    for modern in [false, true] {
+        let bytes = crate::mssql_dump::extract_import_form_xml(&table.blob, modern, false)?;
+        let exported = std::str::from_utf8(&bytes)?;
+        for (uuid, name, handler) in [
+            (selected, "OnSelectedRowsSetChange", "SelectRows"),
+            (hover, "OnHover", "Hover"),
+        ] {
+            let key = if modern { name } else { uuid };
+            let event = format!(r#"<Event name="{key}">{handler}</Event>"#);
+            assert!(exported.contains(&event), "missing {event} in {exported}");
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn held_form_resolves_external_roles_and_rejects_unverified_visibility_changes() -> Result<()> {
+    let fixture = Fixture::new();
+    let role = "aaaaaaaa-aaaa-4aaa-aaaa-aaaaaaaaaaaa";
+    let additions = grid_additions();
     let role_form = |name: &str| {
         format!(
             r#"<Form xmlns="http://v8.1c.ru/8.3/xcf/logform" xmlns:xr="http://v8.1c.ru/8.3/xcf/readable" version="2.20">
@@ -201,24 +240,6 @@ fn held_form_resolves_external_roles_and_rejects_unverified_visibility_changes()
         )
     };
     let xml = role_form(role);
-    let events = xml.replace(
-        "<ContextMenu name=\"Menu\"",
-        r#"<Events><Event name="OnHover">Hover</Event><Event name="OnSelectedRowsSetChange">SelectRows</Event></Events><ContextMenu name="Menu""#,
-    );
-    let table =
-        ibcmd_form_writer::pack_native_form_body_blob_through(events.as_bytes(), None, None, None)?;
-    let crate::mssql_dump::ImportFormReadback::Xml(modern) =
-        crate::mssql_dump::extract_import_form_xml(&table.blob, true, false)?
-    else {
-        anyhow::bail!("table events require no object names");
-    };
-    let modern = std::str::from_utf8(&modern)?;
-    for name in ["OnHover", "OnSelectedRowsSetChange"] {
-        assert!(
-            modern.contains(&format!(r#"<Event name="{name}""#)),
-            "{name}"
-        );
-    }
     let named = role_form("Role.Missing");
     fixture.write("CommonForms/Item/Ext/Form.xml", named.as_bytes());
     let descriptor = br#"<MetaDataObject version="2.20"><CommonForm uuid="bbbbbbbb-0000-4000-8000-000000000001"><Properties><Name>Item</Name><FormType>Managed</FormType></Properties></CommonForm></MetaDataObject>"#;
@@ -370,7 +391,7 @@ fn stage_field_with_warnings(
     })
 }
 
-const FIELD_INPUTS: [(&str, &str, &str, &str, &str); 9] = [
+const FIELD_INPUTS: [(&str, &str, &str, &str, &str); 10] = [
     (
         "2.20",
         "Object",
@@ -391,6 +412,13 @@ const FIELD_INPUTS: [(&str, &str, &str, &str, &str); 9] = [
         "cfg:CatalogObject.Entry",
         "",
         "Catalogs/Entry.xml",
+    ),
+    (
+        "2.20",
+        "Object.Target.Code",
+        "cfg:CatalogObject.Entry",
+        "",
+        "DefinedTypes/TargetType.xml",
     ),
     (
         "2.21",
@@ -436,6 +464,50 @@ const FIELD_INPUTS: [(&str, &str, &str, &str, &str); 9] = [
     ),
 ];
 
+fn chart_form(xml: &str, color: &str) -> String {
+    let settings = include_str!("../../tests/fixtures/native-evidence/8.3.27.2214/form-chart-series-count/native/zero-series-settings.xml")
+        .replace("<d4p1:bkgColor>#FFFFFF", &format!("<d4p1:bkgColor>{color}"));
+    xml.replace("<Form ", r#"<Form xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xmlns:d5p1="http://v8.1c.ru/8.2/data/chart" xmlns:v8ui="http://v8.1c.ru/8.1/data/ui" xmlns:style="http://v8.1c.ru/8.1/data/ui/style" "#)
+        .replace("</Attribute>", &format!("{settings}</Attribute>"))
+}
+
+#[test]
+fn chart_build_uses_platform_color_only_when_configuration_style_is_absent() -> Result<()> {
+    let fixture = Fixture::new();
+    fixture.write("CommonForms/Item.xml", FIELD_DESCRIPTOR);
+    let field = field_form("2.20", "Object", "d5p1:Chart", "");
+    let request = chart_form(&field, "style:FieldBackColor");
+    fixture.write("CommonForms/Item/Ext/Form.xml", request.as_bytes());
+    let build = || {
+        ibcmd_form_writer::pack_native_form_body_blob_through(
+            request.as_bytes(),
+            None,
+            Some(&fixture.source()),
+            None,
+        )
+    };
+    let body = |blob: &[u8]| -> Result<String> {
+        Ok(String::from_utf8(crate::module_blob::inflate_raw(blob)?)?.replace("\r\n", ""))
+    };
+    assert!(body(&build()?.blob)?.contains("{3,3,{-10}}"));
+    let stored = ibcmd_form_writer::pack_native_form_body_blob_through(
+        chart_form(&field, "#FFFFFF").as_bytes(),
+        None,
+        None,
+        None,
+    )?;
+    let row = stage_field(&fixture, &stored.blob, Some(&fixture.source()))?;
+    assert!(body(&row)?.contains("{3,3,{-10}}"));
+
+    let file = "StyleItems/FieldBackColor.xml";
+    fixture.write(file, br#"<MetaDataObject><StyleItem uuid="aaaaaaaa-aaaa-4aaa-aaaa-aaaaaaaaaaaa"><Properties><Name>FieldBackColor</Name></Properties></StyleItem></MetaDataObject>"#);
+    assert!(body(&build()?.blob)?.contains("{3,3,{0,aaaaaaaa-aaaa-4aaa-aaaa-aaaaaaaaaaaa}}"));
+    fixture.write(file, b"<");
+    let error = build().err().context("accepted a damaged style")?;
+    assert!(!error.is::<ibcmd_form_writer::MissingFormInput>());
+    Ok(())
+}
+
 fn field_request(
     fixture: &Fixture,
     version: &str,
@@ -446,16 +518,25 @@ fn field_request(
 ) -> String {
     let xml = field_form(version, path, ty, property);
     match file {
+        "DefinedTypes/TargetType.xml" => {
+            fixture.write(
+                "Catalogs/Entry.xml",
+                br#"<MetaDataObject xmlns:v8="http://v8.1c.ru/8.1/data/core"
+                xmlns:cfg="http://v8.1c.ru/8.1/data/enterprise/current-config">
+                <Catalog uuid="aaaaaaaa-aaaa-4aaa-aaaa-aaaaaaaaaaaa">
+                <InternalInfo><GeneratedType name="CatalogObject.Entry"><TypeId>cccccccc-cccc-4ccc-cccc-cccccccccccc</TypeId></GeneratedType></InternalInfo>
+                <Properties><Name>Entry</Name></Properties><ChildObjects>
+                <Attribute uuid="bbbbbbbb-bbbb-4bbb-bbbb-bbbbbbbbbbbb"><Properties><Name>Target</Name>
+                <Type><v8:Type>cfg:DefinedType.TargetType</v8:Type></Type></Properties></Attribute>
+                </ChildObjects></Catalog></MetaDataObject>"#,
+            );
+            xml
+        }
         "AccountingRegisters/Totals.xml" => {
             fixture.write("Documents/Entry.xml", br#"<MetaDataObject><Document uuid="aaaaaaaa-aaaa-4aaa-aaaa-aaaaaaaaaaaa"><Properties><Name>Entry</Name></Properties></Document></MetaDataObject>"#);
             xml
         }
-        "StyleItems/ChartInk.xml" => {
-            let settings = include_str!("../../tests/fixtures/native-evidence/8.3.27.2214/form-chart-series-count/native/zero-series-settings.xml")
-                .replace("<d4p1:ttlColor>#FFFFFF", "<d4p1:ttlColor>style:ChartInk");
-            xml.replace("<Form ", r#"<Form xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xmlns:d5p1="http://v8.1c.ru/8.2/data/chart" xmlns:v8ui="http://v8.1c.ru/8.1/data/ui" xmlns:style="http://v8.1c.ru/8.1/data/ui/style" "#)
-                .replace("</Attribute>", &format!("{settings}</Attribute>"))
-        }
+        "StyleItems/ChartInk.xml" => chart_form(&xml, "style:ChartInk"),
         "CommandGroups/Actions.xml" => {
             fixture.write("CommonCommands/Run.xml", br#"<MetaDataObject><CommonCommand uuid="aaaaaaaa-aaaa-4aaa-aaaa-aaaaaaaaaaaa"><Properties><Name>Run</Name></Properties></CommonCommand></MetaDataObject>"#);
             xml.replace("</Form>", r#"<CommandInterface><NavigationPanel><Item><Command>CommonCommand.Run</Command>
@@ -570,7 +651,78 @@ fn missing_input_survives_the_writer_but_damage_and_unknown_members_do_not() -> 
 }
 
 #[test]
-fn stored_list_without_style_names_warns_but_a_broken_reference_refuses() -> Result<()> {
+fn stored_empty_choice_ref_requires_names_only_for_verification() -> Result<()> {
+    let fixture = Fixture::new();
+    fixture.write("CommonForms/Item.xml", FIELD_DESCRIPTOR);
+    let original = field_form(
+        "2.20",
+        "Object",
+        "xs:string",
+        r#"<ChoiceParameters xmlns:app="http://v8.1c.ru/8.2/managed-application/core" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance">
+        <app:item name="Filter.State"><app:value xsi:type="FormChoiceListDesTimeValue">
+        <Presentation/><Value xsi:type="xr:DesignTimeRef">Catalog.State.EmptyRef</Value>
+        </app:value></app:item></ChoiceParameters>"#,
+    );
+    let request = original.replace(
+        "<ContextMenu",
+        r#"<UserVisible><xr:Common>true</xr:Common><xr:Value name="Role.Missing">false</xr:Value></UserVisible><ContextMenu"#,
+    );
+    fixture.write("CommonForms/Item/Ext/Form.xml", request.as_bytes());
+    let module = b"// edited";
+    fixture.write("CommonForms/Item/Ext/Form/Module.bsl", module);
+    let mut source = fixture.source();
+    source.set_external_references(
+        [(
+            "CatalogRef.State".into(),
+            "aaaaaaaa-aaaa-4aaa-aaaa-aaaaaaaaaaaa".into(),
+        )]
+        .into(),
+        Default::default(),
+    );
+    let stored = ibcmd_form_writer::pack_native_form_body_blob_through(
+        original.as_bytes(),
+        None,
+        Some(&source),
+        None,
+    )?;
+    let _ = ibcmd_form_writer::form_body_base_free_blockers_with_resolver(
+        request.as_bytes(),
+        true,
+        0,
+        true,
+    )?;
+    let previous = ibcmd_form_writer::pack_form_body_blob_from_form_xml_through(
+        &stored.blob,
+        request.as_bytes(),
+        Some(module),
+        Some(&source),
+        None,
+    )?;
+    let forms = FormImports::new(&fixture.0);
+    let stage = |forms: &FormImports| {
+        stage_field_with_warnings(&fixture, &stored.blob, Some(&source), Some(forms))
+    };
+    assert_eq!(stage(&forms)?, previous.blob);
+    let warning = forms.warnings_for(|_| true).join("\n");
+    for expected in [
+        "Missing.xml",
+        "could not compare:",
+        "OpaqueChoiceParameters",
+    ] {
+        assert!(warning.contains(expected), "{warning}");
+    }
+    let mut forms = FormImports::new(&fixture.0);
+    forms.staged_readback = Some(Default::default());
+    assert_eq!(stage(&forms)?, previous.blob);
+    let warning = forms.warnings_for(|_| true).join("\n");
+    assert!(warning.contains("Missing.xml") && !warning.contains("could not compare"));
+    let deferred = forms.staged_readback.unwrap().into_inner().unwrap();
+    assert!(deferred["CommonForms/Item/Ext/Form.xml"].contains("Missing.xml"));
+    Ok(())
+}
+
+#[test]
+fn stored_list_readback_failures_warn_after_a_successful_edit() -> Result<()> {
     let fixture = Fixture::new();
     fixture.write("CommonForms/Item.xml", FIELD_DESCRIPTOR);
     let original = field_form("2.20", "Object", "xs:string", "")
@@ -643,10 +795,24 @@ fn stored_list_without_style_names_warns_but_a_broken_reference_refuses() -> Res
         "// edited"
     );
     let warning = forms.warnings_for(|_| true).join("\n");
-    for expected in ["Missing.xml", "could not compare", id] {
+    for expected in [
+        "Missing.xml",
+        "could not compare: cannot export stored Form.xml",
+    ] {
         assert!(warning.contains(expected), "{warning}");
     }
-    assert!(stage_field(&fixture, &row("broken")?, Some(&source)).is_err());
+    let broken = row("broken")?;
+    let forms = FormImports::new(&fixture.0);
+    let staged = stage_field_with_warnings(&fixture, &broken, Some(&source), Some(&forms))?;
+    assert_eq!(
+        crate::module_blob::parse_form_body_blob(&staged)?.module_text,
+        "// edited"
+    );
+    let warning = forms.warnings_for(|_| true).join("\n");
+    assert!(
+        warning.contains("could not compare: cannot export stored Form.xml"),
+        "{warning}"
+    );
     Ok(())
 }
 
@@ -916,11 +1082,7 @@ fn sql_adopted_form_resolves_main_bindings_and_rebuilds_the_snapshot() -> Result
         declarations.as_bytes(),
     )?;
     if snapshot {
-        let crate::mssql_dump::ImportFormReadback::Xml(xml) =
-            crate::mssql_dump::extract_import_form_xml(&stored.blob, false, true)?
-        else {
-            anyhow::bail!("the stored base form needs no list references");
-        };
+        let xml = crate::mssql_dump::extract_import_form_xml(&stored.blob, false, true)?;
         let xml = std::str::from_utf8(&xml)?;
         assert!(xml.contains("<BaseForm") && xml.contains("InheritedBar"));
     }

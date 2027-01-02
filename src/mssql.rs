@@ -121,8 +121,9 @@ mod stage_guard;
 pub(crate) use override_stage::deleted_row as stage_deleted_row;
 pub(crate) use stage_guard::{
     GuardRequest, StageKind, TreeFiles, external_form_equal, handler_warning, merge_form_warnings,
-    projected_form_matches, strict_import_content_equal, strict_source_content_equal,
-    verify_staged_state, verify_staged_state_locked, wanted as stage_guard_wanted,
+    projected_form_matches, stored_form_details, strict_import_content_equal,
+    strict_source_content_equal, verify_staged_state, verify_staged_state_locked,
+    wanted as stage_guard_wanted,
 };
 mod stage_timing;
 
@@ -7732,21 +7733,19 @@ fn prepare_form_body_row(
     .with_context(|| format!("{}: {refusal:#}", failure()))?;
     let mut detail = format!("retained stored layout: {refusal:#}");
     if !imports.is_some_and(|forms| forms.staged_readback.is_some()) {
-        use crate::mssql_dump::ImportFormReadback;
-        match crate::mssql_dump::extract_import_form_xml(
+        // With verification off, a successful range edit stands even if the
+        // single-row export or its comparison needs more context.
+        let comparison = crate::mssql_dump::extract_import_form_xml(
             &packed.blob,
             ibcmd_form_writer::form::load_8_5_1::is_xml_2_21_form(&form_xml),
             descriptor_adopted,
         )
-        .with_context(|| format!("{}: {detail}", failure()))?
-        {
-            ImportFormReadback::MissingName(reference) => {
-                detail.push_str(&format!(" -- could not compare: no name for {reference}"));
+        .and_then(|actual| ibcmd_form_writer::form_readback_without_names(&form_xml, &actual));
+        match comparison {
+            Err(error) => {
+                detail.push_str(&format!(" -- could not compare: {error:#}"));
             }
-            ImportFormReadback::Xml(actual) => {
-                let (differences, unchecked) =
-                    ibcmd_form_writer::form_readback_without_names(&form_xml, &actual)
-                        .with_context(|| format!("{}: {detail}", failure()))?;
+            Ok((differences, unchecked)) => {
                 if !differences.is_empty() {
                     detail.push_str(" -- Form.xml differs on readback: ");
                     detail.push_str(&differences.join(", "));
