@@ -141,6 +141,8 @@ pub use form_body::{
 };
 mod form_body_entry;
 mod form_extension;
+mod form_overlay;
+pub use form_overlay::rebuild_overlay_forms;
 #[doc(hidden)]
 pub use refs::constant_row_always_used;
 mod eds_export;
@@ -4432,6 +4434,46 @@ fn dump_table_rows_with_options_mode(
     generate_config_dump_info: bool,
     source: SourceOrigin<'_>,
 ) -> Result<DumpedTable> {
+    prepare_dump_rows(
+        output_dir,
+        replace_output,
+        table,
+        rows,
+        write_binary_rows,
+        inflate,
+        extract_module_text,
+        extract_metadata_xml,
+        source_version,
+        inventory_scope,
+        source_asset_scope,
+        continue_on_row_error,
+        collect_all_source_asset_diagnostics,
+        generate_config_dump_info,
+        source,
+        None,
+    )?
+    .context("missing export report")
+}
+
+#[allow(clippy::too_many_arguments)]
+fn prepare_dump_rows(
+    output_dir: &Path,
+    replace_output: bool,
+    table: &str,
+    mut rows: Vec<ConfigRow>,
+    write_binary_rows: bool,
+    inflate: bool,
+    extract_module_text: bool,
+    extract_metadata_xml: bool,
+    source_version: InfobaseConfigSourceVersion,
+    inventory_scope: RootMetadataInventoryScope,
+    source_asset_scope: SourceAssetCompletenessScope,
+    continue_on_row_error: bool,
+    collect_all_source_asset_diagnostics: bool,
+    generate_config_dump_info: bool,
+    source: SourceOrigin<'_>,
+    overlay: Option<&mut form_overlay::Batch<'_>>,
+) -> Result<Option<DumpedTable>> {
     let foreign = match source {
         SourceOrigin::External(refs) => Some(refs),
         _ => None,
@@ -4440,10 +4482,17 @@ fn dump_table_rows_with_options_mode(
         SourceOrigin::VerifiedCf(receipt) => Some(receipt),
         _ => None,
     };
-    let file_names_owned = rows
+    let mut file_names_owned = rows
         .iter()
         .map(|row| row.file_name.clone())
         .collect::<BTreeSet<_>>();
+    let overlay_inputs = if let Some(batch) = overlay.as_deref() {
+        let inputs = audit_for_model(&rows, extract_metadata_xml);
+        batch.add_predefined(&inputs.0.rows, &mut rows, &mut file_names_owned)?;
+        Some(inputs)
+    } else {
+        None
+    };
     let mut versions_blob = config_versions_blob(&rows)?;
     let check_archive = || {
         check_reference_inventory(
@@ -4473,7 +4522,9 @@ fn dump_table_rows_with_options_mode(
     } else {
         BTreeSet::new()
     };
-    let (mut metadata_audit, mut descriptor_inputs) = if extract_metadata_xml
+    let (mut metadata_audit, mut descriptor_inputs) = if let Some(inputs) = overlay_inputs {
+        inputs
+    } else if extract_metadata_xml
         || extract_module_text
         || needs_standalone_refs
         || needs_source_layout_refs
@@ -5132,7 +5183,9 @@ fn dump_table_rows_with_options_mode(
     } else {
         None
     };
-    if let Some(model) = &model_export {
+    if overlay.is_none()
+        && let Some(model) = &model_export
+    {
         if matches!(source, SourceOrigin::CfUpdate(_)) {
             model.validate_references_with(&file_names_owned, |error| {
                 error.context(FullCfExportRequired(
@@ -5153,7 +5206,10 @@ fn dump_table_rows_with_options_mode(
         || (extension::active().is_some()
             && inventory_scope == RootMetadataInventoryScope::Full
             && source_asset_scope == SourceAssetCompletenessScope::Full);
-    let output = OutputWriter::inline().with_existing_folder(output_dir);
+    let output = match overlay.as_deref() {
+        Some(batch) => batch.writer(),
+        None => OutputWriter::inline().with_existing_folder(output_dir),
+    };
     let output = if capture_source_receipt {
         output.recording_written()
     } else {
@@ -5232,6 +5288,11 @@ fn dump_table_rows_with_options_mode(
         template_font_scale: template_font_scale(source, metadata_texts, source_version),
         form_compatibility: form_compatibility_from_texts(metadata_texts, source_version),
     };
+    if let Some(batch) = overlay {
+        // Reuse the complete export indexes, before any filesystem operation.
+        batch.rebuild(&context, &rows)?;
+        return Ok(None);
+    }
     for row in &rows {
         if asset_files.contains(&row.file_name) {
             let bytes = match row.binary_bytes() {
@@ -5524,7 +5585,7 @@ fn dump_table_rows_with_options_mode(
         failure.message.push_str(&format!(" [id={id} {identity}]"));
     }
     let (_, written_paths) = output.finish_with_written()?;
-    Ok(DumpedTable {
+    Ok(Some(DumpedTable {
         skipped_warnings: Vec::new(),
         rows: manifests,
         failed_rows,
@@ -5543,7 +5604,7 @@ fn dump_table_rows_with_options_mode(
         written_source_paths: capture_source_receipt.then_some(written_paths),
         timings: MssqlDumpTimingReport::default(),
         incremental: None,
-    })
+    }))
 }
 
 fn read_native_inventory_versions(

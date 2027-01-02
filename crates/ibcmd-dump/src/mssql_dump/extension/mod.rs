@@ -624,7 +624,7 @@ impl ExtensionContext {
         }
     }
 
-    fn form_event_error(&self, row: &str) -> Option<String> {
+    pub(super) fn form_event_error(&self, row: &str) -> Option<String> {
         self.form_event_errors.lock().ok()?.get(row).cloned()
     }
 
@@ -2202,6 +2202,23 @@ pub fn validate_cfe_root_descriptor(packed: &[u8], root_name: &str) -> Result<()
         );
     }
     Ok(())
+}
+
+/// The same descriptor normalization as a full extension export, without
+/// retaining unrequested bodies or producing an extension source tree.
+pub(super) fn overlay_descriptors(rows: &mut BTreeMap<String, Vec<u8>>) -> Result<ExtensionGuard> {
+    let mut headers = Vec::new();
+    let mut root = None;
+    for bytes in rows.values_mut() {
+        if let Some(row) = normalize_row(bytes)? {
+            if row.is_root {
+                root = row.adopted.first().map(|header| header.uuid.clone());
+            }
+            headers.extend(row.adopted);
+            *bytes = row.packed;
+        }
+    }
+    activate(ExtensionContext::new(headers).with_root_header(root))
 }
 
 fn normalize_row(packed: &[u8]) -> Result<Option<NormalizedRow>> {

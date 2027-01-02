@@ -23,6 +23,8 @@ pub mod dynamic_list;
 mod embedded_spreadsheet;
 pub mod form_chart;
 pub mod form_planner;
+mod replace;
+pub use replace::{FormModule, replace_form_body, replace_form_module};
 
 /// The 2.21/2.22 (platform 8.5) route of the writer.
 pub mod form {
@@ -716,7 +718,7 @@ use ibcmd_form_schema::{
     FormRootItemReferenceSchema, FormRootPropertyBagSchema, FormRootVariantAppearanceSchema,
     FormRootVerticalAlign, FormRootVerticalAlignSchema, FormTableCurrentRowUse,
     FormTableHorizontalScrollBar, FormTableInitialListView, FormTablePropertyBagKey as TableBagKey,
-    FormTableSchema, FormTableSearchOnInput, FormTooltipRepresentation,
+    FormTableSchema, FormTableSearchOnInput, FormTableUseRestrictions, FormTooltipRepresentation,
     FormWarningOnEditRepresentation, encode_form_table_command_bar_location,
     form_text_document_context_menu_child_is_valid, form_tooltip_representation_schema,
     form_tooltip_representation_supports_xml_tag, normalize_form_table_command_bar_location_xml,
@@ -4283,7 +4285,8 @@ fn format_native_table_record(
     let mut bag = native_table_property_bag(item, items, data_paths.attributes)?;
     // On a fresh 8.5 service table its own handlers materialize the empty
     // picture path. A handler on the field or form does not.
-    if nested_in_field {
+    let target = items.get(&item.name);
+    if nested_in_field && target.is_none_or(|target| target.stored_restriction.is_none()) {
         use ibcmd_format_schema::form_v85_rules::ServiceTableDefaults;
         let defaults = if data_paths.fresh_modern && !item.events.is_empty() {
             ServiceTableDefaults::for_handler(direct_table_type(item, data_paths.attributes))
@@ -4307,7 +4310,6 @@ fn format_native_table_record(
 
     // `{<count>,<uuid>…}` in uuid order, the shape the form root's set takes,
     // with each name resolved among the table's own standard commands.
-    let target = items.get(&item.name);
     let dynamic_list = target.is_some_and(|target| target.dynamic_list);
     let main_table_kind = target.and_then(|target| target.main_table_kind.as_deref());
     let mut excluded = item
@@ -4389,7 +4391,7 @@ pub(crate) struct RootPatchDefaults {
     catalog_storage_values: [Option<String>; CATALOG_STORAGE_DEFAULTS.len()],
     report_values: Vec<(&'static str, String)>,
     stored_empty_bag: bool,
-    table_restrictions: BTreeMap<String, (String, &'static str)>,
+    table_restrictions: BTreeMap<String, stored_table::EmptyRestriction>,
     escaped_titles: BTreeMap<String, String>,
     stored_keys: Vec<String>,
 }
@@ -5354,26 +5356,27 @@ fn composer_path<'a>(path: &'a str, attributes: &[FormXmlAttribute]) -> Option<&
     None
 }
 
-fn empty_table_restrictions(
+fn table_restriction_kind(
     path: &str,
     items: &BTreeMap<String, NativeItemTarget>,
     attributes: &[FormXmlAttribute],
-) -> Option<(&'static str, String)> {
-    use ibcmd_form_schema::FormTableUseRestrictions as Restrictions;
-
-    let restrictions = if let Some(path) = path.strip_prefix("Items.") {
+) -> Option<FormTableUseRestrictions> {
+    if let Some(path) = path.strip_prefix("Items.") {
         let (name, field) = path.split_once(".CurrentData.")?;
         let parent = items.get(name)?;
         if parent.tag != FormTableSchema::XML_TAG {
             return None;
         }
         let owner = composer_path(parent.data_path.as_deref()?, attributes)?;
-        Restrictions::for_current_row(owner, field)?
+        FormTableUseRestrictions::for_current_row(owner, field)
     } else {
-        Restrictions::for_composer(composer_path(path, attributes)?)?
-    };
+        FormTableUseRestrictions::for_composer(composer_path(path, attributes)?)
+    }
+}
+
+fn empty_table_restrictions(restrictions: FormTableUseRestrictions) -> (&'static str, String) {
     let (key, kind, xml) = restrictions.empty_document();
-    Some((key, dynamic_list::document_field(kind, &xml)))
+    (key, dynamic_list::document_field(kind, &xml))
 }
 
 /// The keyed property bag of a `{55,…}` table record.
@@ -5413,6 +5416,12 @@ fn native_table_property_bag(
     // lists alone).
     let target = items.get(&item.name);
     let bound_to_list = target.is_some_and(|target| target.dynamic_list);
+    let stored = target.and_then(|target| target.stored_restriction);
+    let binding = || {
+        item.data_path
+            .as_deref()
+            .and_then(|path| table_restriction_kind(path, items, attributes))
+    };
     let table_defaults = target.and_then(|target| target.fresh_table_defaults);
     let dynamic_list = bound_to_list
         || item.auto_refresh_period.is_some()
@@ -5607,7 +5616,7 @@ fn native_table_property_bag(
                 TableBagKey::AllowGettingCurrentRowUrl.key(),
                 flag("AllowGettingCurrentRowURL", true),
             ));
-        } else {
+        } else if stored.is_none() {
             // An explicit settings presentation on a nested path omits
             // the string even with handlers. On a direct value table an
             // active standard command still materializes it.
@@ -5629,21 +5638,32 @@ fn native_table_property_bag(
                 }
                 None => false,
             };
-            let stored = target.and_then(|target| target.stored_restriction);
-            if (table_defaults == Some(true) || stored.is_some())
+            if table_defaults == Some(true)
                 && bag.is_empty()
                 && item.row_picture_data_path.is_none()
-                && let Some(path) = item.data_path.as_deref()
-                && let Some(restrictions) = empty_table_restrictions(path, items, attributes)
-                && stored.is_none_or(|key| key == restrictions.0)
+                && let Some(kind) = binding()
             {
-                bag.push(restrictions);
+                bag.push(empty_table_restrictions(kind));
             } else if !omit_picture {
                 bag.push((
                     TableBagKey::PicturePathString.key(),
                     r#"{"S",""}"#.to_owned(),
                 ));
             }
+        }
+    }
+    if let Some(stored) = stored {
+        // Only empty documents reach here. Prefer the new binding when known.
+        let kind = binding().unwrap_or(stored.kind);
+        bag.insert(0, empty_table_restrictions(kind));
+        let picture = TableBagKey::PicturePathString.key();
+        if stored.picture && !bag.iter().any(|(key, _)| *key == picture) {
+            // Only the current-row URL flag sorts after the picture path.
+            let position = bag
+                .iter()
+                .position(|(key, _)| *key == TableBagKey::AllowGettingCurrentRowUrl.key())
+                .unwrap_or(bag.len());
+            bag.insert(position, (picture, TableBagKey::EMPTY_STRING.to_owned()));
         }
     }
     Ok(bag)
@@ -5961,7 +5981,7 @@ struct NativeItemTarget {
     /// Only a fresh ordinary table derives storage defaults from its handlers,
     /// excluded commands and buttons that run a standard command on it.
     fresh_table_defaults: Option<bool>,
-    stored_restriction: Option<&'static str>,
+    stored_restriction: Option<stored_table::EmptyRestriction>,
     /// Whether the item is bound to an attribute of type `cfg:DynamicList`,
     /// which is what tells two uuids of the same command name apart.
     dynamic_list: bool,
@@ -9171,9 +9191,9 @@ fn format_native_form_body_with_bindings(
                 id: item.id.clone(),
                 stored_restriction: defaults
                     .table_restrictions
-                    .get(&item.name)
-                    .filter(|(id, _)| id == &item.id)
-                    .map(|(_, key)| *key),
+                    .get(&item.id)
+                    .filter(|_| item.tag == FormTableSchema::XML_TAG)
+                    .copied(),
                 fresh_table_defaults: (defaults.fresh_ordinary
                     && item.tag == FormTableSchema::XML_TAG)
                     .then_some(!item.events.is_empty() || !item.excluded_commands.is_empty()),
@@ -9342,7 +9362,7 @@ fn format_native_form_body_with_bindings(
         .collect::<Vec<_>>();
 
     let fresh_layout = defaults.fresh_ordinary;
-    let escaped_titles = std::mem::take(&mut defaults.escaped_titles);
+    let mut escaped_titles = std::mem::take(&mut defaults.escaped_titles);
     let projected_from_xml_2_22 = defaults.projected_from_xml_2_22;
     let one_slot_commands = defaults.one_slot_commands;
     if defaults.fresh_ordinary
@@ -9417,10 +9437,23 @@ fn format_native_form_body_with_bindings(
     let mut attributes = String::new();
     for attribute in &properties.attributes {
         let pattern = format_form_attribute_type_pattern(attribute, source)?;
-        let title = if let Some(stored) = escaped_titles.get(&attribute.id) {
-            let escaped = format_form_attribute_title(attribute, true);
-            if one_c_values_equal_ignoring_ws(stored, &escaped) {
-                escaped
+        let title = if let Some(stored) = escaped_titles.remove(&attribute.id) {
+            // A single title can mix literal characters and UTF-16 escapes.
+            let decoded =
+                ibcmd_form_body::form_body::parse_form_localized_strings_complete(&stored).ok_or(
+                    StoredFormRootAdmissionError("invalid escaped attribute title"),
+                )?;
+            if decoded.len() == attribute.title.len()
+                && decoded
+                    .iter()
+                    .zip(&attribute.title)
+                    .all(|((lang, text), value)| {
+                        lang == &value.lang
+                            && (text == &value.content
+                                || *text == ibcmd_1c_text::crlf_line_breaks(&value.content))
+                    })
+            {
+                stored
             } else {
                 format_form_attribute_title(attribute, false)
             }
@@ -20645,6 +20678,7 @@ fn patch_form_layout_table(
             }
         } else {
             if target == LayoutTarget::Stored {
+                stored_table::require_default_visibility(item)?;
                 if item.table_command_bar_location.is_some()
                     || item.scalars.contains_key(FormTableSchema::CHANGE_ROW_ORDER)
                 {
@@ -22531,34 +22565,6 @@ fn form_layout_field_warning_on_edit_representation_range(
     matches!(text[range.clone()].trim(), "0" | "1" | "2").then_some(range)
 }
 
-fn parse_form_layout_conditional_user_visible_common(value: &str) -> Option<bool> {
-    let value = value.trim();
-    let outer = scan_braced_fields(value, 0).ok()?;
-    if outer.len() != 2 || value[outer[0].clone()].trim() != "0" {
-        return None;
-    }
-    let condition_text = value[outer[1].clone()].trim();
-    let condition = scan_braced_fields(condition_text, 0).ok()?;
-    if condition.len() != 3
-        || condition_text[condition[0].clone()].trim() != "0"
-        || condition_text[condition[2].clone()].trim() != "0"
-    {
-        return None;
-    }
-    let typed_value_text = condition_text[condition[1].clone()].trim();
-    let typed_value = scan_braced_fields(typed_value_text, 0).ok()?;
-    if typed_value.len() != 2
-        || parse_1c_quoted_string(&typed_value_text[typed_value[0].clone()]).ok()? != "B"
-    {
-        return None;
-    }
-    match typed_value_text[typed_value[1].clone()].trim() {
-        "0" => Some(false),
-        "1" => Some(true),
-        _ => None,
-    }
-}
-
 fn patch_table_measured_properties(
     text: &str,
     fields: &[Range<usize>],
@@ -22806,13 +22812,9 @@ fn normalize_table_fields(
         if FormTableSchema::from_raw_layout(wrapper, "Table", &raw_fields).is_some() {
             None
         } else {
-            Some(FormConditionalTableSchema::from_raw_layout(
+            Some(ibcmd_form_body::form_body::form_conditional_table_schema(
                 wrapper,
-                raw_fields.len(),
-                raw_fields
-                    .get(5)
-                    .and_then(|field| parse_form_layout_conditional_user_visible_common(field)),
-                raw_fields.get(4).map(|field| field.trim()),
+                &raw_fields,
             )?)
         };
     if let Some(conditional) = conditional_schema {
@@ -29736,18 +29738,22 @@ mod tests {
         let xml = format!(
             r#"{FORM_XML_HEAD}<AutoCommandBar name="Bar" id="-1"/>
             <Attributes><Attribute name="Note" id="1">
-            <Title><v8:item><v8:lang>en</v8:lang><v8:content>A🚀,B</v8:content></v8:item></Title>
+            <Title><v8:item><v8:lang>en</v8:lang><v8:content>A🚀,B🚀</v8:content></v8:item></Title>
             <Type><v8:Type>xs:string</v8:Type></Type></Attribute></Attributes></Form>"#
         );
         let body = super::compile_native_form_body_through(xml.as_bytes(), None, None, None)?;
-        let escaped = r#"A"\d83d"\de80,B"#;
-        let literal = "A🚀,B";
+        let escaped = r#"A"\d83d"\de80,B"\d83d"\de80"#;
+        let literal = "A🚀,B🚀";
         let edit = xml.replace(
             "<AutoCommandBar",
             "<ReadOnly>true</ReadOnly><AutoCommandBar",
         );
-        for spelling in [escaped, literal] {
-            let stored = super::deflate_raw(body.replace(escaped, spelling).as_bytes())?;
+        assert!(body.contains(escaped));
+        let mixed = r#"A"\d83d"\de80,B🚀"#;
+        for spelling in [escaped, literal, mixed] {
+            let prior =
+                super::form::load_8_5_1::format_8_3_form_storage(&body.replace(escaped, spelling))?;
+            let stored = super::deflate_raw(prior.as_bytes())?;
             let patched = super::pack_native_form_body_blob_for_patch(
                 edit.as_bytes(),
                 None,
@@ -29756,7 +29762,19 @@ mod tests {
                 Some(&stored),
             )?;
             let raw = super::inflate_raw(&patched.blob)?;
-            assert!(std::str::from_utf8(&raw)?.contains(spelling));
+            let title = format!("{{1,1,\r\n{{\"en\",\"{spelling}\"}}\r\n}}");
+            assert!(prior.contains(&title));
+            assert!(std::str::from_utf8(&raw)?.contains(&title));
+
+            let renamed = super::pack_native_form_body_blob_for_patch(
+                edit.replace(literal, "Changed").as_bytes(),
+                None,
+                None,
+                None,
+                Some(&stored),
+            )?;
+            let raw = super::inflate_raw(&renamed.blob)?;
+            assert!(std::str::from_utf8(&raw)?.contains(r#"{"en","Changed"}"#));
         }
         Ok(())
     }

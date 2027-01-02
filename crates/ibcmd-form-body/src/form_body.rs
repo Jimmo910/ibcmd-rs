@@ -12364,7 +12364,8 @@ pub fn parse_form_localized_strings(field: &str) -> Vec<(String, String)> {
     parse_1c_synonyms(field)
 }
 
-pub(super) fn parse_form_localized_strings_complete(field: &str) -> Option<Vec<(String, String)>> {
+/// Decode a complete localized value, rejecting partial language/content pairs.
+pub fn parse_form_localized_strings_complete(field: &str) -> Option<Vec<(String, String)>> {
     let field = field.trim();
     (scan_1c_braced_value(field, 0)? == field.len()).then_some(())?;
     let fields = split_1c_braced_fields(field, 0)?;
@@ -23942,7 +23943,9 @@ pub fn form_conditional_group_schema(
     )
 }
 
-fn form_conditional_table_schema(
+/// Shared with the writer so role overrides shift the same table members.
+#[doc(hidden)]
+pub fn form_conditional_table_schema(
     wrapper: &str,
     fields: &[&str],
 ) -> Option<FormConditionalTableSchema> {
@@ -23950,9 +23953,11 @@ fn form_conditional_table_schema(
         wrapper,
         fields.len(),
         fields
-            .get(5)
+            .get(FormConditionalTableSchema::PREFIX_SLOT)
             .and_then(|field| parse_form_conditional_user_visible_common(field)),
-        fields.get(4).map(|field| field.trim()),
+        fields
+            .get(FormConditionalTableSchema::MARKER_SLOT)
+            .map(|field| field.trim()),
     )
 }
 
@@ -30342,6 +30347,18 @@ pub struct OverlayTableBindings {
 }
 
 impl OverlayTableBindings {
+    /// Compare the common flag and keep the overrides in export order, with
+    /// bare UUIDs even when the overlay has only a partial configuration.
+    pub fn visibility_roles(field: &str, common: bool) -> Option<Vec<(String, bool)>> {
+        if !crate::strict::valid_rights(field) {
+            return None;
+        }
+        match parse_form_rights_setting(field, &BTreeMap::new())? {
+            Some(rights) => (rights.common == common).then_some(rights.role_values),
+            None => common.then(Vec::new),
+        }
+    }
+
     pub fn from_body(body: &ParsedFormBodyBlob, names_by_id: &BTreeMap<&str, &str>) -> Self {
         let mut attributes = extract_form_body_attributes_with_dcs_type_index(
             &body.trailing,
