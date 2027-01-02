@@ -951,6 +951,51 @@ fn subsystem_owner_name(kind: &str, tree: &Brace, id: &str) -> Option<String> {
         .then_some(names.full_name)
 }
 
+fn bind_extension_names(index: &mut NameIndex, ext: &extension::ExtensionContext) {
+    index.set_raw_unresolved_refs(true);
+    for uuid in ext.inherited_tabular_line_lengths() {
+        index.insert_inherited_tabular_line_length(uuid);
+    }
+    if let Some(base) = ext.base_indexes() {
+        for key in base.object_refs.keys() {
+            if let Some((_, candidate)) = metadata_owner_value_reference_key_parts(key) {
+                index.insert_base_known_id(candidate);
+            } else {
+                index.insert_base_known_id(key);
+            }
+        }
+        for key in base.type_index.keys() {
+            index.insert_base_known_id(key);
+        }
+        let mut base_enum_owners = std::collections::HashSet::new();
+        for (type_id, type_name) in &base.type_index {
+            if let Some(owner) = parse_generated_metadata_reference_owner(type_name) {
+                let owner_ref = owner.owner_reference();
+                index.insert_base_design_time_owner(type_id, &owner_ref);
+                if owner.kind() == GeneratedMetadataReferenceOwnerKind::Enum {
+                    index.insert_base_enum_owner(type_id, &owner_ref);
+                    base_enum_owners.insert(owner_ref);
+                }
+            }
+        }
+        for (key, value) in &base.object_refs {
+            if let Some((owner, value_uuid)) = metadata_owner_value_reference_key_parts(key) {
+                if value.starts_with(owner) {
+                    index.insert_base_enum_value(value_uuid, owner, value);
+                }
+            } else {
+                index.insert_base_design_time_owner(key, value);
+                if let Some(owner) = base_enum_owners.iter().find(|owner| {
+                    value.starts_with(owner.as_str())
+                        && value.as_bytes().get(owner.len()) == Some(&b'.')
+                }) {
+                    index.insert_base_enum_value(key, owner, value);
+                }
+            }
+        }
+    }
+}
+
 impl ModelExport {
     /// Form replacement already has the forward export indexes. Reuse
     /// their bindings and the plan's ownership edges without decoding
@@ -959,6 +1004,7 @@ impl ModelExport {
         plan: ModelPlan,
         texts: &[MetadataTextRow],
         references: &BTreeMap<String, String>,
+        ordered_aliases: &BTreeMap<String, Vec<String>>,
         types: &BTreeMap<String, String>,
         extension: Option<&extension::ExtensionContext>,
     ) -> Self {
@@ -966,6 +1012,13 @@ impl ModelExport {
         let mut source_directories = HashMap::new();
         let mut reference_positions = HashMap::new();
         let mut headers = HashMap::new();
+        // Form type lookup deliberately omits some categories (for
+        // example EnumManager). Descriptor values can reference them.
+        let partial_types = ibcmd_format_schema::generated_types::OWNERS
+            .iter()
+            .filter(|owner| owner.types.iter().any(|ty| !owner.indexes(ty.category)))
+            .map(|owner| owner.kind.xml_name())
+            .collect::<BTreeSet<_>>();
         for (position, row) in texts.iter().enumerate() {
             let id = &row.file_name;
             let Some(kind) = plan.kind_of(id) else {
@@ -980,6 +1033,17 @@ impl ModelExport {
                 && ibcmd_1c_text::is_source_path_segment(&header.name)
             {
                 headers.insert(id.as_str(), header.name.as_str());
+                if partial_types.contains(kind)
+                    && let Ok(tree) = metadata::descriptor_tree(&row.text, plan.inputs.get(id))
+                    && let Ok(identity) = object_names(kind, &tree)
+                    && identity.uuid == *id
+                {
+                    for ty in identity.types {
+                        if !types.contains_key(&ty.type_id) {
+                            names.insert_type(&ty.type_id, &ty.name);
+                        }
+                    }
+                }
                 if plan.kinds.contains_key(id)
                     && let Some(folder) = kind_folder(kind)
                 {
@@ -1006,6 +1070,13 @@ impl ModelExport {
                 names.insert_name(id, &qualified);
             }
         }
+        // The forward map can keep the last copy. Match NameIndex::add
+        // before filling gaps from that map, including the primary name.
+        for (id, paths) in ordered_aliases {
+            for path in paths {
+                names.add_named_child(path, id);
+            }
+        }
         for (key, value) in references {
             if let Some((owner, id)) = metadata_owner_value_reference_key_parts(key) {
                 if let Some(item) = value.strip_prefix(owner).and_then(|s| s.strip_prefix('.')) {
@@ -1019,10 +1090,7 @@ impl ModelExport {
             names.insert_type(id, name.strip_prefix("cfg:").unwrap_or(name));
         }
         if let Some(ext) = extension {
-            names.set_raw_unresolved_refs(true);
-            for id in ext.inherited_tabular_line_lengths() {
-                names.insert_inherited_tabular_line_length(id);
-            }
+            bind_extension_names(&mut names, ext);
         }
         Self {
             context: ExportContext {
@@ -1516,49 +1584,7 @@ impl ModelExport {
             }
         }
         if let Some(ext) = extension_context {
-            index.set_raw_unresolved_refs(true);
-            for uuid in ext.inherited_tabular_line_lengths() {
-                index.insert_inherited_tabular_line_length(uuid);
-            }
-            if let Some(base) = ext.base_indexes() {
-                for key in base.object_refs.keys() {
-                    if let Some((_, candidate)) = metadata_owner_value_reference_key_parts(key) {
-                        index.insert_base_known_id(candidate);
-                    } else {
-                        index.insert_base_known_id(key);
-                    }
-                }
-                for key in base.type_index.keys() {
-                    index.insert_base_known_id(key);
-                }
-                let mut base_enum_owners = std::collections::HashSet::new();
-                for (type_id, type_name) in &base.type_index {
-                    if let Some(owner) = parse_generated_metadata_reference_owner(type_name) {
-                        let owner_ref = owner.owner_reference();
-                        index.insert_base_design_time_owner(type_id, &owner_ref);
-                        if owner.kind() == GeneratedMetadataReferenceOwnerKind::Enum {
-                            index.insert_base_enum_owner(type_id, &owner_ref);
-                            base_enum_owners.insert(owner_ref);
-                        }
-                    }
-                }
-                for (key, value) in &base.object_refs {
-                    if let Some((owner, value_uuid)) = metadata_owner_value_reference_key_parts(key)
-                    {
-                        if value.starts_with(owner) {
-                            index.insert_base_enum_value(value_uuid, owner, value);
-                        }
-                    } else {
-                        index.insert_base_design_time_owner(key, value);
-                        if let Some(owner) = base_enum_owners.iter().find(|owner| {
-                            value.starts_with(owner.as_str())
-                                && value.as_bytes().get(owner.len()) == Some(&b'.')
-                        }) {
-                            index.insert_base_enum_value(key, owner, value);
-                        }
-                    }
-                }
-            }
+            bind_extension_names(&mut index, ext);
         }
 
         // Header-only recovery can skip an absent collection. Only the
@@ -2592,8 +2618,14 @@ mod tests {
             true,
             inputs,
         );
-        let model =
-            ModelExport::for_overlay(plan, &audit.rows, &BTreeMap::new(), &BTreeMap::new(), None);
+        let model = ModelExport::for_overlay(
+            plan,
+            &audit.rows,
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+            None,
+        );
         assert!(model.prepared_rows.is_empty());
         assert_eq!(model.names().name(&rows[1].file_name), Some("Role.Broken"));
         assert_eq!(

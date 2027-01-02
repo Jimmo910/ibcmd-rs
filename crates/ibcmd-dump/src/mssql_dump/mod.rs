@@ -143,8 +143,7 @@ mod form_body_entry;
 mod form_extension;
 mod form_overlay;
 pub use form_overlay::{
-    OverlayForms, is_overlay_form_reference, rebuild_overlay_forms,
-    rebuild_overlay_forms_with_packed,
+    OverlayForms, is_overlay_form_reference, rebuild_overlay_forms_with_packed,
 };
 #[doc(hidden)]
 pub use refs::constant_row_always_used;
@@ -4719,6 +4718,7 @@ fn prepare_dump_rows(
         references: object_refs,
         reused_references,
         resolutions: _object_ref_resolutions,
+        ordered_aliases,
     } = if let Some(children) = children.as_deref() {
         let mut indexes = build_metadata_object_reference_indexes_with_children(
             &sources,
@@ -5262,6 +5262,12 @@ fn prepare_dump_rows(
         eds_export.as_ref(),
         &asset_files,
     );
+    // Only edited forms need to bind configuration names into the EDS index.
+    let overlay_eds = if overlay.is_some() {
+        eds_export.take()
+    } else {
+        None
+    };
     let context = DumpRowContext {
         orphans: &orphans,
         asset_names: &asset_names,
@@ -5326,6 +5332,8 @@ fn prepare_dump_rows(
             &rows,
             metadata_texts,
             overlay_plan.context("missing overlay plan")?,
+            &ordered_aliases,
+            overlay_eds,
         )?;
         return Ok(None);
     }
@@ -6597,6 +6605,7 @@ fn dump_table_rows_streamed(
         references: object_refs,
         reused_references,
         resolutions: _object_ref_resolutions,
+        ..
     } = if need_object_refs {
         let children = row_children();
         detail_ms(&mut timings, "object_refs.children", detail_started);
@@ -12519,6 +12528,8 @@ struct MetadataObjectReferenceIndexes {
     references: BTreeMap<String, String>,
     reused_references: BTreeMap<String, BTreeSet<String>>,
     resolutions: BTreeMap<String, MetadataObjectReferenceResolution>,
+    // The form lookup uses a sorted set. Descriptor export needs declaration order.
+    ordered_aliases: BTreeMap<String, Vec<String>>,
 }
 
 impl MetadataObjectReferenceIndexes {
@@ -12537,12 +12548,16 @@ impl MetadataObjectReferenceIndexes {
                     .reused_references
                     .entry(entry.key().clone())
                     .or_default();
+                let ordered = self.ordered_aliases.entry(entry.key().clone()).or_default();
                 if let MetadataObjectReferenceResolution::Unique(first) =
                     entry.insert(MetadataObjectReferenceResolution::Ambiguous)
                 {
+                    ordered.push(first.clone());
                     paths.insert(first);
                 }
-                paths.insert(reference.to_owned());
+                if paths.insert(reference.to_owned()) {
+                    ordered.push(reference.to_owned());
+                }
             }
         }
     }
