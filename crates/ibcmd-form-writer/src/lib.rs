@@ -2702,6 +2702,7 @@ fn native_dynamic_list_field_maps(
         if attribute.types.first().map(|value| value.trim()) != Some("cfg:DynamicList") {
             continue;
         }
+        let strict = source.is_some_and(MetadataSource::requires_resolved_names);
         let ordered = form_text.and_then(|text| {
             if fresh && let Some(source) = source {
                 let references = native_dynamic_list_references(
@@ -2717,6 +2718,9 @@ fn native_dynamic_list_field_maps(
                     return Some((references, map));
                 }
             }
+            if strict {
+                return None;
+            }
             let fields = native_query_fields(text, &attribute.name, source)?;
             let references = native_dynamic_list_references(
                 properties,
@@ -2726,6 +2730,17 @@ fn native_dynamic_list_field_maps(
             let map = FieldMap::from_query_fields(fields, &references)?;
             Some((references, map))
         });
+        if strict && ordered.is_none() {
+            let table = attribute
+                .settings
+                .as_ref()
+                .and_then(|settings| settings.main_table.as_deref())
+                .unwrap_or("manual query");
+            return Err(anyhow!(
+                "cannot resolve dynamic list {} for {table}",
+                attribute.name
+            ));
+        }
         let (references, mut map) = ordered.unwrap_or_else(|| {
             let references = native_dynamic_list_references(
                 properties,
@@ -3064,39 +3079,40 @@ pub fn constant_flags_override() -> Option<Vec<String>> {
     )
 }
 
-#[derive(Clone, Copy)]
 struct ContainerSettings {
-    constants: fn() -> Vec<String>,
+    constants: std::rc::Rc<dyn Fn() -> Vec<String>>,
     layout_8_3: bool,
 }
 
 /// The current container takes precedence over a standalone database stage.
 pub fn xml_2_21_in_layout_8_3() -> bool {
-    CONTAINER_SETTINGS.get().map_or_else(
-        || XML_2_21_TREE_IN_LAYOUT_8_3.load(std::sync::atomic::Ordering::Relaxed),
-        |settings| settings.layout_8_3,
-    )
+    CONTAINER_SETTINGS.with_borrow(|slot| {
+        slot.as_ref().map_or_else(
+            || XML_2_21_TREE_IN_LAYOUT_8_3.load(std::sync::atomic::Ordering::Relaxed),
+            |settings| settings.layout_8_3,
+        )
+    })
 }
 
 thread_local! {
-    static CONTAINER_SETTINGS: std::cell::Cell<Option<ContainerSettings>> = const { std::cell::Cell::new(None) };
+    static CONTAINER_SETTINGS: std::cell::RefCell<Option<ContainerSettings>> = const { std::cell::RefCell::new(None) };
 }
 
 /// Compile forms on this worker against the current container, bypassing
 /// the process-wide database cache. Nested base-free objects supply no flags.
 pub fn with_container_settings<T>(
-    constants: fn() -> Vec<String>,
+    constants: impl Fn() -> Vec<String> + 'static,
     layout_8_3: bool,
     work: impl FnOnce() -> T,
 ) -> T {
     struct Restore(Option<ContainerSettings>);
     impl Drop for Restore {
         fn drop(&mut self) {
-            CONTAINER_SETTINGS.set(self.0);
+            CONTAINER_SETTINGS.set(self.0.take());
         }
     }
     let _restore = Restore(CONTAINER_SETTINGS.replace(Some(ContainerSettings {
-        constants,
+        constants: std::rc::Rc::new(constants),
         layout_8_3,
     })));
     work()
@@ -3104,8 +3120,9 @@ pub fn with_container_settings<T>(
 
 #[test]
 fn nested_form_flags_restore_after_unwind() {
+    let flags = vec![String::from("first")];
     with_container_settings(
-        || vec![String::from("first")],
+        move || flags.clone(),
         true,
         || {
             let failure = std::panic::catch_unwind(|| {
@@ -3120,7 +3137,7 @@ fn nested_form_flags_restore_after_unwind() {
             assert_eq!(target_always_used_constants(), ["first"]);
         },
     );
-    assert!(CONTAINER_SETTINGS.get().is_none());
+    assert!(CONTAINER_SETTINGS.with_borrow(Option::is_none));
 }
 
 /// The constants the target database flags always-used: none for an empty
@@ -3128,8 +3145,10 @@ fn nested_form_flags_restore_after_unwind() {
 /// names (a lab override), else what the installed source reads off the
 /// target's rows, else none.
 fn target_always_used_constants() -> Vec<String> {
-    if let Some(flags) = CONTAINER_SETTINGS.get() {
-        return (flags.constants)();
+    if let Some(flags) =
+        CONTAINER_SETTINGS.with_borrow(|slot| slot.as_ref().map(|s| s.constants.clone()))
+    {
+        return flags();
     }
     static FLAGGED: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
     FLAGGED
@@ -9371,6 +9390,13 @@ fn format_native_form_body_with_bindings(
         && let Some(configuration) = source.configuration_uuid()
     {
         defaults.initialize_report(properties, &configuration, script);
+    } else if defaults.fresh_ordinary
+        && properties.report_form_type.is_some()
+        && source.is_some_and(MetadataSource::requires_resolved_names)
+    {
+        return Err(anyhow!(
+            "cannot initialize report form from published Configuration.xml"
+        ));
     }
     let root_bag = native_root_property_bag(
         properties,

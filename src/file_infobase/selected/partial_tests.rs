@@ -5,11 +5,13 @@ use std::fs;
 const FORM: &str = "Catalogs/CorpusList/Forms/ListForm/Ext/Form.xml";
 const MODULE: &str = "Catalogs/CorpusList/Forms/ListForm/Ext/Form/Module.bsl";
 const DESCRIPTOR: &str = "Catalogs/CorpusList/Forms/ListForm.xml";
+const DOCTYPE: &str = "\u{feff}<!DOCTYPE html PUBLIC \"-//W3C//DTD HTML 4.0 Transitional//EN\">";
 
 fn fixture() -> Result<TestScratch> {
     let root = TestScratch::new("selected-file");
-    let seed = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("tests/fixtures/native-evidence/8.3.27.2214/form-usual-group-options/seed-plain");
+    let evidence = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/native-evidence/8.3.27.2214/form-usual-group-options");
+    let seed = evidence.join("seed-plain");
     for entry in walkdir::WalkDir::new(&seed) {
         let file = entry?;
         if file.file_type().is_file() {
@@ -18,6 +20,12 @@ fn fixture() -> Result<TestScratch> {
             fs::copy(file.path(), path)?;
         }
     }
+    // Native export replaces the group's empty ChildItems with an ExtendedTooltip
+    // and emits ListSettings. Start edits from that captured layout.
+    let encoded = fs::read_to_string(evidence.join("native-form-plain.xml.b64"))?;
+    let layout =
+        ibcmd_1c_text::decode_base64_mime(&encoded).context("invalid native form fixture")?;
+    fs::write(root.join(FORM), layout)?;
     Ok(root)
 }
 
@@ -34,26 +42,39 @@ fn compile(root: &Path) -> Result<Rows> {
 }
 
 fn partial(root: &Path, files: &[&str], published: &Rows) -> Result<BTreeMap<String, Vec<u8>>> {
-    let files = files.iter().map(|s| s.to_string()).collect::<Vec<_>>();
-    let held = Arc::new(HeldSourceRoot::open_compiler_operation(root)?);
-    let source = SelectedSource {
-        selection: select_native_file(held.canonical_root(), &files, true)?,
-        held,
-        version: InfobaseConfigSourceVersion::V2_20,
-        partial: true,
-    };
-    let stage = plan_published(
-        crate::platform::parse("8.3.27.2214")?,
-        true,
-        &source,
-        published.clone(),
-    )?;
+    let stage = partial_stage(root, files, published)?;
     let mut rows = BTreeMap::new();
     for row in stage.rows {
         assert_eq!(row.part_no, 0);
         assert!(rows.insert(row.file_name, row.binary).is_none());
     }
     Ok(rows)
+}
+
+fn partial_stage(root: &Path, files: &[&str], published: &Rows) -> Result<Stage> {
+    partial_on(
+        root,
+        files,
+        published,
+        crate::platform::parse("8.3.27.2214")?,
+    )
+}
+
+fn partial_on(
+    root: &Path,
+    files: &[&str],
+    published: &Rows,
+    platform: crate::platform::PlatformSpec,
+) -> Result<Stage> {
+    let files = files.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+    let held = Arc::new(HeldSourceRoot::open_compiler_operation(root)?);
+    let source = SelectedSource {
+        selection: select_native_file(held.canonical_root(), &files, true)?,
+        held,
+        version: platform.xml_version(),
+        partial: true,
+    };
+    plan_published(platform, true, &source, published.clone())
 }
 
 fn edit(root: &Path, path: &str, old: &str, new: &str) -> Result<()> {
@@ -116,7 +137,7 @@ fn partial_descriptor_imports_its_tree_but_a_help_page_only_updates_help() -> Re
     )?;
     fs::write(
         root.join(page),
-        "\u{feff}<html><body>Original</body></html>",
+        format!("{DOCTYPE}<html><body>Original</body></html>"),
     )?;
     let before = compile(&root)?;
     let owner = crate::module_blob::parse_simple_metadata_xml_properties(&fs::read(
@@ -461,5 +482,670 @@ fn selected_paths_keep_each_owner_and_collapse_overlapping_form_inputs() -> Resu
             assert_eq!(combined[key], *bytes);
         }
     }
+    Ok(())
+}
+
+#[test]
+fn partial_guard_rejects_an_unrequested_loss_even_outside_the_selected_owner() -> Result<()> {
+    let root = fixture()?;
+    let before = compile(&root)?;
+    let files = partial::export_before(&before, InfobaseConfigSourceVersion::V2_20)?;
+    let requested = BTreeMap::from([(FORM.to_owned(), files[FORM].clone())]);
+    let path = "Catalogs/FilterProbe.xml";
+    let mut wrong = files;
+    assert!(
+        wrong
+            .insert(path.into(), Arc::new(b"changed".to_vec()))
+            .is_some()
+    );
+    let error = crate::mssql::verify_staged_state(
+        &crate::mssql::GuardRequest {
+            original: None,
+            kind: crate::mssql::StageKind::SparsePatch,
+            source_root: &root,
+            tree: crate::mssql::TreeFiles::Partial(&wrong, &requested),
+            added_forms: &[],
+            removed: &[],
+            path_prefix: &[],
+            source_version: Some(InfobaseConfigSourceVersion::V2_20),
+        },
+        crate::mssql_dump::StateBase::Memory(&before),
+        &[],
+    )
+    .err()
+    .context("unselected descriptor change was accepted")?;
+    assert!(error.to_string().contains(path), "{error:#}");
+    Ok(())
+}
+
+#[test]
+fn partial_guard_preserves_requested_scalar_whitespace() -> Result<()> {
+    let root = fixture()?;
+    let before = compile(&root)?;
+    let mut files = partial::export_before(&before, InfobaseConfigSourceVersion::V2_20)?;
+    let xml = std::str::from_utf8(&files[FORM])?;
+    let changed = xml.replace("Corpus list probe FE3", " Corpus list probe FE3 ");
+    assert_ne!(xml, changed);
+    let requested = BTreeMap::from([(FORM.to_owned(), Arc::new(changed.into_bytes()))]);
+    files.extend(requested.clone());
+    let error = crate::mssql::verify_staged_state(
+        &crate::mssql::GuardRequest {
+            original: None,
+            kind: crate::mssql::StageKind::SparsePatch,
+            source_root: &root,
+            tree: crate::mssql::TreeFiles::Partial(&files, &requested),
+            added_forms: &[],
+            removed: &[],
+            path_prefix: &[],
+            source_version: Some(InfobaseConfigSourceVersion::V2_20),
+        },
+        crate::mssql_dump::StateBase::Memory(&before),
+        &[],
+    )
+    .err()
+    .context("the guard accepted a different title")?;
+    assert!(error.to_string().contains(FORM), "{error:#}");
+    Ok(())
+}
+
+#[test]
+fn partial_help_warns_for_a_missing_attachment_directory_only_on_the_rebuilt_row() -> Result<()> {
+    let root = fixture()?;
+    let folder = "Catalogs/CorpusList/Forms/ListForm/Ext/Help";
+    let page = format!("{folder}/ru.html");
+    let image = format!("{folder}/_files/Probe.png");
+    fs::create_dir_all(root.join(&image).parent().unwrap())?;
+    fs::write(
+        root.join(format!("{folder}.xml")),
+        r#"<Help xmlns="http://v8.1c.ru/8.3/xcf/extrnprops" version="2.20"><Page>ru</Page></Help>"#,
+    )?;
+    fs::write(
+        root.join(&page),
+        format!(r#"{DOCTYPE}<html><body><img src="_files/Probe.png"></img></body></html>"#),
+    )?;
+    fs::write(root.join(&image), b"probe")?;
+    let before = compile(&root)?;
+    let sparse = copy_except(&root, &image)?;
+    let stage = partial_stage(&sparse, &[&page], &before)?;
+    assert!(
+        stage
+            .verification
+            .unwrap()
+            .warnings
+            .iter()
+            .any(|w| w.contains(&image))
+    );
+    let untouched = partial_stage(&sparse, &[FORM], &before)?;
+    assert!(
+        !untouched
+            .verification
+            .unwrap()
+            .warnings
+            .iter()
+            .any(|w| w.contains(&image))
+    );
+    fs::create_dir_all(sparse.join(&image).parent().unwrap())?;
+    let error = partial(&sparse, &[&page], &before).unwrap_err();
+    assert!(error.to_string().contains(&image), "{error:#}");
+    for build in ["8.5.1.1621", "8.5.4.2145"] {
+        let target = crate::platform::parse(build)?;
+        let files = partial::export_before(&before, target.xml_version())?;
+        assert!(files.contains_key(&image));
+        let sparse = TestScratch::new("partial-help");
+        fs::create_dir_all(sparse.join(folder))?;
+        let index = format!("{folder}.xml");
+        for path in [DESCRIPTOR, &index, &page] {
+            fs::write(sparse.join(path), files[path].as_slice())?;
+        }
+        let stage = partial_on(&sparse, &[&index], &before, target)?;
+        let check = stage.verification.unwrap();
+        assert_eq!(check.checked_files + 1, files.len());
+        assert!(check.warnings.iter().any(|w| w.contains(&image)), "{build}");
+    }
+    Ok(())
+}
+
+#[test]
+fn partial_catalog_rejects_omitted_empty_and_edited_scalars_by_name() -> Result<()> {
+    let root = fixture()?;
+    let before = compile(&root)?;
+    let path = "Catalogs/CorpusList.xml";
+    let xml = fs::read_to_string(root.join(path))?;
+    for replacement in ["", "<CodeLength/>", "<CodeLength>11</CodeLength>"] {
+        fs::write(
+            root.join(path),
+            xml.replace("<CodeLength>9</CodeLength>", replacement),
+        )?;
+        let error = partial(&root, &[path], &before).unwrap_err();
+        assert!(error.to_string().contains("Catalog"), "{error:#}");
+        assert!(format!("{error:#}").contains("CodeLength"), "{error:#}");
+    }
+    Ok(())
+}
+
+#[test]
+fn selecting_a_catalog_includes_its_own_help_row() -> Result<()> {
+    let root = fixture()?;
+    let page = "Catalogs/CorpusList/Ext/Help/ru.html";
+    let owner = "Catalogs/CorpusList.xml";
+    let id =
+        crate::module_blob::parse_simple_metadata_xml_properties(&fs::read(root.join(owner))?)?
+            .uuid;
+    fs::create_dir_all(root.join(page).parent().unwrap())?;
+    fs::write(
+        root.join("Catalogs/CorpusList/Ext/Help.xml"),
+        r#"<Help xmlns="http://v8.1c.ru/8.3/xcf/extrnprops" version="2.20"><Page>ru</Page></Help>"#,
+    )?;
+    fs::write(
+        root.join(page),
+        format!("{DOCTYPE}<html><body>Original</body></html>"),
+    )?;
+    let before = compile(&root)?;
+    edit(&root, page, "Original", "Changed")?;
+    let key = format!("{id}.1");
+    let single = partial(&root, &[page], &before)?;
+    assert_ne!(single[&key], *before[&key]);
+    let tree = partial(&root, &[owner], &before)?;
+    assert_eq!(tree[&key], single[&key]);
+    Ok(())
+}
+
+#[test]
+fn sparse_list_uses_published_fields_and_configuration() -> Result<()> {
+    let root = fixture()?;
+    let before = compile(&root)?;
+    edit(&root, FORM, "Corpus list probe FE3", "Sparse list")?;
+    let expected = partial(&root, &[FORM], &before)?;
+    let sparse = TestScratch::new("only-layout");
+    for path in [FORM, MODULE] {
+        fs::create_dir_all(sparse.join(path).parent().unwrap())?;
+        fs::copy(root.join(path), sparse.join(path))?;
+    }
+    let owner = "Catalogs/CorpusList.xml";
+    let id = crate::module_blob::parse_simple_metadata_xml_properties(&fs::read(
+        root.join(DESCRIPTOR),
+    )?)?
+    .uuid;
+    let key = format!("{id}.0");
+    assert_eq!(partial(&sparse, &[FORM], &before)?[&key], expected[&key]);
+    fs::copy(root.join(DESCRIPTOR), sparse.join(DESCRIPTOR))?;
+    assert_eq!(partial(&sparse, &[FORM], &before)?[&key], expected[&key]);
+    edit(
+        &root,
+        owner,
+        "<Name>SortKey</Name>",
+        "<Name>UnselectedField</Name>",
+    )?;
+    assert_eq!(partial(&root, &[FORM], &before)?[&key], expected[&key]);
+    edit(&root, FORM, "Catalog.CorpusList", "Catalog.NoSuchList")?;
+    let error = partial(&root, &[FORM], &before).unwrap_err();
+    assert!(format!("{error:#}").contains("NoSuchList"), "{error:#}");
+    Ok(())
+}
+
+#[test]
+fn partial_list_reads_common_fields_from_the_same_snapshot_as_the_catalog() -> Result<()> {
+    let root = fixture()?;
+    let published = compile(&root)?;
+    let version = InfobaseConfigSourceVersion::V2_20;
+    let mut files = partial::export_before(&published, version)?;
+    let attr = "CommonAttributes/Region.xml";
+    let config = std::str::from_utf8(&files["Configuration.xml"])?.replace(
+        "</ChildObjects>",
+        "<CommonAttribute>Region</CommonAttribute></ChildObjects>",
+    );
+    files.insert("Configuration.xml".into(), Arc::new(config.into_bytes()));
+    let xml = r#"<MetaDataObject xmlns:xr="http://v8.1c.ru/8.3/xcf/readable"><CommonAttribute>
+<Properties><Name>Region</Name><AutoUse>DontUse</AutoUse><DataSeparation>DontUse</DataSeparation>
+<SeparatedDataUse>Independently</SeparatedDataUse><Content><xr:Item><xr:Metadata>Catalog.CorpusList</xr:Metadata>
+<xr:Use>Use</xr:Use></xr:Item></Content></Properties></CommonAttribute></MetaDataObject>"#;
+    files.insert(attr.into(), Arc::new(xml.as_bytes().to_vec()));
+    let sparse = TestScratch::new("partial-common-field");
+    fs::create_dir_all(sparse.join(FORM).parent().unwrap())?;
+    fs::write(sparse.join(FORM), files[FORM].as_slice())?;
+    let held = Arc::new(HeldSourceRoot::open_compiler_operation(&sparse)?);
+    let source = SelectedSource {
+        selection: select_native_file(held.canonical_root(), &[FORM.to_owned()], true)?,
+        held,
+        version,
+        partial: true,
+    };
+    let build = |files: &Rows| -> Result<Vec<u8>> {
+        let context = snapshot::context(
+            &source,
+            files,
+            &BTreeSet::new(),
+            crate::platform::FormLayout::V8_3,
+        )?;
+        Ok(crate::module_blob::pack_native_form_body_blob(
+            &files[FORM],
+            None,
+            Some(&context),
+            None,
+        )?
+        .blob)
+    };
+    let _with_field = build(&files)?;
+    files.remove(attr);
+    let error = build(&files).unwrap_err();
+    assert!(
+        format!("{error:#}").contains("Catalog.CorpusList"),
+        "{error:#}"
+    );
+    Ok(())
+}
+
+#[test]
+fn partial_85_form_preserves_module_and_resolves_its_owner_without_descriptors() -> Result<()> {
+    let root = fixture()?;
+    let before = compile(&root)?;
+    let id = crate::module_blob::parse_simple_metadata_xml_properties(&fs::read(
+        root.join(DESCRIPTOR),
+    )?)?
+    .uuid;
+    let key = format!("{id}.0");
+    for build in ["8.5.1.1621", "8.5.4.2145"] {
+        let target = crate::platform::parse(build)?;
+        let files = partial::export_before(&before, target.xml_version())?;
+        let sparse = TestScratch::new("partial-layout");
+        fs::create_dir_all(sparse.join(FORM).parent().unwrap())?;
+        fs::write(sparse.join(FORM), files[FORM].as_slice())?;
+        edit(
+            &sparse,
+            FORM,
+            "Corpus list probe FE3",
+            "Title without owner",
+        )?;
+        let stage = partial_on(&sparse, &[FORM], &before, target)?;
+        let body = stage
+            .rows
+            .iter()
+            .find(|r| r.file_name == key)
+            .context("missing form row")?;
+        let owner = stage
+            .rows
+            .iter()
+            .find(|r| r.file_name == id)
+            .context("missing form owner")?;
+        let header = String::from_utf8(crate::module_blob::inflate_raw(&owner.binary)?)?;
+        let revision = if build == "8.5.1.1621" {
+            "{14,"
+        } else {
+            "{15,"
+        };
+        assert!(header.contains(revision), "{build}");
+        let old = crate::module_blob::parse_form_body_blob(&before[&key])?;
+        let new = crate::module_blob::parse_form_body_blob(&body.binary)?;
+        assert!(!old.module_text.is_empty());
+        assert_eq!(new.module_text, old.module_text);
+        assert_eq!(stage.verification.unwrap().checked_files, files.len());
+    }
+    Ok(())
+}
+
+#[test]
+fn partial_form_attribute_binds_to_the_active_type_id() -> Result<()> {
+    let root = fixture()?;
+    let before = compile(&root)?;
+    edit(
+        &root,
+        FORM,
+        "</Attributes>",
+        r#"<Attribute name="Target" id="500"><Type><v8:Type>cfg:CatalogRef.FilterProbe</v8:Type></Type></Attribute></Attributes>"#,
+    )?;
+    let owner = "Catalogs/FilterProbe.xml";
+    let descriptor = fs::read_to_string(root.join(owner))?;
+    let id = descriptor
+        .split("name=\"CatalogRef.FilterProbe\"")
+        .nth(1)
+        .unwrap()
+        .split("<xr:TypeId>")
+        .nth(1)
+        .unwrap()
+        .split('<')
+        .next()
+        .unwrap();
+    let form_id = crate::module_blob::parse_simple_metadata_xml_properties(&fs::read(
+        root.join(DESCRIPTOR),
+    )?)?
+    .uuid;
+    let key = format!("{form_id}.0");
+    let expected = partial(&root, &[FORM], &before)?;
+    assert!(String::from_utf8(crate::module_blob::inflate_raw(&expected[&key])?)?.contains(id));
+    edit(&root, owner, id, "c72eb2ed-080f-4338-b618-fd1736e50f3f")?;
+    assert_eq!(partial(&root, &[FORM], &before)?[&key], expected[&key]);
+    let sparse = copy_except(&root, owner)?;
+    assert_eq!(partial(&sparse, &[FORM], &before)?[&key], expected[&key]);
+    edit(
+        &root,
+        FORM,
+        "CatalogRef.FilterProbe",
+        "CatalogRef.NotStored",
+    )?;
+    let error = partial(&root, &[FORM], &before).unwrap_err();
+    assert!(format!("{error:#}").contains("NotStored"), "{error:#}");
+    Ok(())
+}
+
+#[test]
+fn sparse_report_form_initializes_the_same_hidden_state_as_a_complete_tree() -> Result<()> {
+    let root = fixture()?;
+    let report = "Reports/FilterProbeReport";
+    let form = "Reports/FilterProbeReport/Forms/Main/Ext/Form.xml";
+    let id = "8176dc98-9e57-45fb-9f1e-99a530d49019";
+    edit(
+        &root,
+        &format!("{report}.xml"),
+        "</ChildObjects>",
+        "<Form>Main</Form></ChildObjects>",
+    )?;
+    fs::create_dir_all(root.join(form).parent().unwrap())?;
+    let descriptor = fs::read_to_string(root.join(DESCRIPTOR))?;
+    let old = crate::module_blob::parse_simple_metadata_xml_properties(descriptor.as_bytes())?.uuid;
+    fs::write(
+        root.join(format!("{report}/Forms/Main.xml")),
+        descriptor.replace(&old, id).replace("ListForm", "Main"),
+    )?;
+    let list = fs::read_to_string(root.join(FORM))?;
+    let header = list
+        .split_once("<Form ")
+        .unwrap()
+        .1
+        .split_once('>')
+        .unwrap()
+        .0;
+    fs::write(
+        root.join(form),
+        format!(
+            r#"<Form {header}><ReportFormType>Main</ReportFormType>
+<AutoShowState>Auto</AutoShowState><ReportResultViewMode>Auto</ReportResultViewMode>
+<ViewModeApplicationOnSetReportResult>Auto</ViewModeApplicationOnSetReportResult>
+<AutoCommandBar name="" id="-1"/><Attributes><Attribute name="Report" id="1">
+<Type><v8:Type>cfg:ReportObject.FilterProbeReport</v8:Type></Type>
+<MainAttribute>true</MainAttribute></Attribute></Attributes></Form>"#
+        ),
+    )?;
+    let before = compile(&root)?;
+    let expected = partial(&root, &[form], &before)?;
+    let sparse = copy_except(&root, "Configuration.xml")?;
+    let key = format!("{id}.0");
+    assert_eq!(partial(&sparse, &[form], &before)?[&key], expected[&key]);
+    Ok(())
+}
+
+const SCHEMA: &str = "Reports/FilterProbeReport/Templates/MainSchema/Ext/Template.xml";
+
+#[test]
+fn partial_templates_require_measured_kind_target_and_stored_shape() -> Result<()> {
+    use crate::compiler::bodies::template::TemplateKind::*;
+    use crate::metadata_model::root::ConfigurationShape::{V68, V76};
+    for (build, shape) in [
+        ("8.3.27.2214", (V68, false)),
+        ("8.5.1.1621", (V68, false)),
+        ("8.5.1.1621", (V76, false)),
+        ("8.5.4.2145", (V68, false)),
+        ("8.5.4.2145", (V76, true)),
+    ] {
+        let target = crate::platform::parse(build)?;
+        for kind in [
+            TextDocument,
+            BinaryData,
+            GraphicalSchema,
+            SpreadsheetDocument,
+            DataCompositionSchema,
+            HtmlDocument,
+            GeographicalSchema,
+            DataCompositionAppearanceTemplate,
+        ] {
+            assert_eq!(
+                partial::template_layout(kind, target, shape, target.xml_version())?,
+                target.form_layout()
+            );
+        }
+        let error =
+            partial::template_layout(AddIn, target, shape, target.xml_version()).unwrap_err();
+        assert!(error.to_string().contains("AddIn"));
+    }
+    let target = crate::platform::parse("8.5.1.1621")?;
+    let error = partial::template_layout(
+        SpreadsheetDocument,
+        target,
+        (V76, true),
+        target.xml_version(),
+    )
+    .unwrap_err();
+    assert!(error.to_string().contains("SpreadsheetDocument"));
+    Ok(())
+}
+
+#[test]
+fn graphical_template_uses_the_target_layout_despite_a_stale_configuration() -> Result<()> {
+    let root = fixture()?;
+    let descriptor = "Catalogs/CorpusList/Templates/Drawing.xml";
+    let body = "Catalogs/CorpusList/Templates/Drawing/Ext/Template.xml";
+    let id = "aac15091-3d45-489f-848b-806feb434c4e";
+    let sample =
+        fs::read_to_string(root.join("Reports/FilterProbeReport/Templates/MainSchema.xml"))?;
+    let old = crate::module_blob::parse_simple_metadata_xml_properties(sample.as_bytes())?.uuid;
+    edit(
+        &root,
+        "Catalogs/CorpusList.xml",
+        "</ChildObjects>",
+        "<Template>Drawing</Template></ChildObjects>",
+    )?;
+    fs::create_dir_all(root.join(body).parent().unwrap())?;
+    fs::write(
+        root.join(descriptor),
+        sample
+            .replace(&old, id)
+            .replace("MainSchema", "Drawing")
+            .replace("DataCompositionSchema", "GraphicalSchema"),
+    )?;
+    let drawing = include_str!(
+        "../../../tests/fixtures/native-evidence/8.3.27.2214/graphical-scheme-do/native/Catalogs/СхемыПроцессов/Templates/ШаблонЭлементаДекорация/Ext/Template.xml"
+    );
+    fs::write(
+        root.join(body),
+        drawing.replace("style:FieldBackColor", "auto"),
+    )?;
+    let before = compile(&root)?;
+    let key = format!("{id}.0");
+    for (build, colour) in [
+        ("8.3.27.2214", "{3,4,{0}}"),
+        ("8.5.1.1621", "{4,4,{0},4}"),
+        ("8.5.4.2145", "{4,4,{0},4}"),
+    ] {
+        let target = crate::platform::parse(build)?;
+        let files = partial::export_before(&before, target.xml_version())?;
+        for path in [descriptor, body] {
+            fs::write(root.join(path), files[path].as_slice())?;
+        }
+        edit(&root, body, "<GridEnabled>true", "<GridEnabled>false")?;
+        let stage = partial_on(&root, &[body], &before, target)?;
+        let row = stage
+            .rows
+            .iter()
+            .find(|r| r.file_name == key)
+            .context("missing graphical template")?;
+        let text = String::from_utf8(crate::module_blob::inflate_raw(&row.binary)?)?;
+        assert!(
+            text.split_whitespace().collect::<String>().contains(colour),
+            "{build}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn partial_common_schema_rebuilds_the_stored_role_on_both_85_targets() -> Result<()> {
+    let root = fixture()?;
+    let descriptor = "CommonTemplates/Shared.xml";
+    let body = "CommonTemplates/Shared/Ext/Template.xml";
+    let id = "80366ff3-9f21-40c0-baca-ae1fb560bef0";
+    let sample =
+        fs::read_to_string(root.join("Reports/FilterProbeReport/Templates/MainSchema.xml"))?;
+    let old = crate::module_blob::parse_simple_metadata_xml_properties(sample.as_bytes())?.uuid;
+    edit(
+        &root,
+        "Configuration.xml",
+        "</ChildObjects>",
+        "<CommonTemplate>Shared</CommonTemplate></ChildObjects>",
+    )?;
+    fs::create_dir_all(root.join(body).parent().unwrap())?;
+    fs::write(
+        root.join(descriptor),
+        sample
+            .replace(&old, id)
+            .replace("MainSchema", "Shared")
+            .replace("<Template ", "<CommonTemplate ")
+            .replace("</Template>", "</CommonTemplate>"),
+    )?;
+    fs::copy(root.join(SCHEMA), root.join(body))?;
+    let before = compile(&root)?;
+    let key = format!("{id}.0");
+    for build in ["8.5.1.1621", "8.5.4.2145"] {
+        let target = crate::platform::parse(build)?;
+        let files = partial::export_before(&before, target.xml_version())?;
+        for path in [descriptor, body] {
+            fs::write(root.join(path), files[path].as_slice())?;
+        }
+        edit(&root, body, "web:Red", "web:Blue")?;
+        let stage = partial_on(&root, &[body], &before, target)?;
+        let row = stage
+            .rows
+            .iter()
+            .find(|r| r.file_name == key)
+            .context("missing shared template")?;
+        let plain = crate::module_blob::inflate_raw(&row.binary)?;
+        assert!(String::from_utf8_lossy(&plain).contains(ibcmd_1c_text::PALETTE_COLORS_NS));
+    }
+    Ok(())
+}
+
+#[test]
+fn partial_85_schema_rewrites_a_carried_template_without_a_source_palette() -> Result<()> {
+    let root = fixture()?;
+    let before = compile(&root)?;
+    let descriptor = "Reports/FilterProbeReport/Templates/MainSchema.xml";
+    for build in ["8.5.1.1621", "8.5.4.2145"] {
+        let target = crate::platform::parse(build)?;
+        let files = partial::export_before(&before, target.xml_version())?;
+        let sparse = TestScratch::new("partial-schema");
+        fs::create_dir_all(sparse.join(SCHEMA).parent().unwrap())?;
+        fs::write(sparse.join(descriptor), files[descriptor].as_slice())?;
+        let xml =
+            ibcmd_xml::palette::strip_unused_palette_namespace(files[SCHEMA].as_ref().clone());
+        assert!(!std::str::from_utf8(&xml)?.contains("xmlns:pal="));
+        fs::write(sparse.join(SCHEMA), xml)?;
+        edit(&sparse, SCHEMA, "web:Red", "web:Blue")?;
+        let key = format!(
+            "{}.0",
+            crate::module_blob::parse_simple_metadata_xml_properties(&files[descriptor])?.uuid
+        );
+        let stage = ibcmd_form_writer::with_container_settings(Vec::new, true, || {
+            partial_on(&sparse, &[SCHEMA], &before, target)
+        })?;
+        let row = stage
+            .rows
+            .iter()
+            .find(|r| r.file_name == key)
+            .context("missing schema body")?;
+        let owner = stage
+            .rows
+            .iter()
+            .find(|r| r.file_name == key.trim_end_matches(".0"))
+            .context("missing schema owner")?;
+        let header = String::from_utf8(crate::module_blob::inflate_raw(&owner.binary)?)?;
+        let revision = if build == "8.5.1.1621" { "{2," } else { "{3," };
+        assert!(
+            header
+                .trim_start_matches('\u{feff}')
+                .trim_start_matches("{1,")
+                .trim_start()
+                .starts_with(revision),
+            "{build}"
+        );
+        let bytes = crate::module_blob::inflate_raw(&row.binary)?;
+        let text = String::from_utf8_lossy(&bytes);
+        assert!(text.contains(ibcmd_1c_text::PALETTE_COLORS_NS), "{build}");
+        assert_ne!(bytes, crate::module_blob::inflate_raw(&before[&key])?);
+        let mixed = BTreeMap::from([
+            (SCHEMA.to_owned(), files[SCHEMA].clone()),
+            (FORM.to_owned(), files[FORM].clone()),
+        ]);
+        let error = partial::check_mixed_layouts(target.xml_version(), &files, &mixed).unwrap_err();
+        assert!(error.to_string().contains(SCHEMA) && error.to_string().contains(FORM));
+    }
+    Ok(())
+}
+
+#[test]
+fn partial_schema_requires_stored_type_and_style_ids() -> Result<()> {
+    let root = fixture()?;
+    let style = "StyleItems/CorpusAccent.xml";
+    fs::create_dir_all(root.join("StyleItems"))?;
+    fs::copy(
+        Path::new(env!("CARGO_MANIFEST_DIR")).join(
+            "tests/fixtures/native-evidence/8.3.27.2214/dcs-area-style-item-uuid/seed/StyleItems-CorpusAccent.xml",
+        ),
+        root.join(style),
+    )?;
+    edit(
+        &root,
+        "Configuration.xml",
+        "</ChildObjects>",
+        "<StyleItem>CorpusAccent</StyleItem></ChildObjects>",
+    )?;
+    let before = compile(&root)?;
+    let schema = fs::read_to_string(root.join(SCHEMA))?;
+    let start = schema.find("<valueType>").unwrap();
+    let end = schema.find("</valueType>").unwrap();
+    edit(
+        &root,
+        SCHEMA,
+        &schema[start..end],
+        "<valueType>\r\n\t\t\t\t<v8:Type xmlns:d4p1=\"http://v8.1c.ru/8.1/data/enterprise/current-config\">d4p1:CatalogRef.CorpusList</v8:Type>\r\n\t\t\t",
+    )?;
+    edit(&root, SCHEMA, "web:Red", "style:CorpusAccent")?;
+    let id = crate::module_blob::parse_simple_metadata_xml_properties(&fs::read(
+        root.join("Reports/FilterProbeReport/Templates/MainSchema.xml"),
+    )?)?
+    .uuid;
+    let key = format!("{id}.0");
+    let complete = partial(&root, &[SCHEMA], &before)?;
+    let plain = crate::module_blob::inflate_raw(&complete[&key])?;
+    let body = String::from_utf8_lossy(&plain);
+    assert!(body.contains("7d8f923c-dc24-4959-840a-6251eafb4fd4"));
+    assert!(body.contains("0:4a9d8536-ff59-4a90-a1cf-646d241dc53c"));
+    edit(
+        &root,
+        style,
+        "4a9d8536-ff59-4a90-a1cf-646d241dc53c",
+        "ea3fe42c-b341-4295-a51a-ef152adab596",
+    )?;
+    edit(
+        &root,
+        "Catalogs/CorpusList.xml",
+        "7d8f923c-dc24-4959-840a-6251eafb4fd4",
+        "1f830156-053f-4cd4-bf08-7f754513dc98",
+    )?;
+    assert_eq!(partial(&root, &[SCHEMA], &before)?[&key], complete[&key]);
+    let no_style = copy_except(&root, style)?;
+    let sparse = copy_except(&no_style, "Catalogs/CorpusList.xml")?;
+    assert_eq!(partial(&sparse, &[SCHEMA], &before)?[&key], complete[&key]);
+    edit(&sparse, SCHEMA, "CorpusAccent", "UnknownAccent")?;
+    let error = partial(&sparse, &[SCHEMA], &before).unwrap_err();
+    assert!(format!("{error:#}").contains("UnknownAccent"), "{error:#}");
+    edit(
+        &root,
+        SCHEMA,
+        "CatalogRef.CorpusList",
+        "CatalogRef.UnknownCatalog",
+    )?;
+    let error = partial(&root, &[FORM, SCHEMA], &before).unwrap_err();
+    assert!(
+        format!("{error:#}").contains("CatalogRef.UnknownCatalog"),
+        "{error:#}"
+    );
     Ok(())
 }

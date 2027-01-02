@@ -94,7 +94,7 @@ pub struct StageVerification {
     pub checked_files: usize,
     /// Of them, identical to the byte.
     pub identical_files: usize,
-    /// One entry per form that lost handlers, changed slots or retained a hidden slot.
+    /// Form slot changes and help attachments removed by a partial import.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub warnings: Vec<String>,
     /// Rows of the staged state (stored and staged).
@@ -173,6 +173,12 @@ pub(crate) enum TreeFiles<'a> {
     /// Immutable source bytes held by a sparse operation. A differing output
     /// is compared to those bytes, never to a reopened mutable path.
     Held(&'a BTreeMap<String, Arc<Vec<u8>>>),
+    /// Full expected export and the subset rebuilt from the user's inputs.
+    /// Everything outside that subset must survive byte for byte.
+    Partial(
+        &'a BTreeMap<String, Arc<Vec<u8>>>,
+        &'a BTreeMap<String, Arc<Vec<u8>>>,
+    ),
     /// The stage knows nothing: the guard lists the tree itself.
     Unlisted,
 }
@@ -512,6 +518,11 @@ fn compare_state(
             files,
             request.path_prefix,
         ),
+        TreeFiles::Partial(files, inputs) => {
+            let mut comparer = TreeComparer::held(&output_root, request.source_root, files, &[]);
+            comparer.partial_inputs = Some(inputs.keys().cloned().collect());
+            comparer
+        }
         TreeFiles::Unlisted => TreeComparer::hashing(
             &output_root,
             request.source_root,
@@ -637,6 +648,7 @@ struct Outcome {
 /// The sink of the verification export: each file the export would write is
 /// compared with the tree's file of the same relative path.
 struct TreeComparer {
+    partial_inputs: Option<HashSet<String>>,
     allow_reader_edition: bool,
     comparison: Comparison,
     output_root: PathBuf,
@@ -688,6 +700,7 @@ impl TreeComparer {
             output_root: output_root.to_path_buf(),
             tree_root: tree_root.to_path_buf(),
             scope,
+            partial_inputs: None,
             allow_reader_edition: false,
             comparison: Comparison::Verify,
             original: None,
@@ -745,6 +758,7 @@ impl TreeComparer {
             output_root: output_root.to_path_buf(),
             tree_root: tree_root.to_path_buf(),
             scope,
+            partial_inputs: None,
             allow_reader_edition: false,
             comparison: Comparison::Verify,
             original: None,
@@ -911,6 +925,25 @@ impl FileSink for TreeComparer {
         }
         let mut warning = None;
         let mut compare = |source: &[u8]| {
+            // The indexed comparison below is for diagnostics. It can erase
+            // scalar whitespace or collapse elements in different namespaces.
+            if self.partial_inputs.is_some() {
+                let matches = strict_import_content_equal(&relative, bytes, source, &mut warning);
+                // General import can project duplicate handlers with a warning.
+                // A partial edit must carry every requested handler.
+                if let Some(loss) = warning.take() {
+                    return Some(Difference::Changed { leaves: vec![loss] });
+                }
+                if matches
+                    || (relative.ends_with("/Ext/Template.xml")
+                        && ibcmd_xml::dcs_template_source_equivalent(source, bytes))
+                {
+                    return None;
+                }
+                return Some(Difference::Changed {
+                    leaves: compare_content(&relative, bytes, source).unwrap_or_default(),
+                });
+            }
             let generated = if relative.ends_with("/Ext/Form.xml")
                 && match &self.comparison {
                     Comparison::BaseFree | Comparison::FreshImport | Comparison::Retained(_) => {
@@ -1003,6 +1036,14 @@ impl FileSink for TreeComparer {
                     proof.record_form(&relative, known.clone(), true);
                 }
                 None
+            }
+            Some(_)
+                if self
+                    .partial_inputs
+                    .as_ref()
+                    .is_some_and(|set| !set.contains(&relative)) =>
+            {
+                Some(Difference::Changed { leaves: Vec::new() })
             }
             Some(TreeFile {
                 held_bytes: Some(original),
@@ -2720,6 +2761,13 @@ mod tests {
         };
         let source = form("<Action>Old</Action><Action>New</Action>", "");
         let state = form("<Action>New</Action>", "");
+        let (_root, mut partial) = comparer(&[(PATH, &source)], &[]);
+        partial.partial_inputs = Some(HashSet::from([PATH.to_owned()]));
+        produce(&partial, PATH, &state);
+        let refused = partial.finish().unwrap();
+        assert_eq!(refused.differences.len(), 1);
+        assert!(matches!(&refused.differences[0].difference,
+            Difference::Changed { leaves } if leaves.iter().any(|s| s.contains("Old"))));
         let result = check(&source, &state);
         assert!(result.differences.is_empty());
         assert_eq!(result.warnings.len(), 1);

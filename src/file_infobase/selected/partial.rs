@@ -1,8 +1,97 @@
 //! Physical roles of existing file-base objects selected with --partial.
 use super::*;
+use crate::compiler::bodies::template::TemplateKind;
 use crate::compiler::families::assets::SourceAssetRole;
 use crate::module_blob::MetadataSourceContext;
 use crate::stored_objects::StoredObject;
+
+pub(super) type StoredShape = (crate::metadata_model::root::ConfigurationShape, bool);
+
+/// Partial import rewrites even a carried V68 template in the target
+/// layout. Do not infer the wire layout from the source's namespaces.
+pub(super) fn template_layout(
+    kind: TemplateKind,
+    platform: crate::platform::PlatformSpec,
+    shape: StoredShape,
+    version: InfobaseConfigSourceVersion,
+) -> Result<crate::platform::FormLayout> {
+    use crate::metadata_model::root::ConfigurationShape::{V68, V76};
+    let measured = matches!(
+        (platform.display(), shape),
+        ("8.3.27.2214", (V68, false))
+            | ("8.5.1.1621", (V68 | V76, false))
+            | ("8.5.4.2145", (V68, false) | (V76, true))
+    );
+    ensure!(
+        measured && platform.xml_version() == version && kind != TemplateKind::AddIn,
+        "no measured partial {kind} writer for {platform}, stored shape {shape:?}, XML {}",
+        version.as_str()
+    );
+    Ok(platform.form_layout())
+}
+
+pub(super) fn existing_scalar_route(
+    platform: crate::platform::PlatformSpec,
+    xml: &[u8],
+) -> Result<bool> {
+    Ok(matches!(
+        template_kind(xml)?,
+        TemplateKind::TextDocument | TemplateKind::BinaryData
+    ) && matches!(
+        platform.display(),
+        "8.3.27.2214" | "8.5.1.1150" | "8.5.1.1529"
+    ))
+}
+
+fn template_kind(xml: &[u8]) -> Result<TemplateKind> {
+    let doc = crate::metadata_model::xml::MetadataXml::parse(xml)?;
+    let name = doc
+        .object()?
+        .child("Properties")
+        .context("missing template properties")?
+        .explicit_scalar("TemplateType")?
+        .context("missing template type")?;
+    Ok(TemplateKind::parse(name)?)
+}
+
+/// On 8.5 a versionless schema in the same request as a versioned layout
+/// can leave temporary members even on native failure. Refuse the whole
+/// combination independently of the order in which owners were resolved.
+pub(super) fn check_mixed_layouts(
+    version: InfobaseConfigSourceVersion,
+    files: &Files,
+    inputs: &Files,
+) -> Result<()> {
+    if version == InfobaseConfigSourceVersion::V2_20 {
+        return Ok(());
+    }
+    let mut schema = None;
+    let mut layout = None;
+    for path in inputs.keys() {
+        if path.ends_with("/Ext/Form.xml") {
+            layout = Some(path);
+        }
+        let Some(folder) = path.strip_suffix("/Ext/Template.xml") else {
+            continue;
+        };
+        let descriptor = files
+            .get(&format!("{folder}.xml"))
+            .with_context(|| format!("no published template for {path}"))?;
+        match template_kind(descriptor)? {
+            TemplateKind::DataCompositionSchema
+            | TemplateKind::DataCompositionAppearanceTemplate
+            | TemplateKind::GeographicalSchema => schema = Some(path),
+            TemplateKind::GraphicalSchema | TemplateKind::HtmlDocument => layout = Some(path),
+            _ => {}
+        }
+    }
+    if let (Some(schema), Some(layout)) = (schema, layout) {
+        return Err(refuse(format!(
+            "unsafe mixed XML versions in partial import of {schema} and {layout}"
+        )));
+    }
+    Ok(())
+}
 
 /// An editor selection covers the top-level object. A partial import needs
 /// the exact descriptor at the end of the stored ownership chain.
@@ -40,16 +129,33 @@ pub(super) fn owner_dialect(
     version.with_context(|| format!("{owner}: missing XML dialect"))
 }
 
-pub(super) fn retained_descriptor(
-    owner: &StoredObject,
-    stored: &mut StoredConfiguration,
-) -> Result<Vec<u8>> {
-    let (export, path) = stored.read_file(&owner.path)?;
-    export
-        .files
-        .get(&path)
-        .cloned()
-        .with_context(|| format!("cannot verify retained descriptor {path}"))
+/// A partial catalog selection may replace its header. Scalar edits require
+/// the full import path, even when the patch codec can encode the new value.
+pub(super) fn check_catalog_scalars(stored: &[u8], requested: &[u8]) -> Result<()> {
+    use crate::metadata_model::xml::MetadataXml;
+    use ibcmd_format_schema::{ObjectKind, ProfileId, ResolvedSchema};
+    let old = MetadataXml::parse(stored)?;
+    let new = MetadataXml::parse(requested)?;
+    let profile = old
+        .version()
+        .and_then(ProfileId::from_xml_version)
+        .context("missing Catalog XML profile")?;
+    let stored = old
+        .object()?
+        .child("Properties")
+        .context("missing stored Catalog properties")?;
+    let requested = new
+        .object()?
+        .child("Properties")
+        .context("missing requested Catalog properties")?;
+    for field in ResolvedSchema::resolve_cached(ObjectKind::Catalog, profile).direct_scalars() {
+        let name = field.xml.tag;
+        ensure!(
+            stored.explicit_scalar(name)? == requested.explicit_scalar(name)?,
+            "partial import cannot change Catalog.{name}"
+        );
+    }
+    Ok(())
 }
 
 pub(super) struct Assets<'a> {
@@ -126,10 +232,10 @@ impl Assets<'_> {
         } else if stored.module_text.is_empty() {
             None
         } else {
-            // A sparse layout keeps the active module, including line endings.
-            let bytes = Arc::new(format!("\u{feff}{}", stored.module_text).into_bytes());
-            self.originals.insert(module, bytes.clone());
-            Some(bytes)
+            // Leave the prior export as the exact comparator for this peer.
+            Some(Arc::new(
+                format!("\u{feff}{}", stored.module_text).into_bytes(),
+            ))
         };
         let items = format!("{}/Ext/Form/Items/", owner.folder);
         self.include_folder(&items)?;
@@ -148,7 +254,10 @@ impl Assets<'_> {
     }
 
     pub(super) fn help(&mut self, owner: &StoredObject, descriptor: &[u8]) -> Result<()> {
-        let index = format!("{}/Ext/Help.xml", owner.folder);
+        let Some(route) = SourceAssetRegistry.route(&owner.kind, SourceAssetRole::Help) else {
+            return Ok(());
+        };
+        let index = format!("{}/{}", owner.folder, route.relative_path());
         let folder = format!("{}/Ext/Help/", owner.folder);
         if !self.selected.contains(&index)
             && !self.selected.iter().any(|path| path.starts_with(&folder))
@@ -165,6 +274,10 @@ impl Assets<'_> {
             Some(self.context),
         )?
         .context("missing selected help index")?;
+        ensure!(
+            row.body_id == format!("{}{}", owner.uuid, route.suffix()),
+            "selected help does not match the stored owner of {index}"
+        );
         self.stage(row.body_id, row.blob)
     }
 
@@ -187,11 +300,19 @@ impl Assets<'_> {
         self.context.cached_descriptor_context(|| {
             let held = &self.source.held;
             let root = held.canonical_root();
-            let files = held
-                .baseline()
-                .files()
-                .filter(|file| is_descriptor_xml(file.path()))
-                .map(|file| Ok((root.join(file.path()), held.source_bytes(file.path())?)))
+            let snapshot = self
+                .context
+                .original_source()
+                .context("missing metadata snapshot")?;
+            let files = snapshot
+                .original_digests()
+                .context("missing descriptor census")?
+                .filter(|(path, _)| is_descriptor_xml(path))
+                .map(|(name, _)| {
+                    let path = root.join(name);
+                    let bytes = snapshot.read_original_path(&path)?;
+                    Ok((path, bytes))
+                })
                 .collect::<Result<Vec<_>>>()?;
             Ok(DescriptorContext {
                 root: root.to_owned(),
@@ -223,25 +344,21 @@ impl Assets<'_> {
         &mut self,
         owner: &StoredObject,
         xml: &[u8],
-        stored: &mut StoredConfiguration,
+        files: &Files,
+        platform: crate::platform::PlatformSpec,
+        shape: StoredShape,
     ) -> Result<()> {
         use crate::compiler::bodies::template::{
-            TemplateKind, TemplateSource, compile_evidenced_template,
-            compile_scalar_source_template,
+            TemplateSource, compile_evidenced_template, compile_scalar_source_template,
         };
-        let declared = |xml: &[u8]| -> Result<TemplateKind> {
-            let doc = crate::metadata_model::xml::MetadataXml::parse(xml)?;
-            let name = doc
-                .object()?
-                .child("Properties")
-                .context("missing template properties")?
-                .explicit_scalar("TemplateType")?
-                .context("missing template type")?;
-            Ok(TemplateKind::parse(name)?)
-        };
-        let kind = declared(xml)?;
+        let retained = files
+            .get(&owner.path)
+            .context("missing retained template")?;
+        let kind = template_kind(xml)?;
+        let layout = template_layout(kind, platform, shape, self.source.version)?;
+        let modern = layout >= crate::platform::FormLayout::V8_5_1;
         ensure!(
-            kind == declared(&retained_descriptor(owner, stored)?)?,
+            kind == template_kind(retained)?,
             "selected template type differs from the retained descriptor"
         );
         let path = format!("{}/Ext/{}", owner.folder, kind.source_file());
@@ -255,7 +372,21 @@ impl Assets<'_> {
         let source = Some(self.context);
         let blob = match kind {
             TemplateKind::TextDocument | TemplateKind::BinaryData => {
-                compile_scalar_source_template(kind, &bytes)?
+                let compiled = compile_scalar_source_template(kind, &bytes)?;
+                if owner.kind == COMMON_TEMPLATE_KIND {
+                    let typed = if kind == TemplateKind::TextDocument {
+                        ScalarTemplateKind::Text
+                    } else {
+                        ScalarTemplateKind::Binary
+                    };
+                    let previous = self
+                        .published
+                        .get(&key)
+                        .context("missing scalar CommonTemplate body")?;
+                    validate_retained_scalar_template_body(typed, suffix, previous)?;
+                    validate_retained_scalar_template_body(typed, suffix, &compiled)?;
+                }
+                compiled
             }
             TemplateKind::SpreadsheetDocument => {
                 let packed = compile_evidenced_template(
@@ -266,21 +397,74 @@ impl Assets<'_> {
                         number_format_hint: None,
                     },
                 )?;
-                crate::mssql::spreadsheet_template_for_platform(&bytes, packed, source)?
+                if modern {
+                    crate::mssql::modern_spreadsheet_template(packed)?
+                } else {
+                    packed
+                }
             }
-            TemplateKind::DataCompositionSchema => {
+            TemplateKind::DataCompositionSchema
+            | TemplateKind::DataCompositionAppearanceTemplate => {
+                let xml = if modern {
+                    ibcmd_1c_text::declare_palette_namespace_beside_style(bytes.as_ref().clone())
+                } else {
+                    ibcmd_xml::palette::strip_unused_palette_namespace(bytes.as_ref().clone())
+                };
+                if kind == TemplateKind::DataCompositionSchema {
+                    self.include_folder(&format!("{}/Ext/Template/", owner.folder))?;
+                    crate::mssql::compile_dcs_template_file(
+                        &self.source.held.canonical_root().join(&path),
+                        &xml,
+                        source,
+                    )?
+                } else {
+                    compile_evidenced_template(kind, TemplateSource::Bytes(&xml))?
+                }
+            }
+            TemplateKind::GeographicalSchema => {
+                let plain = ibcmd_xml::compile_geographical_schema_xml(&bytes)
+                    .map_err(|error| anyhow!("cannot compile {kind} at {path}: {error}"))?;
+                if modern {
+                    let text = crate::mssql_dump::up_convert_primitives_8_5_1_in_place(
+                        std::str::from_utf8(&plain)?,
+                    );
+                    crate::module_blob::deflate_raw(text.as_bytes())?
+                } else {
+                    crate::module_blob::deflate_raw(&plain)?
+                }
+            }
+            TemplateKind::HtmlDocument => {
                 self.include_folder(&format!("{}/Ext/Template/", owner.folder))?;
-                crate::mssql::compile_dcs_template_file(
-                    &self.source.held.canonical_root().join(&path),
-                    &bytes,
+                let props = crate::module_blob::parse_simple_metadata_xml_properties(xml)?;
+                let row = crate::mssql::html_template_source_row(
+                    &self.source.held.canonical_root().join(&owner.path),
+                    &props,
                     source,
                 )?
+                .with_context(|| format!("missing {kind} index at {path}"))?;
+                ensure!(row.body_id == key, "wrong {kind} owner at {path}");
+                row.blob
             }
             TemplateKind::GraphicalSchema => {
                 self.include_folder(&format!("{}/Ext/Template/Items/", owner.folder))?;
-                return self.model_body(owner, xml, &path);
+                let previous = files
+                    .get(&path)
+                    .with_context(|| format!("missing retained {path}"))?;
+                let stored = self
+                    .published
+                    .get(&key)
+                    .context("missing retained GraphicalSchema")?;
+                let context = self.descriptors()?;
+                let row = crate::metadata_model::bodies_flowchart::partial_graphical_schema_row(
+                    &self.source.held.canonical_root().join(&path),
+                    &context,
+                    &crate::module_blob::inflate_raw(stored)?,
+                    previous,
+                    &bytes,
+                )?;
+                crate::module_blob::deflate_raw(&crate::metadata_model::brace::serialize_row(&row))?
             }
-            _ => {
+            TemplateKind::AddIn => {
                 return Err(refuse(format!(
                     "no verified partial writer for {kind} at {path}"
                 )));
@@ -293,7 +477,7 @@ impl Assets<'_> {
         &mut self,
         owner: &StoredObject,
         xml: &[u8],
-        stored: &mut StoredConfiguration,
+        retained: &[u8],
     ) -> Result<()> {
         let Some(route) = SourceAssetRegistry.route(&owner.kind, SourceAssetRole::Predefined)
         else {
@@ -308,8 +492,7 @@ impl Assets<'_> {
         if self.selected.contains(&owner.path) {
             self.model_body(owner, xml, &path)
         } else {
-            let retained = retained_descriptor(owner, stored)?;
-            self.model_body(owner, &retained, &path)
+            self.model_body(owner, retained, &path)
         }
     }
 
@@ -362,17 +545,14 @@ impl Assets<'_> {
         &mut self,
         owner: &StoredObject,
         xml: &[u8],
-        stored: &mut StoredConfiguration,
+        retained: &[u8],
     ) -> Result<()> {
         let group = |bytes: &[u8]| -> Result<String> {
             crate::mssql::configuration_asset_owner_uuid_in_xml(std::str::from_utf8(bytes)?)
                 .context("missing or ambiguous configuration module group")
         };
         let id = group(xml)?;
-        ensure!(
-            id == group(&retained_descriptor(owner, stored)?)?,
-            "configuration module group changed"
-        );
+        ensure!(id == group(retained)?, "configuration module group changed");
         for route in SourceAssetRegistry.module_routes(&owner.kind) {
             let path = route.relative_path();
             if self.selected.contains(path) {
@@ -386,13 +566,12 @@ impl Assets<'_> {
         &mut self,
         owner: &StoredObject,
         xml: &[u8],
-        stored: &mut StoredConfiguration,
+        retained: &[u8],
     ) -> Result<()> {
         let folder = format!("{}/Commands/", owner.folder);
         let route = SourceAssetRegistry
             .route("Command", SourceAssetRole::CommandModule)
             .context("command module route missing")?;
-        let mut retained = None;
         let selected = self.selected;
         for path in selected
             .range(folder.clone()..)
@@ -404,12 +583,9 @@ impl Assets<'_> {
             if relative != route.relative_path() {
                 continue;
             }
-            if retained.is_none() {
-                retained = Some(retained_descriptor(owner, stored)?);
-            }
             let id = command_id(xml, name)?;
             ensure!(
-                id == command_id(retained.as_deref().context("missing command owner")?, name)?,
+                id == command_id(retained, name)?,
                 "selected command {path} does not match the stored command"
             );
             self.module(path, format!("{id}{}", route.suffix()), xml)?;
@@ -441,4 +617,87 @@ fn command_id(xml: &[u8], name: &str) -> Result<uuid::Uuid> {
     let id = uuid::Uuid::parse_str(command.attr("uuid").context("command UUID missing")?)?;
     ensure!(!id.is_nil(), "nil command UUID");
     Ok(id)
+}
+
+type Files = BTreeMap<String, Arc<Vec<u8>>>;
+
+struct Before {
+    root: PathBuf,
+    files: std::sync::Mutex<Files>,
+}
+
+impl crate::mssql_dump::FileSink for Before {
+    fn accept(&self, path: &Path, bytes: &[u8]) -> Result<()> {
+        let relative = path
+            .strip_prefix(&self.root)?
+            .to_str()
+            .context("non-Unicode stored export path")?
+            .replace('\\', "/");
+        if relative.eq_ignore_ascii_case("ConfigDumpInfo.xml") {
+            return Ok(());
+        }
+        let mut files = self
+            .files
+            .lock()
+            .map_err(|_| anyhow!("stored export failed"))?;
+        ensure!(
+            files
+                .insert(relative.clone(), Arc::new(bytes.to_vec()))
+                .is_none(),
+            "duplicate stored export path {relative}"
+        );
+        Ok(())
+    }
+}
+
+/// Use the same exporter and dialect for both sides of the guard. The sink
+/// owns the export in memory and never writes into the caller's source tree.
+pub(super) fn export_before(
+    published: &Files,
+    version: InfobaseConfigSourceVersion,
+) -> Result<Files> {
+    let _engine = ibcmd_cancel::engine();
+    let sink = Arc::new(Before {
+        root: std::env::temp_dir().join("ibcmd-rs-before-selection"),
+        files: std::sync::Mutex::new(Files::new()),
+    });
+    crate::mssql_dump::export_staged_state(
+        crate::mssql_dump::StateBase::Memory(published),
+        &[],
+        &[],
+        version,
+        &sink.root,
+        sink.clone(),
+    )?;
+    let mut files = sink
+        .files
+        .lock()
+        .map_err(|_| anyhow!("stored export failed"))?;
+    Ok(std::mem::take(&mut *files))
+}
+
+/// Native import rebuilds an entire Help row even for one HTML page. When
+/// _files is absent it drops the old attachments and warns about the links.
+/// A present but incomplete directory still has to pass the ordinary guard.
+pub(super) fn missing_help_attachments(
+    before: &mut Files,
+    inputs: &Files,
+    inventory: &crate::mssql_source_change::SourceInventory,
+) -> Vec<String> {
+    let mut warnings = Vec::new();
+    before.retain(|path, _| {
+        let Some((owner, _)) = path.rsplit_once("/Ext/Help/_files/") else {
+            return true;
+        };
+        if inputs.contains_key(&format!("{owner}/Ext/Help.xml"))
+            && inventory.directory_absent(&format!("{owner}/Ext/Help/_files"))
+        {
+            warnings.push(format!(
+                "Partial import removed help attachment {path} because _files is absent"
+            ));
+            return false;
+        }
+        true
+    });
+    warnings
 }
