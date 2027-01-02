@@ -124,7 +124,19 @@ pub(crate) fn compile_source_rows_offline_with_base(
         std::collections::HashMap::<String, std::collections::BTreeSet<String>>::new();
     let mut donor_paths = Vec::new();
     let mut retained_layouts = std::collections::HashMap::new();
+    let mut changed = std::collections::HashSet::<&str>::new();
+    let mut target = None;
     let (main, mut register_descriptors, external_owner) = match context {
+        Some(crate::load::CompileContext::Main {
+            changed: paths,
+            platform,
+        }) => {
+            changed.extend(paths.iter().map(String::as_str));
+            target = platform.and_then(|p| {
+                ibcmd_format_schema::ProfileId::from_xml_version(p.xml_version().as_str())
+            });
+            (None, Default::default(), None)
+        }
         Some(crate::load::CompileContext::Extension(ctx)) => (Some(ctx.main), ctx.restored, None),
         Some(crate::load::CompileContext::External(owner)) => {
             (None, Default::default(), Some(owner))
@@ -133,7 +145,8 @@ pub(crate) fn compile_source_rows_offline_with_base(
     };
     let mut register_ids = std::collections::BTreeSet::new();
     let mut in_base = |xml: &PathBuf| -> Result<bool> {
-        let fresh = fresh.contains(&relative(xml));
+        let path = relative(xml);
+        let fresh = fresh.contains(&path);
         let bytes =
             fs::read(xml).with_context(|| format!("failed to read XML {}", xml.display()))?;
         let properties = parse_simple_metadata_xml_properties(&bytes)?;
@@ -146,13 +159,13 @@ pub(crate) fn compile_source_rows_offline_with_base(
                 ibcmd_schema::metadata_kind::ENUM_KIND | ibcmd_schema::metadata_kind::REPORT_KIND
             )
             && let Some(stored) = base_rows_for_structure.get(&properties.uuid)
-            && (fresh || !same_children(&bytes, stored))
+            && (fresh || changed.contains(path.as_str()) && !same_children(&bytes, stored))
         {
             let row = brace::parse_row_strict(stored.as_bytes())?;
             if let Some(layout) =
                 ibcmd_metadata_model::metadata_model::RecordLayout::stored(&properties.kind, &row)?
             {
-                retained_layouts.insert(xml.clone(), layout);
+                retained_layouts.insert(xml.clone(), (layout, target));
             }
             return Ok(false);
         }
@@ -458,8 +471,7 @@ fn collections_layout(node: &Brace) -> Option<(usize, usize)> {
     None
 }
 
-/// A current metadata header may have an adoption tail of variable length.
-fn inline_header_id(fields: &[Brace]) -> Option<&str> {
+fn is_v4_header(fields: &[Brace]) -> bool {
     use ibcmd_format_schema::md_object::MdHeaderRevision;
 
     let [
@@ -471,27 +483,35 @@ fn inline_header_id(fields: &[Brace]) -> Option<&str> {
         ..,
     ] = fields
     else {
-        return None;
+        return false;
     };
-    let header = MdHeaderRevision::from_tag(tag.as_atom()?)?;
-    if !matches!(header, MdHeaderRevision::V3 | MdHeaderRevision::V4)
-        || fields.len() < header.spec()?.fixed_arity()
+    if tag.as_atom() != Some(MdHeaderRevision::V4.tag())
+        || !MdHeaderRevision::V4
+            .spec()
+            .is_some_and(|spec| fields.len() >= spec.fixed_arity())
     {
-        return None;
+        return false;
     }
-    let [revision, reserved, id] = identity.as_list()? else {
-        return None;
-    };
-    let id = id.as_atom()?;
-    (revision.as_atom() == Some("1")
-        && reserved.as_atom() == Some("0")
-        && uuid::Uuid::parse_str(id).is_ok())
-    .then_some(id)
+    matches!(identity.as_list(), Some([version, reserved, id])
+        if version.as_atom() == Some("1")
+            && reserved.as_atom() == Some("0")
+            && id.as_atom().is_some_and(|id| uuid::Uuid::parse_str(id).is_ok()))
 }
 
+/// A current metadata header may have an adoption tail of variable length.
 fn metadata_header_id(node: &Brace) -> Option<&str> {
     let fields = node.as_list()?;
-    inline_header_id(fields).or_else(|| fields.iter().find_map(metadata_header_id))
+    if (fields.first().and_then(Brace::as_atom) == Some("3") || is_v4_header(fields))
+        && fields.get(2).and_then(Brace::as_str).is_some()
+        && let Some([revision, reserved, id]) = fields.get(1).and_then(Brace::as_list)
+        && revision.as_atom() == Some("1")
+        && reserved.as_atom() == Some("0")
+        && let Some(id) = id.as_atom()
+        && uuid::Uuid::parse_str(id).is_ok()
+    {
+        return Some(id);
+    }
+    fields.iter().find_map(metadata_header_id)
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -701,12 +721,20 @@ fn patch_child_headers(
         let Some(items) = node.as_list_mut() else {
             return;
         };
-        if let Some((header, present)) = inline_header_id(items).and_then(|id| headers.get(id))
-            && let Some(source) = header.as_list()
-        {
-            for (index, present) in present.iter().enumerate() {
-                if *present {
-                    items[index + 2] = source[index + 2].clone();
+        if items.first().and_then(Brace::as_atom) == Some("3") || is_v4_header(items) {
+            let uuid = items
+                .get(1)
+                .and_then(Brace::as_list)
+                .and_then(|v| v.get(2))
+                .and_then(Brace::as_atom);
+            if let Some((header, present)) = uuid.and_then(|uuid| headers.get(uuid))
+                && let Some(source) = header.as_list()
+                && items.len() >= 5
+            {
+                for (index, present) in present.iter().enumerate() {
+                    if *present {
+                        items[index + 2] = source[index + 2].clone();
+                    }
                 }
             }
         }

@@ -52,8 +52,7 @@ use crate::{
         compile_common_module_descriptor_blob, compile_or_patch_descriptor_blob,
     },
     module_blob::{
-        pack_command_interface_blob_from_xml, pack_form_body_blob_from_form_xml,
-        patch_versions_blob_bytes_allowing_additions,
+        pack_command_interface_blob_from_xml, patch_versions_blob_bytes_allowing_additions,
     },
     mssql_dump::StorageImageSourceExportReport,
     profile_registry::{BUNDLED_PROFILES, ProfileRegistryLimits, load_profile_registry},
@@ -188,6 +187,8 @@ pub struct CfOverlayReport {
     pub overlay: Option<OverlayReport>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub publication: Option<CfOverlayPublicationReport>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
     pub errors: Vec<CfDiagnostic>,
 }
 
@@ -783,13 +784,15 @@ fn bootstrap(
             format!("failed to load target profiles: {source:#}"),
         )
     })?;
-    let xml_222 = args.source_version == crate::legacy_version::InfobaseConfigSourceVersion::V2_22;
+    use crate::legacy_version::InfobaseConfigSourceVersion;
+    let xml_222 = args.source_version == InfobaseConfigSourceVersion::V2_22;
     let source_platform = args.platform.or_else(|| {
         (extension || xml_222)
             .then(|| crate::platform::for_xml_version(args.source_version).ok())
             .flatten()
     });
-    if target_unspecified
+    if (args.base_free || extension || args.source_version != InfobaseConfigSourceVersion::V2_20)
+        && target_unspecified
         && let Some(platform) = source_platform
         && let Some(profile) = platform_target_profile(&profiles, platform)
     {
@@ -857,7 +860,13 @@ fn bootstrap(
             format!("target profile `{profile_id}` names no storage profile"),
         ));
     };
-    let target_xml = crate::mssql::base_free_cf::descriptor_target(target);
+    // For source-only 2.20/2.21 the default profile selects the container.
+    // No 8.3.27 writer was requested. Keep the mode-based record selection.
+    let target_xml = if target_unspecified && source_platform.is_none() {
+        None
+    } else {
+        crate::mssql::base_free_cf::descriptor_target(target)
+    };
     if args.base_free {
         return bootstrap_base_free(args, storage_profile, target_xml);
     }
@@ -2044,11 +2053,47 @@ struct OverlaySource {
 }
 
 struct CliOverlayCodec<'a> {
+    forms: Option<BTreeMap<String, Vec<u8>>>,
+    platform: Option<crate::platform::PlatformSpec>,
+    warnings: Vec<String>,
+    unchanged_forms: BTreeSet<String>,
     sources: BTreeMap<&'a str, &'a OverlaySource>,
     is_extension: bool,
 }
 
 impl OverlayCodec for CliOverlayCodec<'_> {
+    fn prepare_with_packed(
+        &mut self,
+        target: &StoragePatchTarget,
+        entries: &[StorageEntry],
+        packed: &BTreeMap<&str, &[u8]>,
+    ) -> Result<(), String> {
+        if self.forms.is_none()
+            && self
+                .sources
+                .get(target.key().as_str())
+                .is_some_and(|input| input.family == OverlaySourceFamily::FormXml)
+        {
+            let requests = self
+                .sources
+                .iter()
+                .filter(|(_, input)| input.family == OverlaySourceFamily::FormXml)
+                .map(|(&name, input)| (name, input.bytes.as_slice()))
+                .collect();
+            let rebuilt = crate::mssql_dump::rebuild_overlay_forms_with_packed(
+                entries,
+                packed,
+                requests,
+                self.is_extension,
+                self.platform,
+            )
+            .map_err(|error| format!("{error:#}"))?;
+            self.warnings = rebuilt.warnings;
+            self.forms = Some(rebuilt.rows);
+        }
+        Ok(())
+    }
+
     fn resolve_needs_base(
         &mut self,
         target: &StoragePatchTarget,
@@ -2085,8 +2130,15 @@ impl OverlayCodec for CliOverlayCodec<'_> {
                     .map(|packed| packed.blob)
             }
             OverlaySourceFamily::FormXml => {
-                pack_form_body_blob_from_form_xml(base.packed_payload(), &source.bytes, None)
-                    .map(|packed| packed.blob)
+                let blob = self
+                    .forms
+                    .as_mut()
+                    .and_then(|forms| forms.remove(key))
+                    .ok_or_else(|| format!("no rebuilt Form.xml for {key}"))?;
+                if blob == base.packed_payload() {
+                    self.unchanged_forms.insert(key.to_owned());
+                }
+                Ok(blob)
             }
         };
         packed.map_err(|error| format!("{error:#}"))
@@ -2097,7 +2149,15 @@ impl OverlayCodec for CliOverlayCodec<'_> {
         base: &StorageEntry,
         changed_keys: &[String],
     ) -> Result<Vec<u8>, String> {
-        patch_versions_blob_bytes_allowing_additions(base.packed_payload(), changed_keys, true)
+        let changed = changed_keys
+            .iter()
+            .filter(|key| !self.unchanged_forms.contains(*key))
+            .cloned()
+            .collect::<Vec<_>>();
+        if changed.is_empty() {
+            return Ok(base.packed_payload().to_vec());
+        }
+        patch_versions_blob_bytes_allowing_additions(base.packed_payload(), &changed, true)
             .map(|patched| patched.blob)
             .map_err(|error| format!("{error:#}"))
     }
@@ -2115,6 +2175,12 @@ impl OverlayCodec for CliOverlayCodec<'_> {
         base: &StorageEntry,
         changed_entries: &[(String, Vec<u8>)],
     ) -> Result<Vec<u8>, String> {
+        if changed_entries
+            .iter()
+            .all(|(key, _)| self.unchanged_forms.contains(key))
+        {
+            return Ok(base.packed_payload().to_vec());
+        }
         crate::load::update_configinfo_entry(base, changed_entries)
             .map_err(|error| format!("{error:#}"))
     }
@@ -2235,39 +2301,86 @@ fn overlay(args: CfOverlayArgs) -> Result<CfCommandReport, CfCommandError> {
     })?;
     let provenance = StorageProvenance::new("offline CF CLI overlay base")
         .expect("static CF overlay provenance is valid");
-    let archive = decode_archive_uniform(
-        input,
-        limits,
-        source_profile,
-        provenance,
-        payload_encoding(args.compression),
-    )
-    .map_err(|source| {
+    let started = std::time::Instant::now();
+    let encoding = payload_encoding(args.compression);
+    let packed = encoding == PayloadEncoding::RawDeflate
+        && sources
+            .iter()
+            .any(|source| source.family == OverlaySourceFamily::FormXml);
+    let invalid = |source: &dyn Error| {
         overlay_failure(
             &args,
             profile.clone(),
             "invalid_archive",
             format!("failed to decode base CF archive: {source}"),
         )
-    })?;
-    let has_entry = |name: &str| {
-        archive
-            .image()
-            .entries()
-            .iter()
-            .any(|entry| entry.logical_key().as_str() == name)
     };
-    let is_extension = !has_entry("versions") && has_entry("configinfo") && !has_entry("root");
     let mut codec = CliOverlayCodec {
+        forms: None,
+        platform: args.platform,
+        warnings: Vec::new(),
+        unchanged_forms: BTreeSet::new(),
         sources: sources
             .iter()
             .map(|source| (source.key.as_str(), source))
             .collect(),
-        is_extension,
+        is_extension: false,
     };
-    let published = publish_overlay_new(&archive, &patch, &mut codec, &args.output, limits)
-        .map_err(|source| overlay_publish_failure(&args, profile.clone(), &source))?;
+    let extension = |versions: bool, info: bool, root: bool| !versions && info && !root;
+    let published = if packed {
+        let base = ibcmd_cf::writer::PackedOverlayBase::open(
+            input,
+            limits,
+            source_profile,
+            provenance,
+            &patch,
+            crate::mssql_dump::is_overlay_form_reference,
+        )
+        .map_err(|error| invalid(error.as_ref()))?;
+        codec.is_extension = extension(
+            base.has_service("versions"),
+            base.has_service("configinfo"),
+            base.has_service("root"),
+        );
+        if std::env::var("IBCMD_RS_PROFILE_NATIVE_INVENTORY").is_ok_and(|v| v == "1") {
+            eprintln!(
+                "cf overlay container: read_ms={}",
+                started.elapsed().as_millis()
+            );
+        }
+        base.publish(&patch, &mut codec, &args.output)
+    } else {
+        let archive = decode_archive_uniform(input, limits, source_profile, provenance, encoding)
+            .map_err(|error| invalid(&error))?;
+        codec.is_extension = extension(
+            archive.entry("versions").is_some(),
+            archive.entry("configinfo").is_some(),
+            archive.entry("root").is_some(),
+        );
+        publish_overlay_new(&archive, &patch, &mut codec, &args.output, limits)
+    }
+    .map_err(|source| overlay_publish_failure(&args, profile.clone(), &source))?;
 
+    let mut report = published.overlay;
+    if !codec.unchanged_forms.is_empty() {
+        use ibcmd_cf::overlay::OverlayChangeSource;
+
+        // The plan includes requested entries and service refreshes even
+        // when the codec returned the original packed bytes.
+        let planned = report.changes.len();
+        report.changes.retain(|change| {
+            if change.before_sha256 != change.after_sha256 {
+                return true;
+            }
+            match change.source {
+                OverlayChangeSource::Versions => report.versions_updated = false,
+                OverlayChangeSource::ConfigInfo => report.configinfo_updated = false,
+                _ => return !codec.unchanged_forms.contains(&change.logical_key),
+            }
+            false
+        });
+        report.preserved_entries += planned - report.changes.len();
+    }
     let publication = CfOverlayPublicationReport {
         revision: match published.publication.write.revision {
             Revision::Format15 => "format15",
@@ -2285,8 +2398,9 @@ fn overlay(args: CfOverlayArgs) -> Result<CfCommandReport, CfCommandError> {
         output: display_path(&args.output),
         source_version: args.source_version.as_str(),
         profile,
-        overlay: Some(published.overlay),
+        overlay: Some(report),
         publication: Some(publication),
+        warnings: codec.warnings,
         errors: Vec::new(),
     }))
 }
@@ -2330,6 +2444,8 @@ fn load_overlay_sources(args: &CfOverlayArgs) -> Result<Vec<OverlaySource>, Stri
             OverlaySourceFamily::CommandInterface,
             args.command_interfaces.as_slice(),
         ),
+        // The compiler preserves request order. The first form sees every
+        // descriptor and predefined-data replacement, regardless of argv order.
         (OverlaySourceFamily::FormXml, args.form_xml.as_slice()),
     ];
     let mut sources = Vec::new();
@@ -2429,6 +2545,7 @@ fn overlay_failure_many(
             profile,
             overlay: None,
             publication: None,
+            warnings: Vec::new(),
             errors,
         })),
     }

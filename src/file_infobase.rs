@@ -371,7 +371,7 @@ pub(crate) fn import(
             session,
             &identity,
             ObjectConfigSource::Import,
-            config.staging_platform,
+            config.file_platform,
             &mut stage,
             |_| {
                 crate::cancel::check().map_err(|error| {
@@ -389,7 +389,7 @@ pub(crate) fn import(
         (stage, publication)
     } else {
         let storage = session.require_main_config()?;
-        let warning = stage_warning(storage, config.staging_platform)?;
+        let warning = stage_warning(storage, config.file_platform)?;
         let file_854 = session.has_object_tables()? || config.targets_file_854()?;
         if file_854 && purpose == StagePurpose::Creation {
             require_classic_xml(&source_root)?;
@@ -655,6 +655,7 @@ fn plan_target(
             source_root,
             published,
             source_version,
+            platform,
             args,
             &mut warnings,
             &mut added_forms,
@@ -773,7 +774,7 @@ fn load_cf_with_check(
     let warning = if objects {
         None
     } else {
-        stage_warning(source.storage, config.staging_platform)?
+        stage_warning(source.storage, config.file_platform)?
     };
     let mut entries = cf_entries(input)?;
     let mut mode = None;
@@ -831,7 +832,7 @@ fn load_cf_with_check(
             session,
             source.source_identity(),
             ObjectConfigSource::CfLoad,
-            config.staging_platform,
+            config.file_platform,
             &mut stage,
             guard,
         )
@@ -1043,6 +1044,7 @@ fn load_onto_target(
     source_root: &Path,
     published: BTreeMap<String, Vec<u8>>,
     source_version: InfobaseConfigSourceVersion,
+    platform: Option<PlatformSpec>,
     args: &InfobaseConfigImportArgs,
     warnings: &mut Vec<String>,
     added_forms: &mut Vec<String>,
@@ -1053,7 +1055,14 @@ fn load_onto_target(
         let output = scratch.join("staged.cf");
         crate::mssql_dump::config_save::write_rows_cf(published, &base, false)
             .context("не удалось собрать .cf из CONFIG файловой базы")?;
-        match crate::load::load_file_edit(source_root, &base, &output, source_version, None) {
+        match crate::load::load_file_edit(
+            source_root,
+            &base,
+            &output,
+            source_version,
+            platform,
+            None,
+        ) {
             Ok(report) => {
                 warnings.extend(report.warnings);
                 *added_forms = report.added_forms;
@@ -1302,6 +1311,7 @@ mod tests {
             ),
             xml_version_given: true,
             file_infobase: Some(path.clone()),
+            file_platform: None,
             staging_platform: None,
             postgres_snapshot: None,
             trust_server_certificate: false,
