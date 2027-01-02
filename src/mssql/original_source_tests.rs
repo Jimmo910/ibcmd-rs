@@ -201,6 +201,24 @@ fn held_form_resolves_external_roles_and_rejects_unverified_visibility_changes()
         )
     };
     let xml = role_form(role);
+    let events = xml.replace(
+        "<ContextMenu name=\"Menu\"",
+        r#"<Events><Event name="OnHover">Hover</Event><Event name="OnSelectedRowsSetChange">SelectRows</Event></Events><ContextMenu name="Menu""#,
+    );
+    let table =
+        ibcmd_form_writer::pack_native_form_body_blob_through(events.as_bytes(), None, None, None)?;
+    let crate::mssql_dump::ImportFormReadback::Xml(modern) =
+        crate::mssql_dump::extract_import_form_xml(&table.blob, true, false)?
+    else {
+        anyhow::bail!("table events require no object names");
+    };
+    let modern = std::str::from_utf8(&modern)?;
+    for name in ["OnHover", "OnSelectedRowsSetChange"] {
+        assert!(
+            modern.contains(&format!(r#"<Event name="{name}""#)),
+            "{name}"
+        );
+    }
     let named = role_form("Role.Missing");
     fixture.write("CommonForms/Item/Ext/Form.xml", named.as_bytes());
     let descriptor = br#"<MetaDataObject version="2.20"><CommonForm uuid="bbbbbbbb-0000-4000-8000-000000000001"><Properties><Name>Item</Name><FormType>Managed</FormType></Properties></CommonForm></MetaDataObject>"#;
@@ -229,6 +247,11 @@ fn held_form_resolves_external_roles_and_rejects_unverified_visibility_changes()
     };
     assert!(pack(&named, Some(&source)).is_err());
     assert_eq!(stage(&source)?, original.blob);
+    let forms = FormImports::new(&fixture.0);
+    stage_field_with_warnings(&fixture, &original.blob, Some(&source), Some(&forms))?;
+    let warning = forms.warnings_for(|_| true).join("\n");
+    assert!(warning.contains("not checked, no names: 1"), "{warning}");
+    assert!(!warning.contains(role), "{warning}");
     let changed = named.replace(">false<", ">true<");
     fixture.write("CommonForms/Item/Ext/Form.xml", changed.as_bytes());
     source = fixture.source();
@@ -347,7 +370,7 @@ fn stage_field_with_warnings(
     })
 }
 
-const FIELD_INPUTS: [(&str, &str, &str, &str, &str); 4] = [
+const FIELD_INPUTS: [(&str, &str, &str, &str, &str); 9] = [
     (
         "2.20",
         "Object",
@@ -376,11 +399,75 @@ const FIELD_INPUTS: [(&str, &str, &str, &str, &str); 4] = [
         "<Picture><xr:Ref>CommonPicture.Icon</xr:Ref><xr:LoadTransparent>true</xr:LoadTransparent></Picture>",
         "CommonPictures/Icon.xml",
     ),
+    (
+        "2.20",
+        "Object.Enabled",
+        "cfg:ConstantsSet",
+        "",
+        "Constants/Enabled.xml",
+    ),
+    (
+        "2.20",
+        "Object.RegisterRecords.Totals",
+        "cfg:DocumentObject.Entry",
+        "",
+        "AccountingRegisters/Totals.xml",
+    ),
+    (
+        "2.20",
+        "Object.Code",
+        "cfg:CatalogRef.Entry</v8:Type><v8:Type>cfg:CatalogRef.Other",
+        "",
+        "Catalogs/Entry.xml",
+    ),
+    (
+        "2.20",
+        "Object",
+        "d5p1:Chart",
+        "",
+        "StyleItems/ChartInk.xml",
+    ),
+    (
+        "2.20",
+        "Object",
+        "xs:string",
+        "",
+        "CommandGroups/Actions.xml",
+    ),
 ];
+
+fn field_request(
+    fixture: &Fixture,
+    version: &str,
+    path: &str,
+    ty: &str,
+    property: &str,
+    file: &str,
+) -> String {
+    let xml = field_form(version, path, ty, property);
+    match file {
+        "AccountingRegisters/Totals.xml" => {
+            fixture.write("Documents/Entry.xml", br#"<MetaDataObject><Document uuid="aaaaaaaa-aaaa-4aaa-aaaa-aaaaaaaaaaaa"><Properties><Name>Entry</Name></Properties></Document></MetaDataObject>"#);
+            xml
+        }
+        "StyleItems/ChartInk.xml" => {
+            let settings = include_str!("../../tests/fixtures/native-evidence/8.3.27.2214/form-chart-series-count/native/zero-series-settings.xml")
+                .replace("<d4p1:ttlColor>#FFFFFF", "<d4p1:ttlColor>style:ChartInk");
+            xml.replace("<Form ", r#"<Form xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xmlns:d5p1="http://v8.1c.ru/8.2/data/chart" xmlns:v8ui="http://v8.1c.ru/8.1/data/ui" xmlns:style="http://v8.1c.ru/8.1/data/ui/style" "#)
+                .replace("</Attribute>", &format!("{settings}</Attribute>"))
+        }
+        "CommandGroups/Actions.xml" => {
+            fixture.write("CommonCommands/Run.xml", br#"<MetaDataObject><CommonCommand uuid="aaaaaaaa-aaaa-4aaa-aaaa-aaaaaaaaaaaa"><Properties><Name>Run</Name></Properties></CommonCommand></MetaDataObject>"#);
+            xml.replace("</Form>", r#"<CommandInterface><NavigationPanel><Item><Command>CommonCommand.Run</Command>
+                <Type>Added</Type><CommandGroup>CommandGroup.Actions</CommandGroup></Item></NavigationPanel></CommandInterface></Form>"#)
+        }
+        _ => xml,
+    }
+}
 
 #[test]
 fn missing_field_inputs_still_allow_a_stored_form_edit() -> Result<()> {
-    for (version, path, ty, property, _) in FIELD_INPUTS {
+    for (version, path, ty, property, file) in FIELD_INPUTS {
         let fixture = Fixture::new();
         let descriptor = std::str::from_utf8(FIELD_DESCRIPTOR)?.replace("2.20", version);
         fixture.write("CommonForms/Item.xml", descriptor.as_bytes());
@@ -391,13 +478,29 @@ fn missing_field_inputs_still_allow_a_stored_form_edit() -> Result<()> {
             None,
             None,
         )?;
-        let request = field_form(version, path, ty, property);
+        let request = field_request(&fixture, version, path, ty, property, file);
         fixture.write("CommonForms/Item/Ext/Form.xml", request.as_bytes());
         let module = b"\xef\xbb\xbf// edited";
         fixture.write("CommonForms/Item/Ext/Form/Module.bsl", module);
         let held = fixture.source();
         for source in [Some(&held), None] {
+            // The previous readiness check propagated parse errors, then
+            // used the range edit despite any base-free blockers.
+            let _ = ibcmd_form_writer::form_body_base_free_blockers_with_resolver(
+                request.as_bytes(),
+                true,
+                0,
+                source.is_some(),
+            )?;
+            let previous = ibcmd_form_writer::pack_form_body_blob_from_form_xml_through(
+                &stored.blob,
+                request.as_bytes(),
+                Some(module),
+                source.map(|source| source as &dyn MetadataSource),
+                None,
+            )?;
             let row = stage_field(&fixture, &stored.blob, source)?;
+            assert_eq!(row, previous.blob, "{file}");
             assert_eq!(
                 crate::mssql_dump::unpack_form_body_module_text(&row).as_deref(),
                 Some(module.as_slice())
@@ -411,7 +514,7 @@ fn missing_field_inputs_still_allow_a_stored_form_edit() -> Result<()> {
 fn missing_input_survives_the_writer_but_damage_and_unknown_members_do_not() -> Result<()> {
     for (version, path, ty, property, file) in FIELD_INPUTS {
         let fixture = Fixture::new();
-        let request = field_form(version, path, ty, property);
+        let request = field_request(&fixture, version, path, ty, property, file);
         let items = fixture.0.join("CommonForms/Item/Ext/Form/Items");
         let refusal = |request: &str| -> Result<anyhow::Error> {
             let source = fixture.source();
@@ -446,24 +549,108 @@ fn missing_input_survives_the_writer_but_damage_and_unknown_members_do_not() -> 
             !ibcmd_form_writer::permits_stored_form_import_patch(&damaged),
             "{damaged:#}"
         );
-        if ty.starts_with("cfg:") {
+        if path == "Object.Code" {
             fixture.write(file, br#"<MetaDataObject><Catalog uuid="aaaaaaaa-aaaa-4aaa-aaaa-aaaaaaaaaaaa"><Properties><Name>Entry</Name></Properties></Catalog></MetaDataObject>"#);
             let request = request.replace("Object.Code", "Object.BadMember");
-            let unknown = refusal(&request)?;
-            assert!(format!("{unknown:#}").contains("Object.BadMember"));
-            assert!(
-                !ibcmd_form_writer::permits_stored_form_import_patch(&unknown),
-                "{unknown:#}"
+            let reversed = request.replace(
+                "cfg:CatalogRef.Entry</v8:Type><v8:Type>cfg:CatalogRef.Other",
+                "cfg:CatalogRef.Other</v8:Type><v8:Type>cfg:CatalogRef.Entry",
             );
+            for xml in [&request, &reversed] {
+                let unknown = refusal(xml)?;
+                assert!(format!("{unknown:#}").contains("Object.BadMember"));
+                assert!(
+                    !ibcmd_form_writer::permits_stored_form_import_patch(&unknown),
+                    "{unknown:#}"
+                );
+            }
         }
     }
     Ok(())
 }
 
 #[test]
-fn stored_import_warning_lists_each_ignored_edit_after_a_missing_role() -> Result<()> {
+fn stored_list_without_style_names_warns_but_a_broken_reference_refuses() -> Result<()> {
     let fixture = Fixture::new();
     fixture.write("CommonForms/Item.xml", FIELD_DESCRIPTOR);
+    let original = field_form("2.20", "Object", "xs:string", "")
+        .replace(
+            "</Attributes>",
+            r#"<Attribute name="Rows" id="2"><Type><v8:Type>cfg:DynamicList</v8:Type></Type>
+        <Settings xsi:type="DynamicList">
+        <ManualQuery>false</ManualQuery><DynamicDataRead>true</DynamicDataRead>
+        </Settings></Attribute></Attributes>"#,
+        )
+        .replace(
+            "<Form ",
+            r#"<Form xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" "#,
+        );
+    let stored = ibcmd_form_writer::pack_native_form_body_blob_through(
+        original.as_bytes(),
+        None,
+        None,
+        None,
+    )?;
+    let plain = String::from_utf8(crate::module_blob::inflate_raw(&stored.blob)?)?;
+    let appearance = plain.find("\"Appearance\"").context("list appearance")?;
+    let start = appearance + plain[appearance..].find("{#base64:").context("token")?;
+    let end = start + plain[start..].find('}').context("token end")? + 1;
+    let row = |id: &str| {
+        let document = format!(
+            r#"<ConditionalAppearance xmlns="http://v8.1c.ru/8.1/data-composition-system/settings" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"><item><appearance><item xmlns="http://v8.1c.ru/8.1/data-composition-system/core" xmlns:dcsset="http://v8.1c.ru/8.1/data-composition-system/settings" xsi:type="dcsset:SettingsParameterValue"><parameter>Шрифт</parameter><value xmlns:u="http://v8.1c.ru/8.1/data/ui" xsi:type="u:Font" ref="0:{id}" kind="StyleItem"/></item></appearance></item></ConditionalAppearance>"#
+        );
+        let mut text = plain.clone();
+        text.replace_range(
+            start..end,
+            &ibcmd_1c_text::asset_base64_token(document.as_bytes()),
+        );
+        crate::module_blob::deflate_raw(text.as_bytes())
+    };
+    let request = original.replace(
+        "<ContextMenu",
+        r#"<UserVisible><xr:Common>true</xr:Common><xr:Value name="Role.Missing">false</xr:Value></UserVisible><ContextMenu"#,
+    );
+    fixture.write("CommonForms/Item/Ext/Form.xml", request.as_bytes());
+    let module = b"// edited";
+    fixture.write("CommonForms/Item/Ext/Form/Module.bsl", module);
+    let source = fixture.source();
+    let id = "aaaaaaaa-0000-4000-8000-000000000001";
+    let stored = row(id)?;
+    let names = [(id.to_owned(), "StyleItem.Face".to_owned())].into();
+    assert!(
+        crate::mssql_dump::extract_form_body_xml_strict(&stored, &names)
+            .is_some_and(|xml| xml.contains("style:Face"))
+    );
+    // The former import ended at this range edit.
+    let _ = ibcmd_form_writer::form_body_base_free_blockers_with_resolver(
+        request.as_bytes(),
+        true,
+        0,
+        true,
+    )?;
+    let previous = ibcmd_form_writer::pack_form_body_blob_from_form_xml_through(
+        &stored,
+        request.as_bytes(),
+        Some(module),
+        Some(&source),
+        None,
+    )?;
+    let forms = FormImports::new(&fixture.0);
+    let staged = stage_field_with_warnings(&fixture, &stored, Some(&source), Some(&forms))?;
+    assert_eq!(staged, previous.blob);
+    assert_eq!(
+        crate::module_blob::parse_form_body_blob(&staged)?.module_text,
+        "// edited"
+    );
+    let warning = forms.warnings_for(|_| true).join("\n");
+    for expected in ["Missing.xml", "could not compare", id] {
+        assert!(warning.contains(expected), "{warning}");
+    }
+    assert!(stage_field(&fixture, &row("broken")?, Some(&source)).is_err());
+    Ok(())
+}
+
+pub(super) fn stored_form_edit() -> (String, String) {
     let original = field_form(
         "2.20",
         "Object",
@@ -475,12 +662,6 @@ fn stored_import_warning_lists_each_ignored_edit_after_a_missing_role() -> Resul
         r#"<ChildItems><Button name="Run" id="4"><Type>UsualButton</Type>
         <ExtendedTooltip name="RunTip" id="5"/></Button>"#,
     );
-    let stored = ibcmd_form_writer::pack_native_form_body_blob_through(
-        original.as_bytes(),
-        None,
-        None,
-        None,
-    )?;
     // Resolve the first control before the changed binding on the second.
     let request = field_form(
         "2.20", "Object.Code", "cfg:CatalogObject.Entry",
@@ -490,6 +671,20 @@ fn stored_import_warning_lists_each_ignored_edit_after_a_missing_role() -> Resul
         <UserVisible><xr:Common>true</xr:Common><xr:Value name="Role.Missing">false</xr:Value></UserVisible>
         <ExtendedTooltip name="RunTip" id="5"/></Button>"#)
     .replace("</ChildItems>", r#"<LabelDecoration name="Added" id="6"/></ChildItems>"#);
+    (original, request)
+}
+
+#[test]
+fn stored_import_warning_lists_each_ignored_edit_after_a_missing_role() -> Result<()> {
+    let fixture = Fixture::new();
+    fixture.write("CommonForms/Item.xml", FIELD_DESCRIPTOR);
+    let (original, request) = stored_form_edit();
+    let stored = ibcmd_form_writer::pack_native_form_body_blob_through(
+        original.as_bytes(),
+        None,
+        None,
+        None,
+    )?;
     fixture.write("CommonForms/Item/Ext/Form.xml", request.as_bytes());
     let forms = FormImports::new(&fixture.0);
     let source = fixture.source();
@@ -720,6 +915,15 @@ fn sql_adopted_form_resolves_main_bindings_and_rebuilds_the_snapshot() -> Result
         None,
         declarations.as_bytes(),
     )?;
+    if snapshot {
+        let crate::mssql_dump::ImportFormReadback::Xml(xml) =
+            crate::mssql_dump::extract_import_form_xml(&stored.blob, false, true)?
+        else {
+            anyhow::bail!("the stored base form needs no list references");
+        };
+        let xml = std::str::from_utf8(&xml)?;
+        assert!(xml.contains("<BaseForm") && xml.contains("InheritedBar"));
+    }
     // A nested snapshot adds an envelope member. The slot reader
     // cannot prove default handler modes in that envelope.
     assert_eq!(

@@ -212,7 +212,7 @@ fn wanted_with(environment: Option<&str>, verify: bool) -> bool {
 /// reads its base rows from one (`IBCMD_RS_BASE_ROWS_DIR`), else the
 /// database's Config table when there is one to read -- from the rows the
 /// stage has already read, when it has -- else nothing.
-fn state_base<'a>(
+pub(super) fn state_base<'a>(
     base_dir: Option<&'a Path>,
     sql: Option<&'a SqlExec>,
     database: &'a str,
@@ -234,13 +234,12 @@ fn state_base<'a>(
 pub(super) fn verify_patch_stage(
     kind: StageKind,
     args: &MssqlStageSourceObjectsArgs,
-    sql: &SqlExec,
+    base: StateBase<'_>,
     manifest: &SourceManifest,
     original: Option<&MetadataSourceContext>,
     rows: &[super::BulkStageRow<'_>],
-    changes: (&[String], &[String], HashSet<String>),
+    changes: (&[String], &[String], BTreeMap<String, String>),
 ) -> Result<StageVerification> {
-    let base_dir = std::env::var_os("IBCMD_RS_BASE_ROWS_DIR").map(PathBuf::from);
     let (removed, added, stored_forms) = changes;
     let added_forms = added
         .iter()
@@ -254,7 +253,7 @@ pub(super) fn verify_patch_stage(
         } else {
             added_forms.iter().cloned().collect()
         },
-        stored: stored_forms,
+        stored: Arc::new(stored_forms),
     };
     verify_comparison(
         &GuardRequest {
@@ -273,12 +272,7 @@ pub(super) fn verify_patch_stage(
             },
             source_version: args.source_version,
         },
-        state_base(
-            base_dir.as_deref(),
-            Some(sql),
-            &args.database,
-            super::prefetched_base_rows(&args.database),
-        ),
+        base,
         &staged_rows(rows),
         comparison,
     )
@@ -296,7 +290,7 @@ enum Comparison {
     Verify,
     Patch {
         added: HashSet<String>,
-        stored: HashSet<String>,
+        stored: Arc<BTreeMap<String, String>>,
     },
     BaseFree,
     FreshImport,
@@ -397,7 +391,7 @@ pub(crate) fn verify_staged_state_locked(
         StageKind::BaseFree => Comparison::BaseFree,
         StageKind::Patch => Comparison::Patch {
             added: request.added_forms.iter().cloned().collect(),
-            stored: HashSet::new(),
+            stored: Arc::default(),
         },
         StageKind::SparsePatch => Comparison::Verify,
     };
@@ -411,14 +405,22 @@ fn verify_comparison(
     comparison: Comparison,
 ) -> Result<StageVerification> {
     let started = Instant::now();
-    let (outcome, export) = compare_state(request, base, staged,comparison).map_err(|error| {
+    let stored = match &comparison {
+        Comparison::Patch { stored, .. } => stored.clone(),
+        _ => Arc::default(),
+    };
+    let (outcome, export) = compare_state(request, base, staged, comparison).map_err(|error| {
         let advice = if request.kind == StageKind::SparsePatch {
             SPARSE_PATCH_ADVICE
         } else {
             "Проверку можно отключить ключом --no-verify (тогда расхождения с деревом не обнаруживаются)."
         };
+        let mut reasons = String::new();
+        for (path, detail) in stored.iter() {
+            reasons.push_str(&format!("\n  {path}: {detail}"));
+        }
         anyhow!(
-            "Не удалось проверить результат загрузки: {error:#}\nЗагрузка не выполнена, в ConfigSave ничего не записано. {advice}"
+            "Не удалось проверить результат загрузки: {error:#}{reasons}\nЗагрузка не выполнена, в ConfigSave ничего не записано. {advice}"
         )
     })?;
     let total_seconds = started.elapsed().as_secs_f64();
@@ -428,6 +430,7 @@ fn verify_comparison(
             request.source_root,
             &outcome.differences,
             outcome.compared,
+            &stored,
         );
         return Err(anyhow::Error::new(
             StageRefused::new(message).with_differences(outcome.differences),
@@ -927,15 +930,6 @@ impl FileSink for TreeComparer {
         }
         let mut warning = None;
         let mut compare = |source: &[u8]| {
-            if let Comparison::Patch { stored, .. } = &self.comparison
-                && stored.contains(&relative)
-            {
-                // The indexed UI diff collapses whitespace, loses empty
-                // elements and caps the detail at three properties.
-                let leaves = ibcmd_form_writer::form_readback_differences(source, bytes)
-                    .unwrap_or_else(|error| vec![format!("Form.xml: {error:#}")]);
-                return (!leaves.is_empty()).then_some(Difference::Changed { leaves });
-            }
             let generated = if relative.ends_with("/Ext/Form.xml")
                 && match &self.comparison {
                     Comparison::BaseFree | Comparison::FreshImport | Comparison::Retained(_) => {
@@ -1008,6 +1002,21 @@ impl FileSink for TreeComparer {
             } else {
                 compare_import_content(&relative, bytes, source, &mut warning)?
             };
+            if let Comparison::Patch { stored, .. } = &self.comparison
+                && stored.contains_key(&relative)
+            {
+                // The ordinary check above owns acceptance and handler warnings.
+                // Expand its capped diagnostic against the same import spelling.
+                let projected =
+                    ibcmd_form_writer::project_form_handler_slots_with_losses(source, false);
+                let request = projected.as_ref().map_or(source, |p| p.xml.as_slice());
+                let normalized = normalize_import_xml(&relative, request, None);
+                let details = ibcmd_form_writer::form_readback_differences(&normalized, bytes)
+                    .unwrap_or_else(|error| vec![format!("Form.xml: {error:#}")]);
+                return Some(Difference::Changed {
+                    leaves: if details.is_empty() { leaves } else { details },
+                });
+            }
             if self.allow_reader_edition
                 && relative == "Configuration.xml"
                 && ibcmd_xml::metadata::matches_configuration_reader_edition(source, bytes)
@@ -1720,13 +1729,14 @@ fn compare_text(state: &[u8], tree: &[u8]) -> Option<Vec<String>> {
 
 const SPARSE_PATCH_ADVICE: &str = "Для сборки изменённых описаний укажите в --base-dir полное дерево конфигурации и повторите загрузку тех же файлов.";
 
-/// The message of a refused import: a headline, the files (at most
-/// [`LISTED_FILES`]), what the stage can carry and what to do.
+/// Limit ordinary files to the first page. Always show a compatibility
+/// edit, including the input the full writer needed.
 fn refusal_text(
     kind: StageKind,
     tree: &Path,
     differences: &[FileDifference],
     compared: usize,
+    stored: &BTreeMap<String, String>,
 ) -> String {
     let mut lines = vec![format!(
         "Загрузка отменена: конфигурация базы после неё не совпала бы с деревом {} (файлов с расхождениями: {} из {}). В ConfigSave ничего не записано.",
@@ -1736,7 +1746,7 @@ fn refusal_text(
     )];
     let mut omitted = 0;
     for (index, difference) in differences.iter().enumerate() {
-        if index >= LISTED_FILES && !difference.path.ends_with("/Ext/Form.xml") {
+        if index >= LISTED_FILES && !stored.contains_key(&difference.path) {
             omitted += 1;
             continue;
         }
@@ -1759,6 +1769,9 @@ fn refusal_text(
                 "  {}: файл есть в дереве, но в собранной конфигурации его нет",
                 difference.path
             )),
+        }
+        if let Some(reason) = stored.get(&difference.path) {
+            lines.push(format!("    {reason}"));
         }
     }
     if omitted > 0 {
@@ -2132,6 +2145,34 @@ mod tests {
     }
 
     #[test]
+    fn stored_forms_accept_native_rewrites_and_list_only_remaining_losses() -> Result<()> {
+        let path = "CommonForms/Item/Ext/Form.xml";
+        let source = r#"<Form xmlns="http://v8.1c.ru/8.3/xcf/logform" version="2.20"><Events><Event name="OnOpen">Earlier</Event><Event name="OnOpen">Open</Event></Events><ChildItems><Button name="Run" id="1"><BackColor>auto</BackColor><TextColor>#112233</TextColor></Button></ChildItems></Form>"#;
+        let native = source
+            .replace(r#"<Event name="OnOpen">Earlier</Event>"#, "")
+            .replace("<BackColor>auto</BackColor>", "");
+        let check = |back: &str| {
+            let (_root, mut target) = comparer(&[(path, source.as_bytes())], &[]);
+            target.comparison = Comparison::Patch {
+                added: HashSet::new(),
+                stored: Arc::new([(path.to_owned(), "missing input".to_owned())].into()),
+            };
+            produce(&target, path, back.as_bytes());
+            target.finish()
+        };
+        let accepted = check(&native)?;
+        assert!(accepted.differences.is_empty());
+        assert!(accepted.warnings.join("\n").contains("Earlier"));
+        let lost = check(&native.replace("<TextColor>#112233</TextColor>", ""))?;
+        let Difference::Changed { leaves } = &lost.differences[0].difference else {
+            anyhow::bail!("missing property must be a changed file");
+        };
+        assert_eq!(leaves.len(), 1, "{leaves:?}");
+        assert!(leaves[0].contains("TextColor"));
+        Ok(())
+    }
+
+    #[test]
     fn stored_patch_guard_refuses_all_differences_with_the_existing_advice() -> Result<()> {
         let path = "CommonForms/Item/Ext/Form.xml";
         let source = br#"<Form><ChildItems><InputField name="Editor" id="1">
@@ -2140,15 +2181,23 @@ mod tests {
         let back = br#"<Form><ChildItems><InputField name="Editor" id="1">
             <DataPath>Object</DataPath><BackColor>#334455</BackColor></InputField></ChildItems></Form>"#;
         let (root, mut target) = comparer(&[(path, source)], &[]);
+        let mut forms = super::super::FormImports::new(&root);
+        forms.staged_readback = Some(Default::default());
+        forms.record_compatibility(
+            &root.join(path),
+            "retained stored layout: Roles/Missing.xml",
+        );
+        let stored = Arc::new(forms.staged_readback.unwrap().into_inner().unwrap());
         target.comparison = Comparison::Patch {
             added: HashSet::new(),
-            stored: HashSet::from([path.to_owned()]),
+            stored: stored.clone(),
         };
         produce(&target, path, back);
         let result = target.finish()?;
         for kind in [StageKind::Patch, StageKind::SparsePatch] {
-            let text = refusal_text(kind, &root, &result.differences, result.compared);
+            let text = refusal_text(kind, &root, &result.differences, result.compared, &stored);
             for detail in [
+                "Roles/Missing.xml",
                 "Editor",
                 "DataPath",
                 "TextColor",
@@ -2725,14 +2774,14 @@ mod tests {
             (
                 Comparison::Patch {
                     added: HashSet::from([PATH.to_owned()]),
-                    stored: HashSet::new(),
+                    stored: Arc::default(),
                 },
                 true,
             ),
             (
                 Comparison::Patch {
                     added: HashSet::new(),
-                    stored: HashSet::new(),
+                    stored: Arc::default(),
                 },
                 false,
             ),
@@ -3221,7 +3270,13 @@ mod tests {
                 difference: Difference::OnlyInState,
             },
         ];
-        let text = refusal_text(StageKind::Patch, Path::new("C:\\tree"), &differences, 100);
+        let text = refusal_text(
+            StageKind::Patch,
+            Path::new("C:\\tree"),
+            &differences,
+            100,
+            &BTreeMap::new(),
+        );
         let lines = text.lines().collect::<Vec<_>>();
         assert!(lines[0].starts_with("Загрузка отменена:"), "{text}");
         assert!(
@@ -3245,6 +3300,27 @@ mod tests {
     }
 
     #[test]
+    fn only_stored_forms_escape_the_refusal_limit() {
+        let differences = (0..LISTED_FILES + 2)
+            .map(|index| FileDifference {
+                path: format!("CommonForms/F{index:03}/Ext/Form.xml"),
+                difference: Difference::OnlyInTree,
+            })
+            .collect::<Vec<_>>();
+        let stored = differences.last().unwrap().path.clone();
+        let reasons = [(stored.clone(), "Roles/Missing.xml".to_owned())].into();
+        let text = refusal_text(
+            StageKind::Patch,
+            Path::new("t"),
+            &differences,
+            100,
+            &reasons,
+        );
+        assert!(text.contains(&stored) && text.contains("Roles/Missing.xml"));
+        assert!(!text.contains(&differences[LISTED_FILES].path));
+    }
+
+    #[test]
     fn a_long_list_of_files_is_cut() {
         let differences = (0..LISTED_FILES + 7)
             .map(|index| FileDifference {
@@ -3252,7 +3328,13 @@ mod tests {
                 difference: Difference::OnlyInTree,
             })
             .collect::<Vec<_>>();
-        let text = refusal_text(StageKind::Patch, Path::new("t"), &differences, 1000);
+        let text = refusal_text(
+            StageKind::Patch,
+            Path::new("t"),
+            &differences,
+            1000,
+            &BTreeMap::new(),
+        );
         assert!(text.contains("  Catalogs/C024.xml"), "{text}");
         assert!(!text.contains("Catalogs/C025.xml"), "{text}");
         assert!(text.contains("... и ещё файлов: 7"), "{text}");
@@ -3551,6 +3633,98 @@ mod tests {
         assert!(checked.checked_files >= 15, "{checked:?}");
         assert_eq!(checked.checked_files, checked.identical_files);
         assert_eq!(checked.state_rows, rows.len());
+    }
+
+    fn stored_form_readback_reaches_the_patch_refusal() -> Result<()> {
+        use super::super::{
+            BulkStageRow, FormImports, FormWarnings, mssql_compile_axes_from_metadata_xml,
+            offline_compile, original_source_tests::stored_form_edit,
+            parse_simple_metadata_xml_properties, prepare_form_body_row,
+        };
+        use crate::cli::{Cli, Commands};
+        use clap::Parser;
+
+        const PATH: &str = "Catalogs/CorpusList/Forms/ListForm/Ext/Form.xml";
+        let work = scratch("stored-readback");
+        let tree = work.join("tree");
+        copy_tree(&fixture(), &tree);
+        let (original, edited) = stored_form_edit();
+        fs::write(at(&tree, PATH), original)?;
+        let mut rows = stage_rows(&tree);
+        fs::write(at(&tree, PATH), edited)?;
+        let metadata = at(&tree, "Catalogs/CorpusList/Forms/ListForm.xml");
+        let descriptor = fs::read(&metadata)?;
+        let properties = parse_simple_metadata_xml_properties(&descriptor)?;
+        let axes = mssql_compile_axes_from_metadata_xml(&descriptor)?;
+        let key = format!("{}.0", properties.uuid);
+        let base = HashMap::from([(key.clone(), rows[&key].clone())]);
+        let mut forms = FormImports::new(&tree);
+        forms.staged_readback = Some(Default::default());
+        let prepared = offline_compile::with_test_rows(&tree, base, |sql| {
+            prepare_form_body_row(
+                sql,
+                "",
+                &metadata,
+                &descriptor,
+                &properties,
+                Some(&MetadataSourceContext::new(tree.clone())),
+                &axes,
+                Some(FormWarnings::Patch(&forms)),
+            )
+        })?;
+        assert_eq!(prepared.len(), 1);
+        for body in prepared {
+            rows.insert(body.body_id, body.blob);
+        }
+        let args = Cli::try_parse_from([
+            "ibcmd-rs",
+            "mssql-stage-source-objects",
+            "--database",
+            "TestDb",
+            "--source-root",
+            tree.to_str().unwrap(),
+            "--file",
+            PATH,
+        ])?;
+        let Commands::MssqlStageSourceObjects(args) = args.command else {
+            unreachable!();
+        };
+        let manifest = crate::source::scan_sources(&tree)?;
+        let staged = rows
+            .iter()
+            .map(|(file_name, blob)| BulkStageRow {
+                file_name,
+                blob,
+                requires_config_row: false,
+            })
+            .collect::<Vec<_>>();
+        let message = refusal(verify_patch_stage(
+            StageKind::SparsePatch,
+            &args,
+            StateBase::Nothing,
+            &manifest,
+            None,
+            &staged,
+            (
+                &[],
+                &[],
+                forms.staged_readback.unwrap().into_inner().unwrap(),
+            ),
+        ));
+        for detail in [
+            PATH,
+            "Missing.xml",
+            "Editor",
+            "DataPath",
+            "TextColor",
+            "BackColor",
+            "Font",
+            "Added",
+        ] {
+            assert!(message.contains(detail), "missing {detail} in {message}");
+        }
+        assert!(!message.contains("--no-verify"));
+        Ok(())
     }
 
     fn a_change_the_stage_does_not_carry_is_refused_and_named() {
@@ -3903,6 +4077,7 @@ mod tests {
         fresh_charts_keep_separate_section_synonyms();
         fresh_import_omits_only_the_empty_translation();
         fresh_stages_verify_a_formatted_empty_catalog_synonym();
+        stored_form_readback_reaches_the_patch_refusal().unwrap();
         a_stage_that_exports_back_to_its_tree_passes();
         a_change_the_stage_does_not_carry_is_refused_and_named();
         a_change_the_stage_carries_passes();

@@ -4684,6 +4684,7 @@ fn stage_source_objects_patch(
                 false,
             );
             let verified = timed_stage_step("verify the staged state", || {
+                let base_dir = std::env::var_os("IBCMD_RS_BASE_ROWS_DIR").map(PathBuf::from);
                 stage_guard::verify_patch_stage(
                     if verify_sparse_patch {
                         stage_guard::StageKind::SparsePatch
@@ -4691,7 +4692,12 @@ fn stage_source_objects_patch(
                         stage_guard::StageKind::Patch
                     },
                     args,
-                    &sql,
+                    stage_guard::state_base(
+                        base_dir.as_deref(),
+                        Some(&sql),
+                        &args.database,
+                        prefetched_base_rows(&args.database),
+                    ),
                     &manifest,
                     original,
                     &staged,
@@ -7726,16 +7732,29 @@ fn prepare_form_body_row(
     .with_context(|| format!("{}: {refusal:#}", failure()))?;
     let mut detail = format!("retained stored layout: {refusal:#}");
     if !imports.is_some_and(|forms| forms.staged_readback.is_some()) {
-        let actual = crate::mssql_dump::extract_import_form_xml(
+        use crate::mssql_dump::ImportFormReadback;
+        match crate::mssql_dump::extract_import_form_xml(
             &packed.blob,
             ibcmd_form_writer::form::load_8_5_1::is_xml_2_21_form(&form_xml),
+            descriptor_adopted,
         )
-        .with_context(|| format!("{}: {detail}", failure()))?;
-        let differences = ibcmd_form_writer::form_readback_differences(&form_xml, &actual)
-            .with_context(|| format!("{}: {detail}", failure()))?;
-        if !differences.is_empty() {
-            detail.push_str(" -- Form.xml differs on readback: ");
-            detail.push_str(&differences.join(", "));
+        .with_context(|| format!("{}: {detail}", failure()))?
+        {
+            ImportFormReadback::MissingName(reference) => {
+                detail.push_str(&format!(" -- could not compare: no name for {reference}"));
+            }
+            ImportFormReadback::Xml(actual) => {
+                let (differences, unchecked) =
+                    ibcmd_form_writer::form_readback_without_names(&form_xml, &actual)
+                        .with_context(|| format!("{}: {detail}", failure()))?;
+                if !differences.is_empty() {
+                    detail.push_str(" -- Form.xml differs on readback: ");
+                    detail.push_str(&differences.join(", "));
+                }
+                if unchecked != 0 {
+                    detail.push_str(&format!(" -- not checked, no names: {unchecked}"));
+                }
+            }
         }
     }
     if let Some(forms) = imports {

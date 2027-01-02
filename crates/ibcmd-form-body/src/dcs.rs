@@ -38,6 +38,7 @@ use quick_xml::name::ResolveResult;
 const DCS_SCHEMA_NS: &[u8] = b"http://v8.1c.ru/8.1/data-composition-system/schema";
 const DCS_COMMON_NS: &[u8] = b"http://v8.1c.ru/8.1/data-composition-system/common";
 const DCS_CORE_NS: &[u8] = b"http://v8.1c.ru/8.1/data-composition-system/core";
+const DCS_CORE_VALUE: (Option<&[u8]>, &[u8]) = (Some(DCS_CORE_NS), b"value");
 const DCS_SETTINGS_NS: &[u8] = b"http://v8.1c.ru/8.1/data-composition-system/settings";
 const DCS_AREA_TEMPLATE_NS: &[u8] = b"http://v8.1c.ru/8.1/data-composition-system/area-template";
 const DATA_CORE_NS: &[u8] = b"http://v8.1c.ru/8.1/data/core";
@@ -1123,6 +1124,18 @@ pub fn transliterate_form_list_settings_child_document(
     object_refs: &BTreeMap<String, String>,
     indent: &str,
 ) -> Option<FormListSettingsChildTransliteration> {
+    render_list_child(bytes, kind, object_refs, indent, None)
+}
+
+/// Only the diagnostic pass can keep a well-formed unresolved reference
+/// in place so the rest of the document can still fail validation.
+pub(super) fn render_list_child(
+    bytes: &[u8],
+    kind: FormListSettingsChildKind,
+    object_refs: &BTreeMap<String, String>,
+    indent: &str,
+    missing: Option<&mut Option<String>>,
+) -> Option<FormListSettingsChildTransliteration> {
     if bytes.len() > MAX_FORM_LIST_SETTINGS_CHILD_STORAGE_BYTES {
         return None;
     }
@@ -1132,6 +1145,7 @@ pub fn transliterate_form_list_settings_child_document(
         object_refs,
         DataCompositionDocumentMode::FormListSettingsChild,
     );
+    writer.missing = missing;
     writer.write_document(document, DataCompositionDocumentMode::FormListSettingsChild)?;
     let fragment = writer.output.trim_start_matches(['\r', '\n', '\t', ' ']);
     // The writer renames the root from the mode alone; this pins that the
@@ -1786,6 +1800,7 @@ struct DcsWrittenStart {
 }
 
 struct DataCompositionXmlWriter<'a> {
+    missing: Option<&'a mut Option<String>>,
     output: String,
     skip_depth: usize,
     element_stack: Vec<DcsElementFrame>,
@@ -1823,7 +1838,18 @@ impl<'a> DataCompositionXmlWriter<'a> {
             object_refs,
             mode,
             declaring_depth: 0,
+            missing: None,
         }
+    }
+
+    fn unnamed_reference(&mut self, value: &str, kind: &str) -> Option<String> {
+        let missing = self.missing.as_deref_mut()?;
+        let uuid = serialized_data_composition_color_ref_uuid(value)?;
+        if self.object_refs.contains_key(&uuid) {
+            return None;
+        }
+        missing.get_or_insert_with(|| format!("{kind} {uuid}"));
+        Some(value.to_owned())
     }
 
     fn write_document(&mut self, document: &str, mode: DataCompositionDocumentMode) -> Option<()> {
@@ -2049,7 +2075,7 @@ impl<'a> DataCompositionXmlWriter<'a> {
     /// element currently on top of the stack, so its `End` arm knows the
     /// mandatory child is already there.
     fn note_settings_parameter_value_child(&mut self, namespace: Option<&[u8]>, local: &[u8]) {
-        if namespace != Some(DCS_CORE_NS) || local != b"value" {
+        if (namespace, local) != DCS_CORE_VALUE {
             return;
         }
         if let Some(parent) = self.element_stack.last_mut()
@@ -2180,8 +2206,7 @@ impl<'a> DataCompositionXmlWriter<'a> {
                 )?;
             }
         }
-        let is_data_ui_picture_value = namespace == Some(DCS_CORE_NS)
-            && local == b"value"
+        let is_data_ui_picture_value = (namespace, local) == DCS_CORE_VALUE
             && data_composition_xsi_type_is(reader, event, DATA_UI_NS, b"Picture")?;
         if namespace == Some(DATA_CORE_NS)
             && matches!(local, b"Type" | b"TypeSet")
@@ -2253,7 +2278,8 @@ impl<'a> DataCompositionXmlWriter<'a> {
                         let uuid = value.trim().strip_prefix("0:")?;
                         let name = standard_picture_name(uuid)?.strip_prefix("StdPicture.")?;
                         Some(format!("v8ui:{name}"))
-                    })?
+                    })
+                    .or_else(|| self.unnamed_reference(&value, "CommonPicture"))?
             } else if attr_name == "ref"
                 && matches!(
                     *mode,
@@ -2276,10 +2302,15 @@ impl<'a> DataCompositionXmlWriter<'a> {
                 // resolves to no style item is refused rather than passed
                 // through, since the raw form is not a spelling the platform
                 // ever writes.
-                format!(
-                    "style:{}",
-                    data_composition_style_item_name(&value, self.object_refs)?
-                )
+                if let Some(name) = data_composition_style_item_name(&value, self.object_refs) {
+                    format!("style:{name}")
+                } else if (namespace, local) == DCS_CORE_VALUE
+                    && data_composition_xsi_type_is(reader, event, DATA_UI_NS, b"Font")?
+                {
+                    self.unnamed_reference(&value, "StyleItem")?
+                } else {
+                    return None;
+                }
             } else {
                 value
             };
