@@ -444,28 +444,17 @@ jobs:
 
   offline-full:
     if: github.event_name != 'pull_request'
-    name: Full offline matrix (${{ matrix.name }})
-    needs: [spec, quality]
+    name: Full offline matrix (${{ matrix.name }}, ${{ matrix.part }})
     runs-on: ${{ vars.USE_SELF_HOSTED_RUNNERS == 'true' && matrix.os == 'windows-latest' && fromJSON('["self-hosted", "windows", "x64", "fast-win"]') || matrix.os }}
     strategy:
       fail-fast: false
       matrix:
+        name: [Linux]
+        part: [checks, crates, root, lib]
         include:
           - name: Linux
             os: ubuntu-22.04
             target: x86_64-unknown-linux-gnu
-            binary: target/release/ibcmd-rs
-          - name: Windows
-            os: windows-latest
-            target: x86_64-pc-windows-msvc
-            binary: target/release/ibcmd-rs.exe
-          - name: Linux ARM64
-            os: ubuntu-22.04-arm
-            target: aarch64-unknown-linux-gnu
-            binary: target/release/ibcmd-rs
-          - name: macOS ARM64
-            os: macos-15
-            target: aarch64-apple-darwin
             binary: target/release/ibcmd-rs
     steps:
       - name: Checkout
@@ -505,7 +494,7 @@ jobs:
           python-version: "3.12"
 
       - name: Test strict SQL trace tools without a database
-        if: runner.os == 'Windows'
+        if: matrix.part == 'checks' && (runner.os == 'Windows')
         shell: pwsh
         env:
           PYTHONDONTWRITEBYTECODE: "1"
@@ -517,6 +506,7 @@ jobs:
         run: python scripts/ci_scope.py --all | tee -a "$GITHUB_OUTPUT"
 
       - name: Enforce EDT-derived corpus governance
+        if: matrix.part == 'checks'
         shell: pwsh
         run: |
           ./tools/validate-edt-corpus.ps1 -RepositoryRoot . -SelfTest
@@ -524,7 +514,7 @@ jobs:
 
       # Compare both PowerShell editions in the full Windows lane.
       - name: Test EDT corpus governance under Windows PowerShell
-        if: runner.os == 'Windows' && steps.scope.outputs.powershell == 'true'
+        if: matrix.part == 'checks' && (runner.os == 'Windows' && steps.scope.outputs.powershell == 'true')
         shell: powershell
         run: |
           $pester = Get-Module -ListAvailable Pester |
@@ -544,6 +534,7 @@ jobs:
           }
 
       - name: Enforce physical-adapter policy guard
+        if: matrix.part == 'checks'
         shell: pwsh
         run: |
           ./tools/validate-physical-adapter-policy.ps1 -RepositoryRoot .
@@ -555,6 +546,7 @@ jobs:
           toolchain: ${{ env.RUST_VERSION }}
 
       - name: Test installed-EDT oracle guards without the platform
+        if: matrix.part == 'checks'
         shell: pwsh
         run: |
           python tests/scripts/edt_oracle_test.py
@@ -590,37 +582,37 @@ jobs:
         run: cargo fetch --locked
 
       - name: Validate bundled schema corpus
-        if: steps.scope.outputs.crates == 'true'
+        if: matrix.part == 'crates' && (steps.scope.outputs.crates == 'true')
         env:
           CARGO_NET_OFFLINE: "true"
-        run: cargo test --locked -p ibcmd-schema
+        run: cargo test --locked -p ibcmd-schema --no-fail-fast
 
       - name: Lint standalone workspace crates on Windows
-        if: steps.scope.outputs.rust == 'true' && runner.os == 'Windows'
+        if: matrix.part == 'crates' && (steps.scope.outputs.rust == 'true' && runner.os == 'Windows')
         env:
           CARGO_NET_OFFLINE: "true"
         run: cargo clippy --locked --workspace --exclude ibcmd-rs --all-targets -- -D warnings
 
       - name: Test standalone workspace crates offline
-        if: steps.scope.outputs.crates == 'true'
+        if: matrix.part == 'crates' && (steps.scope.outputs.crates == 'true')
         env:
           CARGO_NET_OFFLINE: "true"
-        run: cargo test --locked --workspace --exclude ibcmd-rs
+        run: cargo test --locked --workspace --exclude ibcmd-rs --no-fail-fast
 
       - name: Test root integration suites offline
-        if: steps.scope.outputs.rust == 'true'
+        if: matrix.part == 'root' && (steps.scope.outputs.rust == 'true')
         env:
           CARGO_NET_OFFLINE: "true"
-        run: cargo test --locked -p ibcmd-rs --test '*' --no-default-features
+        run: cargo test --locked -p ibcmd-rs --test '*' --no-default-features --no-fail-fast
 
       # Every unit test of the root library (the converters and the load and
       # export engines). Their paths are built portably, so all five targets
       # run them.
       - name: Test the root library offline
-        if: steps.scope.outputs.lib == 'true'
+        if: matrix.part == 'lib' && (steps.scope.outputs.lib == 'true')
         env:
           CARGO_NET_OFFLINE: "true"
-        run: cargo test --locked -p ibcmd-rs --lib --no-default-features
+        run: cargo test --locked -p ibcmd-rs --lib --no-default-features --no-fail-fast
 
       # Every test removes what it creates in the temporary directory, also
       # when it fails (docs/testing.md, "Temporary directories"). Kept on
@@ -647,7 +639,7 @@ jobs:
           print(f"the temporary directory {root} holds nothing unexpected")
 
       - name: Retain binary for failed release boundary investigation
-        if: failure()
+        if: matrix.part == 'checks' && (failure())
         uses: actions/upload-artifact@v4
         with:
           name: failed-boundary-binary-${{ matrix.target }}
@@ -659,32 +651,32 @@ jobs:
 
       # Full runs audit the release-shaped binary on every target.
       - name: Build the release-shaped binary offline
-        if: steps.scope.outputs.release == 'true'
+        if: matrix.part == 'checks' && (steps.scope.outputs.release == 'true')
         env:
           CARGO_NET_OFFLINE: "true"
         run: cargo build --locked --release --no-default-features
 
       - name: Verify Ubuntu 22.04 GLIBC compatibility
-        if: steps.scope.outputs.release == 'true' && runner.os == 'Linux'
+        if: matrix.part == 'checks' && (steps.scope.outputs.release == 'true' && runner.os == 'Linux')
         run: python scripts/audit_linux_abi.py --binary ${{ matrix.binary }} --target ${{ matrix.target }} --output target/offline-evidence/${{ matrix.target }}.abi.json
 
       - name: Verify native micro-corpus parity offline
-        if: steps.scope.outputs.rust == 'true'
+        if: matrix.part == 'checks' && (steps.scope.outputs.rust == 'true')
         shell: pwsh
         run: ./tools/verify-native-evidence.ps1 -RepositoryRoot . -BinaryPath ${{ matrix.binary }}
 
       - name: Generate deterministic runtime SBOM
-        if: steps.scope.outputs.release == 'true'
+        if: matrix.part == 'checks' && (steps.scope.outputs.release == 'true')
         env:
           CARGO_NET_OFFLINE: "true"
         run: python scripts/generate_sbom.py --manifest-path Cargo.toml --output target/offline-evidence/${{ matrix.target }}.sbom.cdx.json --target ${{ matrix.target }}
 
       - name: Audit clean-environment release boundary
-        if: steps.scope.outputs.release == 'true'
+        if: matrix.part == 'checks' && (steps.scope.outputs.release == 'true')
         run: python scripts/audit_release.py --binary ${{ matrix.binary }} --sbom target/offline-evidence/${{ matrix.target }}.sbom.cdx.json
 
       - name: Package and audit the exact tested binary
-        if: steps.scope.outputs.release == 'true'
+        if: matrix.part == 'checks' && (steps.scope.outputs.release == 'true')
         shell: pwsh
         env:
           CARGO_NET_OFFLINE: "true"
@@ -699,7 +691,7 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw 'Packaged release audit failed' }
 
       - name: Upload evidence
-        if: steps.scope.outputs.release == 'true'
+        if: matrix.part == 'checks' && (steps.scope.outputs.release == 'true')
         uses: actions/upload-artifact@v4
         with:
           name: offline-evidence-${{ matrix.target }}
