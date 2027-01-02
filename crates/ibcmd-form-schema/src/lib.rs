@@ -74,8 +74,6 @@ pub const DYNAMIC_LIST_FORM_ATTRIBUTE_TYPE: &str = "cfg:DynamicList";
 pub mod appearance {
     pub const ATTRIBUTE: &str = "Attribute";
     pub const SECTION: &str = "TabularSection";
-    pub const FILTER: &[u8] = b"dcsset:filter";
-    pub const FIELD: &[u8] = b"dcscor:Field";
     pub const FORM_NS: &[u8] = b"http://v8.1c.ru/8.3/xcf/logform";
     pub const DCS_CORE_NS: &[u8] = b"http://v8.1c.ru/8.1/data-composition-system/core";
     pub const DCS_SETTINGS_NS: &[u8] = b"http://v8.1c.ru/8.1/data-composition-system/settings";
@@ -95,17 +93,25 @@ pub mod appearance {
         match (ns, local) {
             (DCS_CORE_NS, b"Field") => Some(true),
             (DCS_CORE_NS, b"DesignTimeValue")
-            | (XS_NS, b"boolean" | b"string" | b"decimal")
-            | (DATA_UI_NS, b"Color" | b"Font" | b"HorizontalAlign")
-            | (DATA_CORE_NS, b"LocalStringType" | b"StandardBeginningDate" | b"ValueListType") => {
-                Some(false)
-            }
+            | (XS_NS, b"boolean" | b"string" | b"decimal" | b"dateTime" | b"date" | b"time")
+            | (DATA_UI_NS, b"Color" | b"Font" | b"HorizontalAlign" | b"VerticalAlign")
+            | (DCS_SETTINGS_NS, b"ComparisonType")
+            | (
+                DATA_CORE_NS,
+                b"LocalStringType"
+                | b"StandardBeginningDate"
+                | b"StandardPeriod"
+                | b"StandardPeriodVariant"
+                | b"Type"
+                | b"TypeDescription"
+                | b"ValueListType",
+            ) => Some(false),
             _ => None,
         }
     }
 
-    pub fn filter_operand(name: &[u8]) -> bool {
-        matches!(name, b"dcsset:left" | b"dcsset:right")
+    pub fn register_field(tag: &str) -> bool {
+        matches!(tag, "Dimension" | "Resource")
     }
 }
 
@@ -7644,6 +7650,17 @@ impl FormRootPropertyBagSchema {
         "8", "9", "10", "11", "12", "13", "14", "15", "16", "17", "18", "19", "22",
     ];
 
+    pub fn uses_fixed_object_storage(class: &str) -> bool {
+        matches!(
+            class,
+            "cfg:TaskObject"
+                | "cfg:ExchangePlanObject"
+                | "cfg:BusinessProcessObject"
+                | "cfg:ChartOfAccountsObject"
+                | "cfg:ChartOfCalculationTypesObject"
+        )
+    }
+
     /// The measured writer cohorts, not a union of individually known keys.
     /// In particular, the storage-only catalog subset overlaps the fixed
     /// object defaults, so the keys alone cannot identify the precise class.
@@ -7687,11 +7704,7 @@ impl FormRootPropertyBagSchema {
             }
             "cfg:DynamicList" => exact(&[FormRootItemReferenceSchema::GROUP_LIST_KEY]),
             "cfg:DocumentObject" => exact(&Self::DOCUMENT_KEYS),
-            "cfg:TaskObject"
-            | "cfg:ExchangePlanObject"
-            | "cfg:BusinessProcessObject"
-            | "cfg:ChartOfAccountsObject"
-            | "cfg:ChartOfCalculationTypesObject" => {
+            class if Self::uses_fixed_object_storage(class) => {
                 exact(&[Self::AUTO_FILL_CHECK_KEY]) || exact(&Self::CATALOG_STORAGE_KEYS)
             }
             Self::REPORT_OBJECT_TYPE => {
@@ -12221,8 +12234,18 @@ pub fn form_list_row_command_requires_main_attribute(command: &str) -> bool {
 /// occurs in 8.3.27 forms and must retain the revision 7 interpretation.
 pub struct FormFontMaskLayout;
 impl FormFontMaskLayout {
+    pub const AUTO_KIND: &'static str = "3";
+    pub const EMPTY_MASK: &'static str = "0";
+
     pub fn recognizes_revision(revision: &str) -> bool {
         matches!(revision, "7" | "8")
+    }
+
+    /// The single-style AutoFont tuples measured on decorations and fields.
+    pub fn is_auto_style([revision, kind, mask, value, tail, scale]: [&str; 6]) -> bool {
+        Self::recognizes_revision(revision)
+            && (kind, tail, scale) == (Self::AUTO_KIND, "1", "100")
+            && matches!((mask, value), ("4", "700") | ("8", "1"))
     }
 }
 
@@ -12657,6 +12680,17 @@ pub enum EmbeddedSpreadsheetLanguage {
 }
 
 impl EmbeddedSpreadsheetLanguage {
+    /// A fresh cell-free import has no stored language or layout flags.
+    pub fn fresh_record(self) -> String {
+        match self {
+            Self::Russian => r#"{"ru","ru",0,1,"ru","Русский","Русский",0}"#.into(),
+            Self::PlatformDefault => {
+                r##"{"#","",0,1,"#","Язык по умолчанию","Язык по умолчанию",0}"##.into()
+            }
+            other => other.stored_record(false),
+        }
+    }
+
     /// Encode the language member of a stored cell-free MOXCEL document.
     pub fn stored_record(self, has_layout: bool) -> String {
         let layout_flag = u8::from(has_layout);
@@ -12898,20 +12932,44 @@ pub mod automatic_list {
     pub const REGISTER: &str = "InformationRegister";
     pub const RUSSIAN_SCRIPT: &str = "Russian";
     pub const INDEPENDENT: &str = "Independent";
+    pub const RECORDER_SUBORDINATE: &str = "RecorderSubordinate";
+    pub const SECOND: &str = "Second";
+    pub const SLICE_LAST: &str = "SliceLast";
+    pub const STAR: &str = "*";
+    pub const SECTION: &str = "TabularSection";
     pub const DIMENSION: &str = "Dimension";
     pub const OWNER: &str = "Owner";
     pub const PARENT: &str = "Parent";
     pub const IS_FOLDER: &str = "IsFolder";
 
+    pub fn union_token(token: &str) -> bool {
+        matches!(token.to_uppercase().as_str(), "ОБЪЕДИНИТЬ" | "UNION")
+    }
+
     pub fn compound_token(token: &str) -> bool {
-        matches!(
-            token.to_uppercase().as_str(),
-            "{" | ";" | "ОБЪЕДИНИТЬ" | "UNION"
-        )
+        matches!(token, "{" | ";") || union_token(token)
+    }
+
+    pub fn batch_separator(token: &str) -> bool {
+        token == ";"
     }
 
     pub fn conditional_token(token: &str) -> bool {
         matches!(token.to_uppercase().as_str(), "ВЫБОР" | "CASE")
+    }
+
+    pub fn presentation_token(token: &str) -> bool {
+        matches!(
+            token.to_uppercase().as_str(),
+            "ПРЕДСТАВЛЕНИЕ" | "PRESENTATION" | "ПРЕДСТАВЛЕНИЕССЫЛКИ" | "REFPRESENTATION"
+        )
+    }
+
+    pub fn presentation_field(token: &str) -> bool {
+        matches!(
+            token.to_uppercase().as_str(),
+            "ПРЕДСТАВЛЕНИЕ" | "PRESENTATION"
+        )
     }
 
     pub fn table_member(kind: &str) -> bool {
