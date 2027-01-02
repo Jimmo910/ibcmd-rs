@@ -2857,6 +2857,11 @@ pub(super) fn write_source_asset_inner(
                             )
                         })?;
                 converted_8_5_1 = converted;
+                if context.source_version == InfobaseConfigSourceVersion::V2_22
+                    && let Some(evidence) = overlay.as_deref_mut()
+                {
+                    evidence.collect_picture_colors(false, &facts);
+                }
                 facts_8_5_1 = Some(facts);
                 &converted_8_5_1
             } else {
@@ -2953,6 +2958,7 @@ pub(super) fn write_source_asset_inner(
                             context.object_refs,
                             adoption.as_ref(),
                             context.source_version,
+                            overlay.as_deref().map(|e| e.default_importance),
                         )
                             .map_err(|error| {
                                 anyhow::Error::new(SourceAssetRefusal::new(
@@ -4753,7 +4759,7 @@ pub(super) fn predefined_data_source_model(kind: &str) -> Option<PredefinedDataS
         .find_map(|(candidate, model)| (*candidate == kind).then_some(*model))
 }
 
-fn predefined_data_route(
+pub(super) fn predefined_data_route(
     kind: &str,
 ) -> Option<&'static ibcmd_compiler_families::compiler::families::assets::SourceAssetRoute> {
     ibcmd_compiler_families::compiler::families::assets::SourceAssetRegistry.route(
