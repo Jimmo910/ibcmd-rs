@@ -142,7 +142,7 @@ pub use form_body::{
 mod form_body_entry;
 mod form_extension;
 mod form_overlay;
-pub use form_overlay::rebuild_overlay_forms;
+pub use form_overlay::{OverlayForms, rebuild_overlay_forms};
 #[doc(hidden)]
 pub use refs::constant_row_always_used;
 mod eds_export;
@@ -4573,14 +4573,45 @@ fn prepare_dump_rows(
             (inventory_verified && active_extension.is_none()).then_some(&file_names_owned),
         )
     });
+    // Without a unique configuration root the standalone model would seed
+    // top-level names from descriptors that no container owner claimed.
+    if overlay.is_some()
+        && metadata_texts
+            .iter()
+            .filter(|row| is_configuration_metadata_row(row))
+            .take(2)
+            .count()
+            != 1
+    {
+        bail!("cannot determine descriptor ownership without a unique Configuration root");
+    }
     // Detached entries can be a subset. A standalone extension has its own
     // manifest and runs with the extension context active.
-    let detached = matches!(source, SourceOrigin::Standalone) && active_extension.is_none();
+    // Overlay selects bodies but has the complete descriptor inventory.
+    let detached = overlay.is_none()
+        && matches!(source, SourceOrigin::Standalone)
+        && active_extension.is_none();
     let mut orphans = OrphanDescriptors::from_plan(
         model_plan.as_ref().filter(|_| !detached),
         metadata_texts,
         eds_export.as_ref(),
     );
+    // Some field and type indexes read the text slice directly. Give them
+    // the same proven owners as the source-path and descriptor readers.
+    let live_texts;
+    let metadata_texts = if overlay.is_some() && !orphans.unclaimed.is_empty() {
+        if let Some(reason) = &orphans.uncertainty {
+            bail!("cannot determine descriptor ownership: {reason}");
+        }
+        live_texts = metadata_texts
+            .iter()
+            .filter(|row| !orphans.contains_row(&row.file_name))
+            .cloned()
+            .collect::<Vec<_>>();
+        &live_texts
+    } else {
+        metadata_texts
+    };
     let inputs = model_plan
         .as_ref()
         .map_or(&descriptor_inputs, |plan| &plan.inputs);
@@ -5236,7 +5267,8 @@ fn prepare_dump_rows(
         orphans: &orphans,
         asset_names: &asset_names,
         output: &output,
-        fail_on_model_fallback: model_export.is_some() && model_export::fail_on_fallback(),
+        fail_on_model_fallback: overlay.is_some()
+            || (model_export.is_some() && model_export::fail_on_fallback()),
         model_export: model_export.as_ref(),
         eds_export: eds_export.as_ref(),
         output_dir,

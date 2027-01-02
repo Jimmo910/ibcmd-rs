@@ -55,6 +55,10 @@ pub(super) fn later_event_code(primary: u8, flag: &str, has_later: bool) -> Opti
 /// handler (when it has one), then its further handlers.
 pub fn parse_form_event_block(field: &str) -> Option<Vec<FormEventBinding>> {
     let fields = split_1c_braced_fields(field.trim(), 0)?;
+    parse_event_fields(&fields)
+}
+
+fn parse_event_fields(fields: &[&str]) -> Option<Vec<FormEventBinding>> {
     let count: usize = fields.first()?.trim().parse().ok()?;
     if count == 0 || count > fields.len() || fields.len() < 3 + 5 * count {
         return None;
@@ -325,6 +329,76 @@ impl EventOwner {
             Self::Options(_) => false,
         }
     }
+}
+
+/// Stored handler modes per owner and event, including identical duplicates
+/// that the ordinary XML model merges. Read the original layout for 8.5
+/// group events and the projected command records for the command schema.
+pub type FormHandlerBindings = BTreeMap<(String, String), Vec<&'static str>>;
+
+pub fn form_handler_bindings(layout: &str, trailing: &[String]) -> FormHandlerBindings {
+    use crate::form_body::{extract_form_body_commands, parse_form_child_item_name};
+    use ibcmd_format_schema::form_events::{
+        form_child_collection_event_name, form_child_event_name_from_identifier,
+    };
+
+    let mut result = FormHandlerBindings::new();
+    let _jumps = ibcmd_1c_text::register_brace_jumps([layout]);
+    let mut pending = vec![(layout, EventOwner::Root, String::new())];
+    while let Some((block, parent, mut owner)) = pending.pop() {
+        let Some(fields) = split_1c_braced_fields(block, 0) else {
+            continue;
+        };
+        if let Some(bindings) = parse_event_fields(&fields) {
+            for binding in bindings {
+                let id = binding.event.trim_matches('"');
+                let event = match parent {
+                    EventOwner::Control(kind) | EventOwner::Options(kind) => {
+                        form_child_collection_event_name(kind.xml_tag(), id)
+                    }
+                    _ => None,
+                }
+                .or_else(|| form_child_event_name_from_identifier(id))
+                .or_else(|| adoption_event_name(id))
+                .unwrap_or(id);
+                result
+                    .entry((owner.clone(), event.to_owned()))
+                    .or_default()
+                    .push(CALL_TYPES[usize::from(binding.code)]);
+            }
+            continue;
+        }
+        let scope = parent.nested(&fields);
+        if let EventOwner::Control(kind) = scope
+            && let Some(wrapper) = fields.first()
+        {
+            let wrapper = wrapper.trim();
+            let revision =
+                crate::layout_8_5_1::item_revision(wrapper).map_or(wrapper, |(legacy, _)| legacy);
+            owner = parse_form_child_item_name(revision, &fields)
+                .unwrap_or_else(|| kind.xml_tag().to_owned());
+        }
+        for field in fields {
+            let field = field.trim();
+            if field.starts_with('{') {
+                pending.push((field, scope, owner.clone()));
+            }
+        }
+    }
+    let empty = BTreeMap::new();
+    for command in extract_form_body_commands(trailing, &empty, &empty) {
+        let actions = command.slots.exported_actions(true);
+        let event = ibcmd_form_schema::FormCommandSchema::ACTION_XML_NAME.to_owned();
+        for (mode, _) in actions {
+            if let Some(mode) = mode {
+                result
+                    .entry((command.name.clone(), event.clone()))
+                    .or_default()
+                    .push(mode.xml_name());
+            }
+        }
+    }
+    result
 }
 
 /// The adoption facts of an adopted form that keeps no base form record

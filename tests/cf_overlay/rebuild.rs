@@ -22,6 +22,17 @@ fn success(output: Output) {
     );
 }
 
+fn unchanged(output: Output) {
+    let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    success(output);
+    let overlay = &report["overlay"];
+    assert!(overlay["changes"].as_array().unwrap().is_empty());
+    assert_eq!(overlay["preserved_entries"], overlay["base_entries"]);
+    assert_eq!(overlay["requested_entries"], 1);
+    assert_eq!(overlay["versions_updated"], false);
+    assert_eq!(overlay["configinfo_updated"], false);
+}
+
 fn bootstrap(tree: &Path, out: &Path, platform: &str) {
     success(
         Command::new(env!("CARGO_BIN_EXE_ibcmd-rs"))
@@ -55,7 +66,7 @@ fn overlay(input: &Path, out: &Path, xml: &Path, key: &str, platform: &str) -> O
         .unwrap()
 }
 
-fn rejected(output: Output, out: &Path, reason: &str) {
+fn rejected(output: Output, out: &Path, reason: &str) -> String {
     let message = format!(
         "{} {}",
         String::from_utf8_lossy(&output.stdout),
@@ -63,6 +74,7 @@ fn rejected(output: Output, out: &Path, reason: &str) {
     );
     assert!(!output.status.success() && !out.exists(), "{message}");
     assert!(message.contains(reason), "{message}");
+    message
 }
 
 fn tree(root: &Path, version: &str, mode: &str) {
@@ -154,6 +166,15 @@ fn body(file: &Path, key: &str) -> Vec<u8> {
 // Add insignificant spacing outside the module. Every real edit must discard
 // this marker, even when the old range writer could change the requested slot.
 fn mark(input: &Path, output: &Path) {
+    rewrite_form(input, output, |bytes| {
+        let mut plain = bytes.to_vec();
+        let at = plain.iter().position(|b| *b == b',').unwrap();
+        plain.insert(at + 1, b' ');
+        plain
+    });
+}
+
+fn rewrite_form(input: &Path, output: &Path, rewrite: impl Fn(&[u8]) -> Vec<u8>) {
     let archive = decode(&fs::read(input).unwrap(), "mark form");
     let entries = archive
         .image()
@@ -162,10 +183,7 @@ fn mark(input: &Path, output: &Path) {
         .map(|entry| {
             let key = entry.logical_key().as_str();
             let bytes = if key == KEY {
-                let mut plain = entry.unpacked_payload().to_vec();
-                let at = plain.iter().position(|b| *b == b',').unwrap();
-                plain.insert(at + 1, b' ');
-                deflate(&plain)
+                deflate(&rewrite(entry.unpacked_payload()))
             } else if key == OTHER {
                 deflate(b"unreadable unselected form")
             } else {
@@ -195,7 +213,7 @@ fn complete_edits_match_bootstrap_and_export() {
     export(&base, &tree_out, platform);
     let xml = fs::read_to_string(tree_out.join(FORM)).unwrap();
     let noop = dir.join("noop.cf");
-    success(overlay(&base, &noop, &tree_out.join(FORM), KEY, platform));
+    unchanged(overlay(&base, &noop, &tree_out.join(FORM), KEY, platform));
     let before = decode(&fs::read(&base).unwrap(), "before");
     let after = decode(&fs::read(noop).unwrap(), "after");
     for entry in before.image().entries() {
@@ -289,19 +307,89 @@ fn modern_form_versions_build_root_59() {
         let out = dir.join("out.cf");
         let back = dir.join("back");
         tree(&src, version, mode);
-        bootstrap(&src, &base, platform);
+        let fresh = dir.join("fresh.cf");
+        let expected = dir.join("expected.cf");
+        bootstrap(&src, &fresh, platform);
+        mark(&fresh, &base);
         export(&base, &back, platform);
         let file = back.join(FORM);
         let xml = fs::read_to_string(&file).unwrap();
         assert!(xml.contains("BeforeTitle"));
-        fs::write(&file, xml.replace("BeforeTitle", "AfterTitle")).unwrap();
-        success(overlay(&base, &out, &file, KEY, platform));
+        let edit = xml.replace("BeforeTitle", "AfterTitle");
+        fs::write(src.join(FORM), &edit).unwrap();
+        bootstrap(&src, &expected, platform);
+        success(overlay(&base, &out, &src.join(FORM), KEY, platform));
+        assert_eq!(body(&out, KEY), body(&expected, KEY), "{version}");
         let body = layout(&out, KEY);
         assert!(
             body.contains("AfterTitle") && body.starts_with("{59,"),
             "{version}"
         );
     }
+}
+
+#[test]
+fn legacy_request_keeps_or_rebuilds_modern_storage_and_reports_resets() {
+    let dir = common::Scratch::new("overlay-modern-container");
+    let src = dir.join("src");
+    let base = dir.join("base.cf");
+    let back = dir.join("back");
+    let out = dir.join("changed.cf");
+    let noop = dir.join("noop.cf");
+    tree(&src, "2.21", "Version8_5_1");
+    let xml = fs::read_to_string(src.join(FORM)).unwrap();
+    fs::write(
+        src.join(FORM),
+        xml.replace(
+            "</CommandName>",
+            "</CommandName><ButtonImportance>Supplementary</ButtonImportance>",
+        ),
+    )
+    .unwrap();
+    bootstrap(&src, &base, "8.5.1");
+    assert!(layout(&base, KEY).starts_with("{59,"));
+    let modern_before = dir.join("modern-before");
+    export(&base, &modern_before, "8.5.1");
+    assert!(
+        fs::read_to_string(modern_before.join(FORM))
+            .unwrap()
+            .contains("<ButtonImportance>Supplementary</ButtonImportance>")
+    );
+    // The 8.3 full-tree exporter refuses an 8.5 Configuration descriptor.
+    // Project the exact stored body with the matching 8.3 descriptors.
+    let legacy_src = dir.join("legacy-src");
+    let legacy = dir.join("legacy.cf");
+    tree(&legacy_src, "2.20", "Version8_3_27");
+    bootstrap(&legacy_src, &legacy, "8.3.27");
+    let projection = dir.join("projection.cf");
+    rewrite_form(&legacy, &projection, |_| body(&base, KEY));
+    export(&projection, &back, "8.3.27");
+    let file = back.join(FORM);
+    let xml = fs::read_to_string(&file).unwrap();
+    assert!(xml.contains("version=\"2.20\"") && !xml.contains("Supplementary"));
+    unchanged(overlay(&base, &noop, &file, KEY, "8.3.27"));
+    assert_eq!(body(&noop, KEY), body(&base, KEY));
+    assert!(xml.contains("BeforeTitle"));
+    fs::write(&file, xml.replace("BeforeTitle", "ModernTitle")).unwrap();
+    let changed = overlay(&base, &out, &file, KEY, "8.3.27");
+    let report = String::from_utf8_lossy(&changed.stdout).into_owned();
+    success(changed);
+    assert!(
+        report.contains("ButtonImportance") && report.contains("warnings"),
+        "{report}"
+    );
+    assert!(layout(&out, KEY).starts_with("{59,"));
+    let modern = dir.join("modern");
+    export(&out, &modern, "8.5.1");
+    let actual = fs::read_to_string(modern.join(FORM)).unwrap();
+    assert!(actual.contains("ModernTitle") && !actual.contains("Supplementary"));
+
+    let carried = dir.join("carried.cf");
+    let rebuilt = dir.join("rebuilt.cf");
+    rewrite_form(&base, &carried, |_| body(&legacy, KEY));
+    assert!(layout(&carried, KEY).starts_with("{50,"));
+    success(overlay(&carried, &rebuilt, &file, KEY, "8.3.27"));
+    assert_eq!(body(&rebuilt, KEY), body(&out, KEY));
 }
 
 #[test]
@@ -325,7 +413,7 @@ fn adopted_snapshot_comes_from_the_replacement_xml() {
     let path = form.join("Ext/Form.xml");
     let xml = fs::read_to_string(src.join(&path)).unwrap();
     let noop = dir.join("noop.cfe");
-    success(overlay(&base, &noop, &src.join(&path), &key, "8.3.27"));
+    unchanged(overlay(&base, &noop, &src.join(&path), &key, "8.3.27"));
     let original = decode(&fs::read(&base).unwrap(), "stored extension");
     let retained = decode(&fs::read(noop).unwrap(), "retained extension");
     for name in [key.as_str(), "configinfo"] {
@@ -355,11 +443,25 @@ fn adopted_snapshot_comes_from_the_replacement_xml() {
     assert_ne!(xml, missing);
     fs::write(src.join(&path), missing).unwrap();
     let refused = dir.join("missing.cfe");
-    rejected(
+    let reason = rejected(
         overlay(&base, &refused, &src.join(&path), &key, "8.3.27"),
         &refused,
         "main configuration",
     );
+    assert!(reason.contains("Flag"), "{reason}");
+
+    let mismatched = format!(
+        "{outer}<BaseForm {}",
+        snapshot.replacen(r#"version="2.20""#, r#"version="2.21""#, 1)
+    );
+    assert_ne!(xml, mismatched);
+    fs::write(src.join(&path), mismatched).unwrap();
+    let reason = rejected(
+        overlay(&base, &refused, &src.join(&path), &key, "8.3.27"),
+        &refused,
+        "BaseForm dialect",
+    );
+    assert!(!reason.contains("main configuration"), "{reason}");
 }
 
 #[test]
@@ -422,6 +524,12 @@ fn only_the_requested_body_is_rendered_and_supplies_its_own_picture() {
     bootstrap(&src, &expected, platform);
     // Supply a detached XML file with no Items beside it.
     let detached = dir.join("Form.xml");
+    fs::write(&detached, edit.replace("Picture.png", "Missing.png")).unwrap();
+    rejected(
+        overlay(&stored, &result, &detached, KEY, platform),
+        &result,
+        "Items/Press/Missing.png",
+    );
     fs::write(&detached, edit).unwrap();
     success(overlay(&stored, &result, &detached, KEY, platform));
     assert_eq!(body(&result, KEY), body(&expected, KEY));
@@ -429,4 +537,152 @@ fn only_the_requested_body_is_rendered_and_supplies_its_own_picture() {
         body(&result, OTHER).as_slice(),
         b"unreadable unselected form"
     );
+}
+
+#[test]
+fn same_batch_role_rename_is_visible_to_the_form_writer() {
+    let dir = common::Scratch::new("overlay-role-rename");
+    let src = dir.join("src");
+    let base = dir.join("base.cf");
+    let before = dir.join("before");
+    let out = dir.join("changed.cf");
+    let after = dir.join("after");
+    let platform = "8.3.27";
+    tree(&src, "2.20", "Version8_3_27");
+    bootstrap(&src, &base, platform);
+    export(&base, &before, platform);
+    let role = src.join("Roles/Reader.xml");
+    let descriptor = fs::read_to_string(&role).unwrap();
+    fs::write(&role, descriptor.replace(">Reader<", ">Reviewer<")).unwrap();
+    let xml = fs::read_to_string(before.join(FORM)).unwrap();
+    assert!(xml.contains("Role.Reader"));
+    let edit = xml
+        .replace("Role.Reader", "Role.Reviewer")
+        .replace("BeforeTitle", "BatchTitle");
+    fs::write(src.join(FORM), &edit).unwrap();
+    success(
+        Command::new(env!("CARGO_BIN_EXE_ibcmd-rs"))
+            .args(["cf", "overlay", "--platform", platform])
+            .arg(&base)
+            .arg(&out)
+            .arg("--form-xml")
+            .arg(format!("{KEY}={}", src.join(FORM).display()))
+            .arg("--metadata-xml")
+            .arg(format!(
+                "c1000000-0000-4000-8000-000000000020={}",
+                role.display()
+            ))
+            .output()
+            .unwrap(),
+    );
+    export(&out, &after, platform);
+    assert!(ibcmd_xml::equal_ignoring_source_formatting(
+        edit.as_bytes(),
+        &fs::read(after.join(FORM)).unwrap()
+    ));
+}
+
+#[test]
+fn a_detached_descriptor_cannot_claim_the_live_form_path() {
+    let dir = common::Scratch::new("overlay-orphan");
+    let src = dir.join("src");
+    let fresh = dir.join("fresh.cf");
+    let stored = dir.join("stored.cf");
+    let export_dir = dir.join("before");
+    let out = dir.join("out.cf");
+    tree(&src, "2.20", "Version8_3_27");
+    bootstrap(&src, &fresh, "8.3.27");
+    export(&fresh, &export_dir, "8.3.27");
+    let archive = decode(&fs::read(&fresh).unwrap(), "add orphan");
+    let mut entries = archive
+        .image()
+        .entries()
+        .iter()
+        .map(|entry| {
+            Format15Element::named(
+                entry.logical_key().as_str(),
+                Some(entry.packed_payload().to_vec()),
+            )
+        })
+        .collect::<Vec<_>>();
+    let live = KEY.trim_end_matches(".0");
+    let stale = OTHER.trim_end_matches(".0");
+    let descriptor = std::str::from_utf8(archive.entry(live).unwrap().unpacked_payload()).unwrap();
+    assert!(descriptor.contains(live));
+    entries.push(Format15Element::named(
+        stale,
+        Some(deflate(descriptor.replace(live, stale).as_bytes())),
+    ));
+    fs::write(
+        &stored,
+        write_format15_to_vec(&Format15Document::new(7, entries)).unwrap(),
+    )
+    .unwrap();
+    let file = export_dir.join(FORM);
+    let xml = fs::read_to_string(&file).unwrap();
+    fs::write(&file, xml.replace("BeforeTitle", "LiveTitle")).unwrap();
+    success(overlay(&stored, &out, &file, KEY, "8.3.27"));
+    assert!(layout(&out, KEY).contains("LiveTitle"));
+    assert_eq!(body(&out, stale), body(&stored, stale));
+}
+
+#[test]
+fn duplicate_handler_is_reported_on_the_affected_control() {
+    let dir = common::Scratch::new("overlay-handlers");
+    let src = dir.join("src");
+    let stored = dir.join("base.cf");
+    let export_dir = dir.join("before");
+    let out = dir.join("out.cf");
+    tree(&src, "2.20", "Version8_3_27");
+    let field = fs::read_to_string(src.join(FORM)).unwrap().replace(
+        "</InputField>",
+        r#"<Events><Event name="OnChange">FirstHandler</Event></Events></InputField>"#,
+    );
+    fs::write(src.join(FORM), field).unwrap();
+    bootstrap(&src, &stored, "8.3.27");
+    export(&stored, &export_dir, "8.3.27");
+    let file = export_dir.join(FORM);
+    let xml = fs::read_to_string(&file).unwrap();
+    let edit = xml.replace(
+        "FirstHandler</Event>",
+        r#"FirstHandler</Event><Event name="OnChange">LastHandler</Event>"#,
+    );
+    assert_ne!(xml, edit);
+    fs::write(&file, edit).unwrap();
+    let changed = overlay(&stored, &out, &file, KEY, "8.3.27");
+    let report = String::from_utf8_lossy(&changed.stdout).into_owned();
+    success(changed);
+    assert!(report.contains("Field.OnChange") && report.contains("duplicate"));
+    let result = layout(&out, KEY);
+    assert!(result.contains("LastHandler") && !result.contains("FirstHandler"));
+}
+
+#[test]
+fn title_edit_reports_a_hidden_stored_override() {
+    let dir = common::Scratch::new("overlay-override");
+    let src = dir.join("src");
+    let fresh = dir.join("fresh.cf");
+    let stored = dir.join("stored.cf");
+    let before = dir.join("before");
+    let out = dir.join("out.cf");
+    tree(&src, "2.20", "Version8_3_27");
+    bootstrap(&src, &fresh, "8.3.27");
+    let id = ibcmd_format_schema::form_events::form_event_uuid("Form", "", "OnOpen").unwrap();
+    let original = format!(r#""OpenProbe",1,0,{id},0,1"#);
+    let hidden = format!(r#""OpenProbe",1,0,{id},2,1"#);
+    rewrite_form(&fresh, &stored, |bytes| {
+        let plain = std::str::from_utf8(bytes).unwrap();
+        assert_eq!(plain.matches(original.as_str()).count(), 1);
+        plain.replacen(&original, &hidden, 1).into_bytes()
+    });
+    export(&stored, &before, "8.3.27");
+    let file = before.join(FORM);
+    let xml = fs::read_to_string(&file).unwrap();
+    assert!(xml.contains("OpenProbe") && !xml.contains("Override"));
+    fs::write(&file, xml.replace("BeforeTitle", "AfterTitle")).unwrap();
+    let changed = overlay(&stored, &out, &file, KEY, "8.3.27");
+    let report = String::from_utf8_lossy(&changed.stdout).into_owned();
+    success(changed);
+    assert!(report.contains("Form.OnOpen") && report.contains("Override"));
+    assert!(layout(&out, KEY).contains(&original));
 }

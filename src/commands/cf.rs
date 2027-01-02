@@ -187,6 +187,8 @@ pub struct CfOverlayReport {
     pub overlay: Option<OverlayReport>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub publication: Option<CfOverlayPublicationReport>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
     pub errors: Vec<CfDiagnostic>,
 }
 
@@ -2040,14 +2042,40 @@ struct OverlaySource {
 }
 
 struct CliOverlayCodec<'a> {
-    image: &'a ibcmd_core::storage::StorageImage,
     forms: Option<BTreeMap<String, Vec<u8>>>,
+    warnings: Vec<String>,
     unchanged_forms: BTreeSet<String>,
     sources: BTreeMap<&'a str, &'a OverlaySource>,
     is_extension: bool,
 }
 
 impl OverlayCodec for CliOverlayCodec<'_> {
+    fn prepare_needs_base(
+        &mut self,
+        target: &StoragePatchTarget,
+        entries: &[StorageEntry],
+    ) -> Result<(), String> {
+        if self.forms.is_none()
+            && self
+                .sources
+                .get(target.key().as_str())
+                .is_some_and(|input| input.family == OverlaySourceFamily::FormXml)
+        {
+            let requests = self
+                .sources
+                .iter()
+                .filter(|(_, input)| input.family == OverlaySourceFamily::FormXml)
+                .map(|(&name, input)| (name, input.bytes.as_slice()))
+                .collect();
+            let rebuilt =
+                crate::mssql_dump::rebuild_overlay_forms(entries, requests, self.is_extension)
+                    .map_err(|error| format!("{error:#}"))?;
+            self.warnings = rebuilt.warnings;
+            self.forms = Some(rebuilt.rows);
+        }
+        Ok(())
+    }
+
     fn resolve_needs_base(
         &mut self,
         target: &StoragePatchTarget,
@@ -2084,23 +2112,6 @@ impl OverlayCodec for CliOverlayCodec<'_> {
                     .map(|packed| packed.blob)
             }
             OverlaySourceFamily::FormXml => {
-                // Resolve the whole batch once, after structural preflight.
-                if self.forms.is_none() {
-                    let requests = self
-                        .sources
-                        .iter()
-                        .filter(|(_, input)| input.family == OverlaySourceFamily::FormXml)
-                        .map(|(&name, input)| (name, input.bytes.as_slice()))
-                        .collect();
-                    self.forms = Some(
-                        crate::mssql_dump::rebuild_overlay_forms(
-                            self.image,
-                            requests,
-                            self.is_extension,
-                        )
-                        .map_err(|error| format!("{error:#}"))?,
-                    );
-                }
                 let blob = self
                     .forms
                     .as_mut()
@@ -2296,8 +2307,8 @@ fn overlay(args: CfOverlayArgs) -> Result<CfCommandReport, CfCommandError> {
     };
     let is_extension = !has_entry("versions") && has_entry("configinfo") && !has_entry("root");
     let mut codec = CliOverlayCodec {
-        image: archive.image(),
         forms: None,
+        warnings: Vec::new(),
         unchanged_forms: BTreeSet::new(),
         sources: sources
             .iter()
@@ -2308,6 +2319,26 @@ fn overlay(args: CfOverlayArgs) -> Result<CfCommandReport, CfCommandError> {
     let published = publish_overlay_new(&archive, &patch, &mut codec, &args.output, limits)
         .map_err(|source| overlay_publish_failure(&args, profile.clone(), &source))?;
 
+    let mut report = published.overlay;
+    if !codec.unchanged_forms.is_empty() {
+        use ibcmd_cf::overlay::OverlayChangeSource;
+
+        // The plan includes requested entries and service refreshes even
+        // when the codec returned the original packed bytes.
+        let planned = report.changes.len();
+        report.changes.retain(|change| {
+            if change.before_sha256 != change.after_sha256 {
+                return true;
+            }
+            match change.source {
+                OverlayChangeSource::Versions => report.versions_updated = false,
+                OverlayChangeSource::ConfigInfo => report.configinfo_updated = false,
+                _ => return !codec.unchanged_forms.contains(&change.logical_key),
+            }
+            false
+        });
+        report.preserved_entries += planned - report.changes.len();
+    }
     let publication = CfOverlayPublicationReport {
         revision: match published.publication.write.revision {
             Revision::Format15 => "format15",
@@ -2325,8 +2356,9 @@ fn overlay(args: CfOverlayArgs) -> Result<CfCommandReport, CfCommandError> {
         output: display_path(&args.output),
         source_version: args.source_version.as_str(),
         profile,
-        overlay: Some(published.overlay),
+        overlay: Some(report),
         publication: Some(publication),
+        warnings: codec.warnings,
         errors: Vec::new(),
     }))
 }
@@ -2370,6 +2402,8 @@ fn load_overlay_sources(args: &CfOverlayArgs) -> Result<Vec<OverlaySource>, Stri
             OverlaySourceFamily::CommandInterface,
             args.command_interfaces.as_slice(),
         ),
+        // The compiler preserves request order. The first form sees every
+        // descriptor and predefined-data replacement, regardless of argv order.
         (OverlaySourceFamily::FormXml, args.form_xml.as_slice()),
     ];
     let mut sources = Vec::new();
@@ -2469,6 +2503,7 @@ fn overlay_failure_many(
             profile,
             overlay: None,
             publication: None,
+            warnings: Vec::new(),
             errors,
         })),
     }
