@@ -142,7 +142,7 @@ pub use form_body::{
 mod form_body_entry;
 mod form_extension;
 mod form_overlay;
-pub use form_overlay::rebuild_overlay_forms;
+pub use form_overlay::{OverlayForms, rebuild_overlay_forms};
 #[doc(hidden)]
 pub use refs::constant_row_always_used;
 mod eds_export;
@@ -4486,6 +4486,9 @@ fn prepare_dump_rows(
         .iter()
         .map(|row| row.file_name.clone())
         .collect::<BTreeSet<_>>();
+    let comparing_forms = overlay
+        .as_deref()
+        .is_some_and(form_overlay::Batch::comparing);
     let overlay_inputs = if let Some(batch) = overlay.as_deref() {
         let inputs = audit_for_model(&rows, extract_metadata_xml);
         batch.add_predefined(&inputs.0.rows, &mut rows, &mut file_names_owned)?;
@@ -4567,20 +4570,54 @@ fn prepare_dump_rows(
         model_export::ModelPlan::from_rows(
             &rows,
             metadata_texts,
-            source_version,
+            overlay.as_deref().map_or(source_version, |batch| {
+                batch.descriptor_version(source_version)
+            }),
             true,
             std::mem::take(&mut descriptor_inputs),
             (inventory_verified && active_extension.is_none()).then_some(&file_names_owned),
         )
     });
+    // Without a unique configuration root the standalone model would seed
+    // top-level names from descriptors that no container owner claimed.
+    if overlay.is_some()
+        && !comparing_forms
+        && metadata_texts
+            .iter()
+            .filter(|row| is_configuration_metadata_row(row))
+            .take(2)
+            .count()
+            != 1
+    {
+        bail!("cannot determine descriptor ownership without a unique Configuration root");
+    }
     // Detached entries can be a subset. A standalone extension has its own
     // manifest and runs with the extension context active.
-    let detached = matches!(source, SourceOrigin::Standalone) && active_extension.is_none();
+    // Overlay selects bodies but has the complete descriptor inventory.
+    let detached = overlay.is_none()
+        && matches!(source, SourceOrigin::Standalone)
+        && active_extension.is_none();
     let mut orphans = OrphanDescriptors::from_plan(
         model_plan.as_ref().filter(|_| !detached),
         metadata_texts,
         eds_export.as_ref(),
     );
+    // Some field and type indexes read the text slice directly. Give them
+    // the same proven owners as the source-path and descriptor readers.
+    let live_texts;
+    let metadata_texts = if overlay.is_some() && !orphans.unclaimed.is_empty() {
+        if !comparing_forms && let Some(reason) = &orphans.uncertainty {
+            bail!("cannot determine descriptor ownership: {reason}");
+        }
+        live_texts = metadata_texts
+            .iter()
+            .filter(|row| !orphans.contains_row(&row.file_name))
+            .cloned()
+            .collect::<Vec<_>>();
+        &live_texts
+    } else {
+        metadata_texts
+    };
     let inputs = model_plan
         .as_ref()
         .map_or(&descriptor_inputs, |plan| &plan.inputs);
@@ -5015,7 +5052,9 @@ fn prepare_dump_rows(
             predefined_data_needs_item_references(&file_names_owned, &body_owners),
         ),
     };
-    let predefined_item_refs = if needs_predefined_item_refs {
+    // Form export has its own forward predefined-item index below. Building
+    // descriptor XML for inverse name lookup is only necessary for edits.
+    let predefined_item_refs = if needs_predefined_item_refs && !comparing_forms {
         build_predefined_item_reference_index(list_inputs, &body_owners, &type_index, &object_refs)?
     } else {
         BTreeMap::new()
@@ -5040,12 +5079,16 @@ fn prepare_dump_rows(
         .filter(|(uuid, _)| metadata_value_owner_ids.contains(*uuid))
         .map(|(uuid, owner)| (uuid.clone(), owner.clone()))
         .collect::<BTreeMap<_, _>>();
-    let metadata_value_predefined_item_refs = build_predefined_item_reference_index(
-        list_inputs,
-        &metadata_value_body_owners,
-        &type_index,
-        &object_refs,
-    )?;
+    let metadata_value_predefined_item_refs = if comparing_forms {
+        BTreeMap::new()
+    } else {
+        build_predefined_item_reference_index(
+            list_inputs,
+            &metadata_value_body_owners,
+            &type_index,
+            &object_refs,
+        )?
+    };
     let configuration_root_child_order =
         build_configuration_root_child_order_from_texts(metadata_texts);
     let mut form_object_refs = object_refs.clone();
@@ -5138,7 +5181,7 @@ fn prepare_dump_rows(
     }
 
     let mut field_rows = Vec::new();
-    let model_export = if let Some(plan) = model_plan {
+    let model_export = if let Some(plan) = model_plan.filter(|_| !comparing_forms) {
         if plan.has_descriptors() {
             let predefined_names = plan.predefined_body_file_names();
             if matches!(source, SourceOrigin::CfUpdate(_))
@@ -5236,7 +5279,8 @@ fn prepare_dump_rows(
         orphans: &orphans,
         asset_names: &asset_names,
         output: &output,
-        fail_on_model_fallback: model_export.is_some() && model_export::fail_on_fallback(),
+        fail_on_model_fallback: overlay.is_some()
+            || (model_export.is_some() && model_export::fail_on_fallback()),
         model_export: model_export.as_ref(),
         eds_export: eds_export.as_ref(),
         output_dir,

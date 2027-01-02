@@ -94,6 +94,7 @@ pub(super) fn form_adoption(
     source_version: InfobaseConfigSourceVersion,
     object_refs: &BTreeMap<String, String>,
     adopted: bool,
+    overlay: Option<&mut super::form_overlay::Evidence>,
 ) -> Result<Option<FormAdoption>> {
     let Some(base) = adopted_base_form(body) else {
         return if adopted {
@@ -113,6 +114,7 @@ pub(super) fn form_adoption(
     // The base form's own handlers are interceptors too (fixture
     // `adopted/form_events`: every event of the base form says `Before`).
     let base_adoption = FormAdoption::for_base_form();
+    let mut extra = Vec::new();
     let base_xml = match extract_form_body_xml_for_dialect(
         &base,
         context,
@@ -127,12 +129,27 @@ pub(super) fn form_adoption(
                 Some(&base_adoption),
                 source_version,
             )
-            .map(|(xml, _)| xml),
+            .map(|(xml, assets)| {
+                extra = assets;
+                xml
+            }),
             (true, None) => super::form::upgrade_legacy_form(&xml, source_version),
         },
     )? {
-        Some(DetailedFormBodyExtraction::Emitted { xml, .. }) => xml,
+        Some(DetailedFormBodyExtraction::Emitted { xml, diagnostics }) => {
+            if let Some(overlay) = overlay {
+                overlay.base_diagnostics = diagnostics;
+                if !overlay.xml_only {
+                    overlay.collect_items(true, &base, extra);
+                }
+            }
+            xml
+        }
         Some(DetailedFormBodyExtraction::Rejected { error, diagnostics }) => {
+            if overlay.is_some() && !diagnostics.is_empty() {
+                let reason = super::form_overlay::diagnostic_names(&diagnostics);
+                anyhow::bail!("BaseForm was rejected: {error:?}, {reason}");
+            }
             let classes = diagnostics
                 .iter()
                 .filter_map(|item| item.parse_error_class)
@@ -142,6 +159,10 @@ pub(super) fn form_adoption(
             );
         }
         Some(DetailedFormBodyExtraction::OpaqueNotEmitted { diagnostics }) => {
+            if overlay.is_some() {
+                let reason = super::form_overlay::diagnostic_names(&diagnostics);
+                anyhow::bail!("BaseForm has opaque assets: {reason}");
+            }
             let codes = diagnostics.iter().map(|item| item.code).collect::<Vec<_>>();
             anyhow::bail!("the adopted form's base form has opaque assets: {codes:?}");
         }
