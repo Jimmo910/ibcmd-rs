@@ -142,7 +142,10 @@ pub use form_body::{
 mod form_body_entry;
 mod form_extension;
 mod form_overlay;
-pub use form_overlay::{OverlayForms, rebuild_overlay_forms};
+pub use form_overlay::{
+    OverlayForms, is_overlay_form_reference, rebuild_overlay_forms,
+    rebuild_overlay_forms_with_packed,
+};
 #[doc(hidden)]
 pub use refs::constant_row_always_used;
 mod eds_export;
@@ -4486,11 +4489,8 @@ fn prepare_dump_rows(
         .iter()
         .map(|row| row.file_name.clone())
         .collect::<BTreeSet<_>>();
-    let comparing_forms = overlay
-        .as_deref()
-        .is_some_and(form_overlay::Batch::comparing);
     let overlay_inputs = if let Some(batch) = overlay.as_deref() {
-        let inputs = audit_for_model(&rows, extract_metadata_xml);
+        let inputs = audit_model_rows(&rows, extract_metadata_xml, None, Some(batch));
         batch.add_predefined(&inputs.0.rows, &mut rows, &mut file_names_owned)?;
         Some(inputs)
     } else {
@@ -4566,31 +4566,16 @@ fn prepare_dump_rows(
     let configuration_module_groups =
         configuration_module_groups(&file_names_owned, metadata_texts);
     let active_extension = extension::active();
-    let model_plan = extract_metadata_xml.then(|| {
+    let mut model_plan = extract_metadata_xml.then(|| {
         model_export::ModelPlan::from_rows(
             &rows,
             metadata_texts,
-            overlay.as_deref().map_or(source_version, |batch| {
-                batch.descriptor_version(source_version)
-            }),
+            source_version,
             true,
             std::mem::take(&mut descriptor_inputs),
             (inventory_verified && active_extension.is_none()).then_some(&file_names_owned),
         )
     });
-    // Without a unique configuration root the standalone model would seed
-    // top-level names from descriptors that no container owner claimed.
-    if overlay.is_some()
-        && !comparing_forms
-        && metadata_texts
-            .iter()
-            .filter(|row| is_configuration_metadata_row(row))
-            .take(2)
-            .count()
-            != 1
-    {
-        bail!("cannot determine descriptor ownership without a unique Configuration root");
-    }
     // Detached entries can be a subset. A standalone extension has its own
     // manifest and runs with the extension context active.
     // Overlay selects bodies but has the complete descriptor inventory.
@@ -4606,9 +4591,6 @@ fn prepare_dump_rows(
     // the same proven owners as the source-path and descriptor readers.
     let live_texts;
     let metadata_texts = if overlay.is_some() && !orphans.unclaimed.is_empty() {
-        if !comparing_forms && let Some(reason) = &orphans.uncertainty {
-            bail!("cannot determine descriptor ownership: {reason}");
-        }
         live_texts = metadata_texts
             .iter()
             .filter(|row| !orphans.contains_row(&row.file_name))
@@ -5054,7 +5036,7 @@ fn prepare_dump_rows(
     };
     // Form export has its own forward predefined-item index below. Building
     // descriptor XML for inverse name lookup is only necessary for edits.
-    let predefined_item_refs = if needs_predefined_item_refs && !comparing_forms {
+    let predefined_item_refs = if needs_predefined_item_refs && overlay.is_none() {
         build_predefined_item_reference_index(list_inputs, &body_owners, &type_index, &object_refs)?
     } else {
         BTreeMap::new()
@@ -5079,7 +5061,7 @@ fn prepare_dump_rows(
         .filter(|(uuid, _)| metadata_value_owner_ids.contains(*uuid))
         .map(|(uuid, owner)| (uuid.clone(), owner.clone()))
         .collect::<BTreeMap<_, _>>();
-    let metadata_value_predefined_item_refs = if comparing_forms {
+    let metadata_value_predefined_item_refs = if overlay.is_some() {
         BTreeMap::new()
     } else {
         build_predefined_item_reference_index(
@@ -5181,7 +5163,12 @@ fn prepare_dump_rows(
     }
 
     let mut field_rows = Vec::new();
-    let model_export = if let Some(plan) = model_plan.filter(|_| !comparing_forms) {
+    let overlay_plan = if overlay.is_some() {
+        model_plan.take()
+    } else {
+        None
+    };
+    let model_export = if let Some(plan) = model_plan {
         if plan.has_descriptors() {
             let predefined_names = plan.predefined_body_file_names();
             if matches!(source, SourceOrigin::CfUpdate(_))
@@ -5334,7 +5321,12 @@ fn prepare_dump_rows(
     };
     if let Some(batch) = overlay {
         // Reuse the complete export indexes, before any filesystem operation.
-        batch.rebuild(&context, &rows)?;
+        batch.rebuild(
+            &context,
+            &rows,
+            metadata_texts,
+            overlay_plan.context("missing overlay plan")?,
+        )?;
         return Ok(None);
     }
     for row in &rows {
@@ -8260,7 +8252,7 @@ fn audit_for_model(
     rows: &[ConfigRow],
     prepare_xml: bool,
 ) -> (MetadataTextRowsAudit, model_export::DescriptorInputs) {
-    audit_model_rows(rows, prepare_xml, None)
+    audit_model_rows(rows, prepare_xml, None, None)
 }
 
 #[expect(
@@ -8271,6 +8263,7 @@ fn audit_model_rows(
     rows: &[ConfigRow],
     prepare_xml: bool,
     reused: Option<&HashMap<&str, (&ConfigRow, &MetadataTextRow)>>,
+    overlay: Option<&form_overlay::Batch<'_>>,
 ) -> (MetadataTextRowsAudit, model_export::DescriptorInputs) {
     let mut audit = MetadataTextRowsAudit::default();
     let mut descriptor_inputs = model_export::DescriptorInputs::default();
@@ -8295,6 +8288,15 @@ fn audit_model_rows(
                     && previous == row
                 {
                     return Some((MetadataTextRowAudit::Extracted(text.clone()), None));
+                }
+                if let Some(plain) = overlay.and_then(|batch| batch.plain(&row.file_name, &bytes)) {
+                    return Some(metadata::audit_plain(
+                        &row.file_name,
+                        bytes,
+                        prepare_xml,
+                        true,
+                        plain.to_vec(),
+                    ));
                 }
                 Some(metadata::audit_with_original(
                     &row.file_name,
@@ -8424,7 +8426,7 @@ fn metadata_for_index<'a>(
             }
         }
     }
-    let (index, dependencies) = audit_model_rows(rows, true, Some(&reused));
+    let (index, dependencies) = audit_model_rows(rows, true, Some(&reused), None);
     inputs.extend(dependencies);
     Cow::Owned(index.rows)
 }
